@@ -1,0 +1,170 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { connectProfile, deleteProfile, listProfiles, saveProfile, type Profile } from './api'
+
+const emit = defineEmits<{ connected: [p: Profile] }>()
+
+const profiles = ref<Profile[]>([])
+const last = ref<string | null>(null)
+const sel = ref<string | null>(null) // id seleccionado; null = perfil nuevo
+const form = ref<Profile>(blank())
+const password = ref('')
+const busy = ref(false)
+const err = ref('')
+const askPassword = ref(false) // el perfil no tiene contraseña guardada
+const pwInput = ref<HTMLInputElement>()
+
+function blank(): Profile {
+  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, save_password: true }
+}
+
+const isNew = computed(() => !profiles.value.some(p => p.id === form.value.id))
+const hasSaved = computed(() => !isNew.value && form.value.save_password)
+
+function pick(p: Profile | null) {
+  err.value = ''
+  password.value = ''
+  askPassword.value = false
+  sel.value = p?.id ?? null
+  form.value = p ? { ...p } : blank()
+}
+
+async function refresh(select?: string | null) {
+  const st = await listProfiles()
+  profiles.value = st.profiles
+  last.value = st.last
+  pick(st.profiles.find(p => p.id === (select ?? st.last)) ?? st.profiles[0] ?? null)
+}
+
+// guarda el perfil (si lo escrito cambió) y conecta; sin contraseña guardada ni escrita la pide
+async function connect() {
+  const f = form.value
+  if (!f.host.trim() || !f.user.trim()) { err.value = 'Servidor y usuario son obligatorios'; return }
+  busy.value = true; err.value = ''
+  try {
+    const p: Profile = { ...f, name: f.name.trim() || `${f.user}@${f.host}`, database: f.database?.trim() || null }
+    // una contraseña ya guardada no se toca si el campo va vacío
+    await saveProfile(p, password.value || null)
+    try {
+      await connectProfile(p.id, password.value || null)
+    } catch (e) {
+      if (String(e) === 'PASSWORD_REQUIRED') {
+        await refresh(p.id) // el perfil ya quedó guardado; pick() limpia el formulario
+        askPassword.value = true
+        err.value = 'Escribe la contraseña para este perfil'
+        pwInput.value?.focus()
+        return
+      }
+      throw e
+    }
+    emit('connected', p)
+  } catch (e) {
+    err.value = String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function remove() {
+  if (isNew.value) return pick(profiles.value[0] ?? null)
+  await deleteProfile(form.value.id)
+  await refresh(null)
+}
+
+// doble clic en un perfil con contraseña guardada: conecta directo
+async function open(p: Profile) {
+  pick(p)
+  if (p.save_password) await connect()
+  else pwInput.value?.focus()
+}
+
+onMounted(() => refresh())
+</script>
+
+<template>
+  <div class="screen">
+    <div class="card">
+      <aside>
+        <div class="brand"><span class="logo">SQL</span><div><b>rust-sms</b><small>Conexiones</small></div></div>
+        <div class="list">
+          <div
+            v-for="p in profiles"
+            :key="p.id"
+            :class="['item', { on: p.id === sel }]"
+            @click="pick(p)"
+            @dblclick="open(p)"
+          >
+            <div class="name">{{ p.name }} <span v-if="p.id === last" class="badge">último</span></div>
+            <small>{{ p.user }}@{{ p.host }},{{ p.port }}</small>
+            <span v-if="p.save_password" class="key" title="Contraseña guardada">🔑</span>
+          </div>
+          <div v-if="!profiles.length" class="empty">Aún no hay conexiones guardadas</div>
+        </div>
+        <button class="new" @click="pick(null)">+ Nueva conexión</button>
+      </aside>
+
+      <form @submit.prevent="connect">
+        <h2>{{ isNew ? 'Nueva conexión' : 'Editar conexión' }}</h2>
+        <label>Nombre <input v-model="form.name" placeholder="Ej. Local Docker" /></label>
+        <div class="row">
+          <label class="grow">Servidor <input v-model="form.host" /></label>
+          <label class="port">Puerto <input v-model.number="form.port" type="number" /></label>
+        </div>
+        <div class="row">
+          <label class="grow">Usuario <input v-model="form.user" autocomplete="off" /></label>
+          <label class="grow">
+            Contraseña
+            <input
+              ref="pwInput"
+              v-model="password"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="hasSaved && !askPassword ? '•••••••• guardada' : ''"
+            />
+          </label>
+        </div>
+        <label>Base de datos inicial <input :value="form.database ?? ''" placeholder="(opcional)" @input="form.database = ($event.target as HTMLInputElement).value" /></label>
+        <label class="check"><input v-model="form.save_password" type="checkbox" /> Guardar contraseña en este equipo (almacén seguro de Windows)</label>
+        <label class="check"><input v-model="form.trust_cert" type="checkbox" /> Confiar en el certificado del servidor</label>
+
+        <div v-if="err" class="err">{{ err }}</div>
+
+        <div class="actions">
+          <button type="button" class="danger ghost" :disabled="busy || isNew" @click="remove">Eliminar</button>
+          <span class="sp" />
+          <button class="primary" :disabled="busy">{{ busy ? 'Conectando…' : 'Conectar' }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.screen { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(circle at 30% 20%, #232a36, var(--bg) 60%); }
+.card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #0008; overflow: hidden; }
+aside { width: 280px; display: flex; flex-direction: column; background: #1c1f24; border-right: 1px solid var(--border); }
+.brand { display: flex; gap: 10px; align-items: center; padding: 16px; }
+.brand small { display: block; color: var(--muted); }
+.logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 700; font-size: 11px; }
+.list { flex: 1; overflow: auto; padding: 0 8px; }
+.item { position: relative; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+.item:hover { background: var(--hover); }
+.item.on { background: var(--accent-bg); }
+.item .name { font-weight: 600; }
+.item small { color: var(--muted); }
+.key { position: absolute; right: 10px; top: 10px; font-size: 11px; opacity: 0.7; }
+.badge { margin-left: 4px; padding: 0 6px; border-radius: 8px; background: var(--ok); color: #06210f; font-size: 10px; font-weight: 700; }
+.empty { padding: 16px 10px; color: var(--muted); }
+.new { margin: 10px; }
+form { flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 22px 26px; overflow: auto; }
+h2 { margin: 0 0 4px; font-size: 18px; }
+label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+label input { color: var(--text); font-size: 13px; }
+.row { display: flex; gap: 12px; }
+.grow { flex: 1; }
+.port { width: 100px; }
+.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.err { padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); }
+.actions { display: flex; align-items: center; margin-top: auto; }
+.sp { flex: 1; }
+</style>

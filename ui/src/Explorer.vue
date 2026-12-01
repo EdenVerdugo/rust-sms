@@ -1,0 +1,213 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { execute } from './api'
+
+type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col'
+interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[] }
+
+const props = defineProps<{ connected: boolean }>()
+const emit = defineEmits<{ open: [sql: string, db: string]; dbs: [names: string[]]; collapse: [] }>()
+
+const TAB = '_explorer'
+const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
+const lit = (s: string) => s.replace(/'/g, "''")
+const roots = ref<N[]>([])
+const err = ref('')
+const filter = ref('')
+
+// objeto → [FROM, WHERE] sobre las vistas de catálogo sys.*
+const SRC: Record<string, [string, string]> = {
+  table: ['sys.tables o', ''],
+  view: ['sys.views o', ''],
+  proc: ['sys.procedures o', ''],
+  func: ['sys.objects o', "WHERE o.type IN ('FN','IF','TF')"],
+}
+const FOLDERS: [string, Kind][] = [['Tablas', 'table'], ['Vistas', 'view'], ['Procedimientos', 'proc'], ['Funciones', 'func']]
+const TAG: Record<Kind, string> = { db: 'DB', folder: '', table: 'T', view: 'V', proc: 'P', func: 'ƒ', col: '·' }
+
+const node = (p: Partial<N> & Pick<N, 'label' | 'kind' | 'db'>): N => ({ open: false, loaded: false, children: [], ...p })
+
+async function rows(sql: string) {
+  const [rs] = await execute(TAB, sql)
+  return rs.rows.map(r => r.map(String))
+}
+
+async function load() {
+  err.value = ''
+  try {
+    const names = (await rows('SELECT name FROM sys.databases ORDER BY name')).map(r => r[0])
+    roots.value = names.map(name => node({ label: name, kind: 'db', db: name }))
+    emit('dbs', names)
+  } catch (e) { err.value = String(e) }
+}
+
+async function expand(n: N) {
+  const { db } = n
+  if (n.kind === 'db') {
+    n.children = FOLDERS.map(([label, sub]) => node({ label, kind: 'folder', sub, db }))
+  } else if (n.kind === 'folder') {
+    const [from, where] = SRC[n.sub!]
+    const r = await rows(`SELECT s.name, o.name FROM ${q(db)}.${from} JOIN ${q(db)}.sys.schemas s ON s.schema_id = o.schema_id ${where} ORDER BY 1, 2`)
+    n.children = r.map(([s, o]) => node({ label: `${s}.${o}`, kind: n.sub!, db, schema: s, name: o, loaded: n.sub === 'proc' || n.sub === 'func' }))
+  } else if (n.kind === 'table' || n.kind === 'view') {
+    const full = `${q(db)}.${q(n.schema!)}.${q(n.name!)}`
+    const r = await rows(
+      `SELECT c.name, ty.name, c.max_length, c.is_nullable FROM ${q(db)}.sys.columns c JOIN ${q(db)}.sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(N'${lit(full)}') ORDER BY c.column_id`,
+    )
+    n.children = r.map(([c, t, len, nul]) =>
+      node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true }),
+    )
+  }
+  n.loaded = true
+}
+
+const leaf = (n: N) => n.kind === 'col' || n.kind === 'proc' || n.kind === 'func'
+
+async function toggle(n: N) {
+  if (leaf(n)) return
+  n.open = !n.open
+  if (n.open && !n.loaded) {
+    try { await expand(n) } catch (e) { err.value = String(e); n.open = false }
+  }
+}
+
+async function activate(n: N) {
+  const full = () => `${q(n.db)}.${q(n.schema!)}.${q(n.name!)}`
+  try {
+    if (n.kind === 'table' || n.kind === 'view') emit('open', `SELECT TOP 100 * FROM ${full()}`, n.db)
+    else if (n.kind === 'proc' || n.kind === 'func') {
+      const [[def]] = await rows(`SELECT definition FROM ${q(n.db)}.sys.sql_modules WHERE object_id = OBJECT_ID(N'${lit(full())}')`)
+      emit('open', def ?? '-- sin definición (objeto cifrado)', n.db)
+    }
+  } catch (e) { err.value = String(e) }
+}
+
+// texto que se suelta en el editor al arrastrar un nodo
+function dragText(n: N) {
+  if (n.kind === 'db') return q(n.db)
+  if (n.kind === 'col') return q(n.name!)
+  if (n.kind === 'folder') return ''
+  return `${q(n.schema!)}.${q(n.name!)}`
+}
+function dragstart(e: DragEvent, n: N) {
+  const t = dragText(n)
+  if (!t) return e.preventDefault()
+  e.dataTransfer?.setData('text/plain', t)
+}
+
+// filtro: un nodo se ve si coincide o si algún descendiente cargado coincide
+// el texto se aplica con 150 ms de retraso para no recalcular el árbol en cada tecla
+const f = ref('')
+let ft: ReturnType<typeof setTimeout>
+watch(filter, v => { clearTimeout(ft); ft = setTimeout(() => (f.value = v.trim().toLowerCase()), 150) })
+const lc = new WeakMap<N, string>() // etiquetas en minúsculas, calculadas una vez
+const hit = (n: N) => {
+  let s = lc.get(n)
+  if (s === undefined) lc.set(n, (s = n.label.toLowerCase()))
+  return s.includes(f.value)
+}
+const vis = (n: N): boolean => hit(n) || n.children.some(vis)
+
+const flat = computed(() => {
+  const out: { n: N; d: number }[] = []
+  const walk = (l: N[], d: number, parentHit: boolean) =>
+    l.forEach(n => {
+      if (f.value && !parentHit && !vis(n)) return
+      out.push({ n, d })
+      const auto = !!f.value && !hit(n) && n.children.some(vis) // abre solo los ancestros de coincidencias
+      if (n.open || auto) walk(n.children, d + 1, !!f.value && hit(n))
+    })
+  walk(roots.value, 0, !f.value)
+  return out
+})
+
+// con filtro activo, carga los objetos de las bases abiertas para poder buscar en ellos
+// ponytail: solo busca en bases abiertas y objetos cargados; las columnas solo de tablas ya expandidas.
+let timer: ReturnType<typeof setTimeout>
+watch(f, v => {
+  clearTimeout(timer)
+  if (!v) return
+  timer = setTimeout(async () => {
+    try {
+      for (const db of roots.value.filter(d => d.open)) {
+        if (!db.loaded) await expand(db)
+        for (const fo of db.children) if (!fo.loaded) await expand(fo)
+      }
+    } catch (e) { err.value = String(e) }
+  }, 300)
+})
+
+// ventana visible de la lista
+const RH = 22
+const list = ref<HTMLElement>()
+const top = ref(0), h = ref(600)
+const view = computed(() => {
+  const start = Math.max(0, Math.floor(top.value / RH) - 10)
+  const end = Math.min(flat.value.length, start + Math.ceil(h.value / RH) + 20)
+  return flat.value.slice(start, end).map((r, k) => ({ ...r, i: start + k }))
+})
+function sync() {
+  if (!list.value) return
+  top.value = list.value.scrollTop
+  h.value = list.value.clientHeight
+}
+let ro: ResizeObserver | undefined
+onMounted(() => { sync(); ro = new ResizeObserver(sync); list.value && ro.observe(list.value) })
+onUnmounted(() => ro?.disconnect())
+
+watch(() => props.connected, c => c && load(), { immediate: true })
+</script>
+
+<template>
+  <div class="tree">
+    <div class="bar">
+      <span class="title">Explorador de objetos</span>
+      <button class="ghost" title="Actualizar" @click="load">⟳</button>
+      <button class="ghost" title="Contraer panel" @click="emit('collapse')">«</button>
+    </div>
+    <div class="search">
+      <input v-model="filter" class="filter" placeholder="Filtrar (bases abiertas)…" @keydown.esc="filter = ''" />
+    </div>
+    <div ref="list" class="list" @scroll="sync">
+      <div v-if="err" class="err">{{ err }}</div>
+      <div v-if="f && !flat.length" class="empty">Sin coincidencias</div>
+      <!-- virtualizado: una base con miles de objetos solo dibuja las filas visibles -->
+      <div class="spacer" :style="{ height: flat.length * RH + 'px' }">
+        <div
+          v-for="r in view"
+          :key="r.i"
+          class="node"
+          :title="r.n.label"
+          :draggable="!!dragText(r.n)"
+          :style="{ top: r.i * RH + 'px', paddingLeft: 8 + r.d * 14 + 'px' }"
+          @click="toggle(r.n)"
+          @dblclick="activate(r.n)"
+          @dragstart="dragstart($event, r.n)"
+        >
+          <span class="arrow">{{ leaf(r.n) ? '' : r.n.open || (f && r.n.children.some(vis) && !hit(r.n)) ? '▾' : '▸' }}</span>
+          <span v-if="TAG[r.n.kind]" :class="['tag', r.n.kind]">{{ TAG[r.n.kind] }}</span>{{ r.n.label }}
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* cabecera y filtro fijos; solo la lista hace scroll (evita solapes con sticky) */
+.tree { display: flex; flex-direction: column; height: 100%; font-size: 13px; }
+.bar { flex: none; display: flex; align-items: center; gap: 2px; height: 34px; padding: 0 6px 0 10px; background: var(--panel2); border-bottom: 1px solid var(--border); }
+.title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
+.bar button { flex: none; padding: 2px 8px; }
+.search { flex: none; padding: 8px; border-bottom: 1px solid var(--border); }
+.filter { display: block; width: 100%; }
+.list { flex: 1; min-height: 0; overflow: auto; }
+.spacer { position: relative; min-width: 100%; }
+.node { position: absolute; left: 0; right: 0; height: 22px; line-height: 22px; cursor: pointer; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.node:hover { background: var(--hover); }
+.arrow { display: inline-block; width: 14px; }
+.tag { display: inline-block; min-width: 16px; margin-right: 4px; font-size: 10px; text-align: center; color: #9cdcfe; }
+.tag.proc, .tag.func { color: #dcdcaa; }
+.tag.view { color: #c586c0; }
+.err { color: var(--danger); padding: 8px; }
+.empty { color: var(--muted); padding: 8px; }
+</style>

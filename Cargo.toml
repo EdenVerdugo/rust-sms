@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "src-tauri"]
+
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" } # parche local: expone PRINT/INFO y conteo de filas (ver vendor/tiberius/PATCH.md)
+
+# binario más pequeño y rápido; el costo es compilar más lento
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

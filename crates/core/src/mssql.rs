@@ -1,0 +1,138 @@
+use crate::{ConnConfig, Driver, Error, Event, Outcome, Result, Value};
+use futures_util::TryStreamExt;
+use std::time::{Duration, Instant};
+use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+pub struct Mssql(Client<Compat<TcpStream>>);
+
+impl Driver for Mssql {
+    async fn connect(cfg: &ConnConfig) -> Result<Self> {
+        let mut c = Config::new();
+        c.host(&cfg.host);
+        c.port(cfg.port);
+        c.authentication(AuthMethod::sql_server(&cfg.user, &cfg.password));
+        if let Some(db) = &cfg.database {
+            c.database(db);
+        }
+        if cfg.trust_cert {
+            c.trust_cert();
+        }
+        // sin timeout, un host inalcanzable bloquea ~20 s en Windows
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(c.get_addr()))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "tiempo de conexión agotado"))??;
+        tcp.set_nodelay(true)?;
+        // keepalive: evita que firewalls/NAT corten conexiones de pestañas inactivas
+        let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(20));
+        socket2::SockRef::from(&tcp).set_tcp_keepalive(&ka)?;
+        let login = Client::connect(c, tcp.compat_write());
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, login)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "tiempo de autenticación agotado"))?
+            .map_err(conv)?;
+        Ok(Self(client))
+    }
+
+    async fn query<F: FnMut(Event) + Send>(&mut self, sql: &str, max_rows: usize, mut on: F) -> Result<Outcome> {
+        let mut stream = self.0.simple_query(sql).await.map_err(conv)?;
+        let (mut set, mut buf, mut last, mut total) = (0, Vec::new(), Instant::now(), 0usize);
+        let result = loop {
+            let item = match stream.try_next().await {
+                Ok(Some(i)) => i,
+                Ok(None) => break Ok(Outcome::Complete),
+                Err(e) => break Err(conv(e)),
+            };
+            match item {
+                QueryItem::Metadata(m) => {
+                    flush(&mut on, set, &mut buf);
+                    set = m.result_index();
+                    on(Event::Columns { set, columns: m.columns().iter().map(|c| c.name().to_string()).collect() });
+                }
+                QueryItem::Row(_) if max_rows > 0 && total >= max_rows => {
+                    // tope alcanzado: se corta la lectura; la conexión queda con datos sin leer y el llamador debe descartarla
+                    flush(&mut on, set, &mut buf);
+                    on(Event::Truncated { max: max_rows });
+                    break Ok(Outcome::Truncated);
+                }
+                QueryItem::Row(r) => {
+                    total += 1;
+                    buf.push(r.into_iter().map(value).collect());
+                    // lotes por tamaño o por tiempo, para que consultas lentas también muestren avance
+                    if buf.len() >= BATCH || last.elapsed() >= Duration::from_millis(100) {
+                        flush(&mut on, set, &mut buf);
+                        last = Instant::now();
+                    }
+                }
+                QueryItem::Info { message: text, number, class, line, .. } => {
+                    flush(&mut on, set, &mut buf);
+                    on(Event::Message { text, number, class, line });
+                }
+                QueryItem::Done(count) => {
+                    flush(&mut on, set, &mut buf);
+                    on(Event::Affected { count });
+                }
+            }
+        };
+        flush(&mut on, set, &mut buf); // lo ya leído se entrega aunque luego venga un error
+        result
+    }
+}
+
+const BATCH: usize = 1000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn flush(on: &mut impl FnMut(Event), set: usize, buf: &mut Vec<Vec<Value>>) {
+    if !buf.is_empty() {
+        on(Event::Rows { set, rows: std::mem::take(buf) });
+    }
+}
+
+fn conv(e: tiberius::error::Error) -> Error {
+    match e {
+        tiberius::error::Error::Server(t) => Error::Server { number: t.code(), class: t.class(), line: t.line(), message: t.message().to_string() },
+        e => Error::Tds(e),
+    }
+}
+
+fn value(d: ColumnData<'static>) -> Value {
+    use ColumnData::*;
+    use tiberius::{time::chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime}, FromSql};
+    let text = |s: Option<std::string::String>| s.map_or(Value::Null, Value::Text);
+    match &d {
+        DateTime(_) | SmallDateTime(_) => {
+            return text(NaiveDateTime::from_sql(&d).ok().flatten().map(|x| x.format("%Y-%m-%d %H:%M:%S%.3f").to_string()))
+        }
+        DateTime2(_) => {
+            return text(NaiveDateTime::from_sql(&d).ok().flatten().map(|x| x.format("%Y-%m-%d %H:%M:%S%.f").to_string()))
+        }
+        Date(_) => return text(NaiveDate::from_sql(&d).ok().flatten().map(|x| x.format("%Y-%m-%d").to_string())),
+        Time(_) => return text(NaiveTime::from_sql(&d).ok().flatten().map(|x| x.format("%H:%M:%S%.f").to_string())),
+        DateTimeOffset(_) => {
+            return text(DateTime::<FixedOffset>::from_sql(&d).ok().flatten().map(|x| x.format("%Y-%m-%d %H:%M:%S%.f %:z").to_string()))
+        }
+        _ => {}
+    }
+    match d {
+        // Numeric imprime "123.0" con escala 0; se muestra como entero
+        Numeric(v) => text(v.map(|n| {
+            let s = n.to_string();
+            if n.scale() == 0 { s.trim_end_matches(".0").to_string() } else { s }
+        })),
+        Guid(v) => text(v.map(|x| x.to_string())),
+        Xml(v) => text(v.map(|x| x.to_string())),
+        U8(v) => v.map_or(Value::Null, |x| Value::Int(x.into())),
+        I16(v) => v.map_or(Value::Null, |x| Value::Int(x.into())),
+        I32(v) => v.map_or(Value::Null, |x| Value::Int(x.into())),
+        I64(v) => v.map_or(Value::Null, Value::Int),
+        F32(v) => v.map_or(Value::Null, |x| Value::Float(x.into())),
+        F64(v) => v.map_or(Value::Null, Value::Float),
+        Bit(v) => v.map_or(Value::Null, Value::Bool),
+        String(v) => v.map_or(Value::Null, |x| Value::Text(x.into_owned())),
+        Binary(v) => v.map_or(Value::Null, |x| Value::Bytes(x.into_owned())),
+        // ponytail: decimal/fechas/guid/xml llegan como texto; tipar si la grilla debe ordenar numéricamente.
+        #[allow(unreachable_patterns)]
+        other => Value::Text(format!("{other:?}")),
+    }
+}

@@ -1,0 +1,241 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use serde::{Deserialize, Serialize};
+use sms_core::{ConnConfig, Driver, Error, Event, Mssql, Outcome};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tokio::{sync::Mutex, task::AbortHandle};
+
+/// Una conexión por pestaña (conserva USE/transacciones). Cancelar = abortar la tarea y soltar la conexión.
+#[derive(Default)]
+struct App {
+    cfg: Mutex<Option<ConnConfig>>,
+    conns: Mutex<HashMap<String, Mssql>>,
+    running: StdMutex<HashMap<String, AbortHandle>>,
+}
+
+fn s(e: impl ToString) -> String {
+    e.to_string()
+}
+
+// ---------- perfiles de conexión ----------
+// Los datos van en profiles.json (app data); la contraseña, solo en el almacén del SO si el perfil lo pide.
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Profile {
+    id: String,
+    name: String,
+    host: String,
+    port: u16,
+    user: String,
+    database: Option<String>,
+    trust_cert: bool,
+    save_password: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Store {
+    last: Option<String>,
+    profiles: Vec<Profile>,
+}
+
+fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(s)?;
+    std::fs::create_dir_all(&dir).map_err(s)?;
+    Ok(dir.join("profiles.json"))
+}
+
+fn load(app: &AppHandle) -> Result<Store, String> {
+    match std::fs::read_to_string(store_path(app)?) {
+        Ok(t) => serde_json::from_str(&t).map_err(s),
+        Err(_) => Ok(Store::default()), // primera ejecución
+    }
+}
+
+fn save(app: &AppHandle, st: &Store) -> Result<(), String> {
+    std::fs::write(store_path(app)?, serde_json::to_string_pretty(st).map_err(s)?).map_err(s)
+}
+
+fn secret(id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new("rust-sms", id).map_err(s)
+}
+
+#[tauri::command]
+fn list_profiles(app: AppHandle) -> Result<Store, String> {
+    load(&app)
+}
+
+/// Crea o actualiza (por id). Con `save_password` guarda la contraseña si llega una; sin él borra la guardada.
+#[tauri::command]
+fn save_profile(app: AppHandle, profile: Profile, password: Option<String>) -> Result<(), String> {
+    let mut st = load(&app)?;
+    if profile.save_password {
+        if let Some(p) = password.filter(|p| !p.is_empty()) {
+            secret(&profile.id)?.set_password(&p).map_err(s)?;
+        }
+    } else {
+        let _ = secret(&profile.id)?.delete_credential();
+    }
+    match st.profiles.iter_mut().find(|p| p.id == profile.id) {
+        Some(p) => *p = profile,
+        None => st.profiles.push(profile),
+    }
+    save(&app, &st)
+}
+
+#[tauri::command]
+fn delete_profile(app: AppHandle, id: String) -> Result<(), String> {
+    let mut st = load(&app)?;
+    st.profiles.retain(|p| p.id != id);
+    if st.last.as_deref() == Some(&id) {
+        st.last = None;
+    }
+    let _ = secret(&id)?.delete_credential();
+    save(&app, &st)
+}
+
+/// Conecta con un perfil. Sin contraseña guardada ni recibida responde "PASSWORD_REQUIRED" para que la UI la pida.
+#[tauri::command]
+async fn connect_profile(app: AppHandle, id: String, password: Option<String>, state: State<'_, App>) -> Result<(), String> {
+    let mut st = load(&app)?;
+    let p = st.profiles.iter().find(|p| p.id == id).cloned().ok_or("perfil no encontrado")?;
+    let password = match password.filter(|p| !p.is_empty()) {
+        Some(p) => p,
+        None if p.save_password => secret(&id)?.get_password().map_err(|_| "PASSWORD_REQUIRED".to_string())?,
+        None => return Err("PASSWORD_REQUIRED".into()),
+    };
+    let cfg = ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert };
+    Mssql::connect(&cfg).await.map_err(s)?; // prueba de conexión
+    *state.cfg.lock().await = Some(cfg);
+    state.conns.lock().await.clear();
+    st.last = Some(id);
+    save(&app, &st)
+}
+
+#[tauri::command]
+async fn disconnect(state: State<'_, App>) -> Result<(), String> {
+    for h in state.running.lock().unwrap().values() {
+        h.abort();
+    }
+    *state.cfg.lock().await = None;
+    state.conns.lock().await.clear();
+    Ok(())
+}
+
+// ---------- consultas ----------
+
+/// Ejecuta en streaming; siempre cierra con `Event::End` (después de todos los eventos) para que la UI sepa que ya no llega nada.
+#[tauri::command]
+async fn execute(
+    tab: String,
+    sql: String,
+    max_rows: usize,
+    init_db: Option<String>,
+    on_event: Channel<Event>,
+    app: State<'_, App>,
+) -> Result<(), String> {
+    let r = exec(tab, sql, max_rows, init_db, on_event.clone(), app.inner()).await;
+    let _ = on_event.send(Event::End);
+    r
+}
+
+/// Conexión nueva ya posicionada en la base que la pestaña tenía (`init_db`).
+async fn fresh(cfg: &ConnConfig, init_db: &Option<String>) -> Result<Mssql, String> {
+    let mut db = Mssql::connect(cfg).await.map_err(s)?;
+    if let Some(d) = init_db.as_deref().filter(|d| !d.is_empty()) {
+        db.query_all(&format!("USE [{}]", d.replace(']', "]]"))).await.map_err(s)?;
+    }
+    Ok(db)
+}
+
+async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, on_event: Channel<Event>, app: &App) -> Result<(), String> {
+    let cfg = app.cfg.lock().await.clone().ok_or("sin conexión")?;
+    let existing = app.conns.lock().await.remove(&tab);
+    let mut reused = existing.is_some();
+    let mut db = match existing {
+        Some(d) => d,
+        None => fresh(&cfg, &init_db).await?,
+    };
+    for attempt in 0..2 {
+        let emitted = Arc::new(AtomicBool::new(false));
+        let (ev, em, q) = (on_event.clone(), emitted.clone(), sql.clone());
+        let task = tokio::spawn(async move {
+            let r = db
+                .query(&q, max_rows, |e| {
+                    em.store(true, Ordering::Relaxed);
+                    let _ = ev.send(e);
+                })
+                .await;
+            (db, r)
+        });
+        app.running.lock().unwrap().insert(tab.clone(), task.abort_handle());
+        let out = task.await;
+        app.running.lock().unwrap().remove(&tab);
+        match out {
+            Err(_) => return Err("cancelado".into()), // tarea abortada: la conexión se descarta
+            Ok((d, Ok(Outcome::Complete))) => {
+                app.conns.lock().await.insert(tab, d);
+                return Ok(());
+            }
+            // tope de filas: la conexión quedó con datos sin leer, se descarta (la próxima consulta abre otra)
+            Ok((_, Ok(Outcome::Truncated))) => return Ok(()),
+            Ok((d, Err(e))) => {
+                if matches!(e, Error::Server { .. }) {
+                    app.conns.lock().await.insert(tab, d); // error de SQL: la conexión sigue sana
+                } else if reused && attempt == 0 && !emitted.load(Ordering::Relaxed) {
+                    // conexión inactiva cortada por la red: se reintenta una vez con una nueva, sin que el usuario lo note
+                    db = fresh(&cfg, &init_db).await?;
+                    reused = false;
+                    continue;
+                }
+                return Err(s(e));
+            }
+        }
+    }
+    unreachable!("el segundo intento siempre retorna")
+}
+
+#[tauri::command]
+fn cancel(tab: String, app: State<'_, App>) {
+    if let Some(h) = app.running.lock().unwrap().get(&tab) {
+        h.abort();
+    }
+}
+
+#[tauri::command]
+async fn close_tab(tab: String, app: State<'_, App>) -> Result<(), String> {
+    app.conns.lock().await.remove(&tab);
+    Ok(())
+}
+
+/// Escribe un trozo de texto en un archivo elegido por el usuario (exportación por partes: la UI no arma un solo texto gigante).
+/// `append = false` crea o trunca el archivo.
+#[tauri::command]
+async fn write_file(path: String, text: String, append: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(!append)
+        .append(append)
+        .truncate(!append)
+        .open(&path)
+        .map_err(s)?;
+    f.write_all(text.as_bytes()).map_err(s)
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(App::default())
+        .invoke_handler(tauri::generate_handler![
+            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file
+        ])
+        .run(tauri::generate_context!())
+        .expect("error al iniciar la app");
+}
