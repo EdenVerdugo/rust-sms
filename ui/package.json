@@ -7,11 +7,12 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node src/sql/intellisense.test.ts"
+    "test": "node src/sql/intellisense.test.ts && node src/codegen.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "monaco-editor": "^0.58.0",
     "vue": "^3.5.46"
   },

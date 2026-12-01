@@ -232,6 +232,7 @@ async fn write_file(path: String, text: String, append: bool) -> Result<(), Stri
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file

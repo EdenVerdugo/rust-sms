@@ -55,7 +55,8 @@ pub struct ResultSet {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Event {
     /// Empieza un result set; llega aunque no tenga filas.
-    Columns { set: usize, columns: Vec<String> },
+    /// `types`: categoría de cada columna (bool, int, intn, bigint, float, money, decimal, datetime, date, time, datetimeoffset, guid, binary, xml, string).
+    Columns { set: usize, columns: Vec<String>, types: Vec<&'static str> },
     /// Lote de filas del result set `set`.
     Rows { set: usize, rows: Vec<Vec<Value>> },
     /// PRINT o mensaje informativo del servidor.

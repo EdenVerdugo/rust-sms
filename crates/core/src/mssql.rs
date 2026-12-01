@@ -48,7 +48,7 @@ impl Driver for Mssql {
                 QueryItem::Metadata(m) => {
                     flush(&mut on, set, &mut buf);
                     set = m.result_index();
-                    on(Event::Columns { set, columns: m.columns().iter().map(|c| c.name().to_string()).collect() });
+                    on(Event::Columns { set, columns: m.columns().iter().map(|c| c.name().to_string()).collect(), types: m.columns().iter().map(|c| kind(c.column_type())).collect() });
                 }
                 QueryItem::Row(_) if max_rows > 0 && total >= max_rows => {
                     // tope alcanzado: se corta la lectura; la conexión queda con datos sin leer y el llamador debe descartarla
@@ -134,5 +134,27 @@ fn value(d: ColumnData<'static>) -> Value {
         // ponytail: decimal/fechas/guid/xml llegan como texto; tipar si la grilla debe ordenar numéricamente.
         #[allow(unreachable_patterns)]
         other => Value::Text(format!("{other:?}")),
+    }
+}
+
+/// Categoría gruesa del tipo TDS: alcanza para generar código y literales SQL. `intn` = entero con NULL (el tamaño no viaja).
+fn kind(t: tiberius::ColumnType) -> &'static str {
+    use tiberius::ColumnType::*;
+    match t {
+        Bit | Bitn => "bool",
+        Int1 | Int2 | Int4 => "int",
+        Int8 => "bigint",
+        Intn => "intn",
+        Float4 | Float8 | Floatn => "float",
+        Money | Money4 => "money",
+        Decimaln | Numericn => "decimal",
+        Datetime | Datetime4 | Datetimen | Datetime2 => "datetime",
+        Daten => "date",
+        Timen => "time",
+        DatetimeOffsetn => "datetimeoffset",
+        Guid => "guid",
+        BigVarBin | BigBinary | Image | Udt => "binary",
+        Xml => "xml",
+        _ => "string",
     }
 }

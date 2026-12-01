@@ -4,7 +4,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 export type Value = null | boolean | number | string
 export interface ResultSet { columns: string[]; rows: Value[][] }
 /** Result set en pantalla: `rows` no es reactivo (puede tener millones de filas); `n` avisa cuántas hay. */
-export interface DataSet { columns: string[]; rows: Value[][]; n: number }
+export interface DataSet { columns: string[]; types: string[]; rows: Value[][]; n: number }
 
 export interface Profile {
   id: string; name: string; host: string; port: number; user: string
@@ -20,7 +20,7 @@ export const connectProfile = (id: string, password: string | null) => invoke<vo
 export const disconnect = () => invoke<void>('disconnect')
 
 export type Ev =
-  | { kind: 'columns'; set: number; columns: string[] }
+  | { kind: 'columns'; set: number; columns: string[]; types: string[] }
   | { kind: 'rows'; set: number; rows: Value[][] }
   | { kind: 'message'; text: string; number: number; class: number; line: number }
   | { kind: 'affected'; count: number }

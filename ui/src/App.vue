@@ -20,6 +20,7 @@ interface Tab {
   msgs: Msg[]; view: 'grid' | 'msgs' // mensajes del servidor (PRINT, errores, filas afectadas)
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
   db: string; applied: string
+  lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
 }
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
@@ -74,11 +75,16 @@ function startSplit() {
 const cur = computed(() => tabs.value.find(t => t.id === active.value))
 const statusText = computed(() => (cur.value?.running ? 'Ejecutando…' : cur.value?.err ? 'Error' : cur.value?.msg ?? ''))
 
-function openTab(sql = '', db = cur.value?.db ?? '') {
+function openTab(sql = '', db = cur.value?.db ?? '', opts: { title?: string; language?: string } = {}) {
   const id = 't' + ++n
-  models.set(id, monaco.editor.createModel(sql, 'sql'))
-  tabs.value.push({ id, title: 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '' })
+  models.set(id, monaco.editor.createModel(sql, opts.language ?? 'sql'))
+  tabs.value.push({ id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '' })
   activate(id)
+}
+
+// texto generado desde la grilla (INSERT, UPDATE, código, JSON formateado…): se abre en una pestaña nueva
+function openText(title: string, text: string, language: string) {
+  openTab(text, cur.value?.db ?? '', { title, language: language === 'sql' ? 'sql' : 'plaintext' })
 }
 
 // cambia de base en la conexión de la pestaña (equivale a USE)
@@ -109,7 +115,7 @@ async function run() {
   const sel = editor.getSelection()
   const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
   if (!sql) return
-  t.running = true; t.msg = ''; t.err = false
+  t.running = true; t.msg = ''; t.err = false; t.lastSql = sql
   t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const t0 = performance.now()
@@ -117,7 +123,7 @@ async function run() {
   const note = (m: Msg) => { if (t.msgs.length < MAX_MSGS) t.msgs.push(m); else dropped++ }
   // llegan columnas, lotes de filas y mensajes mientras corre; las filas van a un array no reactivo
   const onEv = (e: Ev) => {
-    if (e.kind === 'columns') t.sets[e.set] = { columns: e.columns, rows: markRaw([]), n: 0 }
+    if (e.kind === 'columns') t.sets[e.set] = { columns: e.columns, types: e.types, rows: markRaw([]), n: 0 }
     else if (e.kind === 'rows') {
       const s = t.sets[e.set]
       for (const r of e.rows) s.rows.push(r)
@@ -295,7 +301,7 @@ onMounted(() => {
                 <div v-for="(m, i) in cur.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
               <div v-else-if="cur.sets[cur.sel]" class="grid-wrap">
-                <Grid :rs="cur.sets[cur.sel]" :key="active + cur.sel" />
+                <Grid :rs="cur.sets[cur.sel]" :sql="cur.lastSql" :db="cur.db" :key="active + cur.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>

@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { DataSet, Value } from './api'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import type { DataSet } from './api'
+import { getCatalog } from './catalog'
+import { display, suggestKind, type ColumnFormat } from './colformat'
+import ColumnFormatDialog from './ColumnFormat.vue'
+import { extractTableName, parseExecCall, parseTableRef, toCSharp, toDelete, toEndpoint, toInsert, toTypeScript, toUpdate, toZod, type Data } from './codegen'
+import ContextMenu from './ContextMenu.vue'
+import { exportSet } from './export'
+import type { MenuItem } from './menu'
+import { detectKind, prettyJson, prettyXml } from './pretty'
 
-const props = defineProps<{ rs: DataSet }>()
+// sql = consulta que produjo el resultado (de ahí sale la tabla de origen); db = base activa de la pestaña
+const props = defineProps<{ rs: DataSet; sql?: string; db?: string }>()
+const emit = defineEmits<{ open: [title: string, text: string, language: string]; notify: [message: string] }>()
+
 const RH = 24, W = 160, RN = 48 // alto de fila fijo (permite virtualizar), ancho por defecto, ancho del número de fila
 const top = ref(0), h = ref(400)
 const box = ref<HTMLElement>()
 const ws = ref<number[]>([]) // ancho por columna
+const formats = ref<Record<number, ColumnFormat>>({}) // formato opcional por columna
+const fmtDlg = ref<number | null>(null)
 
 const nR = computed(() => props.rs.n)
 const nC = computed(() => props.rs.columns.length)
@@ -20,15 +34,14 @@ const ranges = ref<Range[]>([])
 let anchor = { r: 0, c: 0 }
 let gesture: { mode: Mode; base: Range[] } | null = null
 
-watch(() => props.rs, rs => { ws.value = rs.columns.map(() => W); ranges.value = []; gesture = null }, { immediate: true })
+watch(() => props.rs, rs => { ws.value = rs.columns.map(() => W); ranges.value = []; formats.value = {}; gesture = null }, { immediate: true })
 
 const first = computed(() => Math.floor(top.value / RH))
 const from = computed(() => Math.max(0, first.value - 8)) // filas extra arriba y abajo: el scroll rápido no deja huecos
 const slice = computed(() => (props.rs.n, props.rs.rows.slice(from.value, first.value + Math.ceil(h.value / RH) + 8))) // lee n: rows no es reactivo
 const width = computed(() => RN + ws.value.reduce((a, b) => a + b, 0) + 'px')
 
-const show = (v: Value) =>
-  v === null ? 'NULL' : String(v)
+const show = (v: DataSet['rows'][number][number], c: number) => display(v, formats.value[c])
 
 const inSel = (r: number, c: number) => ranges.value.some(g => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1)
 const rowOn = (r: number) => ranges.value.some(g => g.c0 === 0 && g.c1 === nC.value - 1 && r >= g.r0 && r <= g.r1)
@@ -68,24 +81,31 @@ function selectAll() {
   ranges.value = [{ r0: 0, r1: nR.value - 1, c0: 0, c1: nC.value - 1 }]
 }
 
-// menú contextual: si el elemento pulsado no está seleccionado, pasa a ser la selección
-const menu = ref<{ x: number; y: number } | null>(null)
-function ctx(e: MouseEvent, mode: Mode, r: number, c: number) {
-  const on = mode === 'row' ? rowOn(r) : mode === 'col' ? colOn(c) : inSel(r, c)
-  if (!on) {
-    anchor = { r: mode === 'col' ? 0 : r, c: mode === 'row' ? 0 : c }
-    ranges.value = [rect(mode, r, c)]
+// ---------- selección como datos ----------
+
+/** filas y columnas (índices únicos y ordenados) cubiertas por cualquiera de los rectángulos */
+function selRC() {
+  const rs = new Set<number>(), cs = new Set<number>()
+  for (const g of ranges.value) {
+    for (let r = g.r0; r <= g.r1; r++) rs.add(r)
+    for (let c = g.c0; c <= g.c1; c++) cs.add(c)
   }
-  box.value?.focus()
-  menu.value = { x: e.clientX, y: e.clientY }
+  const by = (a: number, b: number) => a - b
+  return { R: [...rs].sort(by), C: [...cs].sort(by) }
 }
-const closeMenu = () => (menu.value = null)
-onMounted(() => window.addEventListener('mousedown', closeMenu))
-onUnmounted(() => window.removeEventListener('mousedown', closeMenu))
-function run(f: () => void) {
-  f()
-  closeMenu()
+
+/** recorte con los valores reales de las filas y columnas seleccionadas */
+function selData(): Data | null {
+  const { R, C } = selRC()
+  if (!R.length) return null
+  return { columns: C.map(c => props.rs.columns[c]), types: C.map(c => props.rs.types[c]), rows: R.map(r => C.map(c => props.rs.rows[r][c])) }
 }
+
+const allData = (): Data => ({ columns: props.rs.columns, types: props.rs.types, rows: props.rs.rows.slice(0, props.rs.n) })
+const tableName = () => parseTableRef(extractTableName(props.sql ?? '') ?? '')?.table ?? 'QueryResult'
+const notify = (m: string) => emit('notify', m)
+
+// ---------- portapapeles ----------
 
 async function writeClip(text: string) {
   try {
@@ -105,15 +125,206 @@ async function writeClip(text: string) {
 // copia la unión de filas × columnas seleccionadas (celdas fuera de la selección quedan vacías); con Shift añade encabezados
 function copy(withHead: boolean) {
   if (!ranges.value.length) return
-  const rs = new Set<number>(), cs = new Set<number>()
-  for (const g of ranges.value) {
-    for (let r = g.r0; r <= g.r1; r++) rs.add(r)
-    for (let c = g.c0; c <= g.c1; c++) cs.add(c)
-  }
-  const R = [...rs].sort((a, b) => a - b), C = [...cs].sort((a, b) => a - b)
-  const lines = R.map(r => C.map(c => (inSel(r, c) ? show(props.rs.rows[r][c]) : '')).join('\t'))
+  const { R, C } = selRC()
+  const lines = R.map(r => C.map(c => (inSel(r, c) ? show(props.rs.rows[r][c], c) : '')).join('\t'))
   if (withHead) lines.unshift(C.map(c => props.rs.columns[c]).join('\t'))
   writeClip(lines.join('\n'))
+}
+
+async function copyAs(gen: (d: Data, name: string) => string, what: string) {
+  const d = selData()
+  if (!d) return
+  await writeClip(gen(d, tableName()))
+  notify(`${what} copiado`)
+}
+
+// ---------- descargar ----------
+
+/** con formatos de columna, lo que se exporta es lo que se ve; sin ellos, las filas tal cual */
+function formatted(rows: DataSet['rows'], cols: number[]) {
+  if (!cols.some(c => formats.value[c])) return rows
+  return rows.map(r => r.map((v, i) => (formats.value[cols[i]] && v !== null ? display(v, formats.value[cols[i]]) : v)))
+}
+
+async function download(fmt: 'csv' | 'json', scope: 'sel' | 'all') {
+  try {
+    let set: DataSet
+    if (scope === 'all') {
+      const cols = props.rs.columns.map((_, i) => i)
+      const rows = formatted(props.rs.rows.slice(0, props.rs.n), cols)
+      set = { columns: props.rs.columns, types: props.rs.types, rows, n: rows.length }
+    } else {
+      const { C } = selRC()
+      const d = selData()
+      if (!d) return
+      set = { ...d, rows: formatted(d.rows, C), n: d.rows.length }
+    }
+    const r = await exportSet(set, fmt, scope === 'all' ? 'resultados' : 'seleccion')
+    if (r) notify(`Exportadas ${r.rows.toLocaleString()} filas a ${r.path}`)
+  } catch (e) {
+    notify(`No se pudo exportar: ${e}`)
+  }
+}
+
+// ---------- convertir a SQL / código ----------
+
+const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+/** Tabla de origen y su llave (primaria o, si no hay, columnas IDENTITY), leída del catálogo. Devuelve un mensaje si algo falta. */
+async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | string> {
+  const raw = extractTableName(props.sql ?? '')
+  const ref = raw ? parseTableRef(raw) : null
+  if (!ref) return 'No se pudo determinar la tabla de origen de la consulta.'
+  const db = ref.database ?? props.db
+  if (!db) return 'No se conoce la base de datos activa.'
+  try {
+    const cat = await getCatalog(db)
+    const t = cat.tables.find(x => eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => eq(x.name, ref.table))
+    if (!t) return `No se encontró ${ref.table} en ${db}.`
+    const pk = t.cols.filter(c => c.pk).map(c => c.name)
+    const keys = pk.length ? pk : t.cols.filter(c => c.identity).map(c => c.name)
+    if (!keys.length) return `${t.name} no tiene llave primaria ni columna IDENTITY.`
+    return { tableRef: ref.database ? `[${db}].[${t.schema}].[${t.name}]` : `[${t.schema}].[${t.name}]`, keys }
+  } catch (e) {
+    return `No se pudo leer el catálogo: ${e}`
+  }
+}
+
+function toInsertSql(scope: 'sel' | 'all') {
+  const d = scope === 'all' ? allData() : selData()
+  if (!d) return
+  const table = extractTableName(props.sql ?? '') ?? '[NombreTabla]'
+  emit('open', scope === 'all' ? 'INSERT — resultados' : 'INSERT — selección', toInsert(d, table), 'sql')
+}
+
+async function toUpdateSql() {
+  const { R, C } = selRC()
+  if (R.length !== 1) return
+  const tk = await tableKeys()
+  if (typeof tk === 'string') return notify(tk)
+  const sql = toUpdate(props.rs.columns, props.rs.types, props.rs.rows[R[0]], C, tk.tableRef, tk.keys)
+  if (!sql) return notify(`Faltan columnas: el resultado debe incluir la llave (${tk.keys.join(', ')}) y alguna columna más seleccionada.`)
+  emit('open', 'UPDATE — selección', sql, 'sql')
+}
+
+async function toDeleteSql() {
+  const { R } = selRC()
+  if (!R.length) return
+  const tk = await tableKeys()
+  if (typeof tk === 'string') return notify(tk)
+  const sql = toDelete(props.rs.columns, props.rs.types, props.rs.rows, R, tk.tableRef, tk.keys)
+  if (!sql) return notify(`El resultado no incluye las columnas de la llave (${tk.keys.join(', ')}).`)
+  emit('open', 'DELETE — selección', sql, 'sql')
+}
+
+async function toEndpointCode() {
+  if (!props.rs.n) return notify('No hay filas para inferir el modelo: ejecuta la consulta primero.')
+  let routine
+  const exec = parseExecCall(props.sql ?? '')
+  if (exec) {
+    if (!props.db) return notify('No se conoce la base de datos activa.')
+    try {
+      const cat = await getCatalog(props.db)
+      routine = cat.routines.find(r => r.kind === 'Procedure' && eq(r.name, exec.name) && (!exec.schema || eq(r.schema, exec.schema)))
+    } catch { /* sin catálogo: se genera sin parámetros */ }
+    if (!routine) return notify(`No se encontró el procedimiento ${exec.name} en esta base.`)
+  }
+  const r = toEndpoint(allData(), props.sql ?? '', routine)
+  emit('open', r.title, r.code, 'csharp')
+}
+
+// ---------- menú contextual ----------
+
+const menu = ref<{ x: number; y: number; row: number; col: number; mode: Mode } | null>(null)
+
+// si el elemento pulsado no está seleccionado, pasa a ser la selección
+function ctx(e: MouseEvent, mode: Mode, r: number, c: number) {
+  const on = mode === 'row' ? rowOn(r) : mode === 'col' ? colOn(c) : inSel(r, c)
+  if (!on) {
+    anchor = { r: mode === 'col' ? 0 : r, c: mode === 'row' ? 0 : c }
+    ranges.value = [rect(mode, r, c)]
+  }
+  box.value?.focus()
+  menu.value = { x: e.clientX, y: e.clientY, row: r, col: c, mode }
+}
+const closeMenu = () => (menu.value = null)
+onMounted(() => window.addEventListener('mousedown', closeMenu))
+onUnmounted(() => window.removeEventListener('mousedown', closeMenu))
+
+const items = computed<MenuItem[]>(() => {
+  const m = menu.value
+  if (!m) return []
+  const has = ranges.value.length > 0
+  const oneRow = selRC().R.length === 1
+  const out: MenuItem[] = []
+
+  if (m.mode === 'col') {
+    out.push({ label: 'Dar formato a la columna…', action: () => (fmtDlg.value = m.col) })
+    if (formats.value[m.col]) out.push({ label: 'Quitar formato', action: () => { const f = { ...formats.value }; delete f[m.col]; formats.value = f } })
+    out.push({ sep: true })
+  }
+
+  out.push(
+    { label: 'Copiar', hint: 'Ctrl+C', disabled: !has, action: () => copy(false) },
+    { label: 'Copiar con encabezados', hint: 'Ctrl+Shift+C', disabled: !has, action: () => copy(true) },
+    {
+      label: 'Copiar como', disabled: !has,
+      children: [
+        { label: 'TypeScript', action: () => copyAs(toTypeScript, 'Interfaz TypeScript') },
+        { label: 'C#', action: () => copyAs(toCSharp, 'Clase C#') },
+        { label: 'Zod', action: () => copyAs(toZod, 'Schema Zod') },
+      ],
+    },
+    { label: 'Convertir a endpoint (.NET)', action: toEndpointCode },
+    { label: 'Seleccionar todo', hint: 'Ctrl+A', action: selectAll },
+  )
+
+  // según el contenido de la celda: enlace, JSON o XML
+  const kind = m.mode === 'cell' ? detectKind(props.rs.rows[m.row]?.[m.col]) : null
+  if (kind === 'url') out.push({ label: 'Abrir enlace en el navegador', action: () => openUrl(String(props.rs.rows[m.row][m.col]).trim()).catch(e => notify(`No se pudo abrir el enlace: ${e}`)) })
+  if (kind === 'json' || kind === 'xml') {
+    out.push({
+      label: `Abrir ${kind.toUpperCase()} formateado en pestaña nueva`,
+      action: () => {
+        const raw = String(props.rs.rows[m.row][m.col])
+        emit('open', `${props.rs.columns[m.col]} (fila ${m.row + 1})`, kind === 'json' ? prettyJson(raw) : prettyXml(raw), kind)
+      },
+    })
+  }
+
+  out.push(
+    { sep: true },
+    {
+      label: 'Descargar',
+      children: [
+        { label: 'Selección (.csv)', disabled: !has, action: () => download('csv', 'sel') },
+        { label: 'Todo (.csv)', action: () => download('csv', 'all') },
+        { label: 'Selección (.json)', disabled: !has, action: () => download('json', 'sel') },
+        { label: 'Todo (.json)', action: () => download('json', 'all') },
+      ],
+    },
+    {
+      label: 'Convertir a',
+      children: [
+        { label: 'INSERT (selección)', disabled: !has, action: () => toInsertSql('sel') },
+        { label: 'UPDATE (selección, una fila)', disabled: !oneRow, action: toUpdateSql },
+        { label: 'DELETE (selección)', disabled: !has, action: toDeleteSql },
+        { label: 'INSERT (todo)', action: () => toInsertSql('all') },
+      ],
+    },
+  )
+  return out
+})
+
+function applyFormat(fmt: ColumnFormat | null) {
+  const c = fmtDlg.value
+  if (c !== null) {
+    const f = { ...formats.value }
+    if (fmt) f[c] = fmt
+    else delete f[c]
+    formats.value = f
+  }
+  fmtDlg.value = null
 }
 
 function key(e: KeyboardEvent) {
@@ -147,26 +358,30 @@ function start(i: number, e: MouseEvent) {
   window.addEventListener('mouseup', stop)
 }
 function fit(i: number) {
-  const len = Math.max(props.rs.columns[i].length, ...props.rs.rows.slice(0, 200).map(r => show(r[i]).length))
+  const len = Math.max(props.rs.columns[i].length, ...props.rs.rows.slice(0, 200).map(r => show(r[i], i).length))
   ws.value[i] = Math.min(600, Math.max(40, len * 7.5 + 20))
 }
 </script>
 
 <template>
   <div ref="box" class="grid" tabindex="0" @scroll="sync(); closeMenu()" @keydown="key" @contextmenu.prevent>
-    <div v-if="menu" class="menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @mousedown.stop>
-      <div @click="run(() => copy(false))">Copiar <kbd>Ctrl+C</kbd></div>
-      <div @click="run(() => copy(true))">Copiar con encabezados <kbd>Ctrl+Shift+C</kbd></div>
-      <hr />
-      <div @click="run(selectAll)">Seleccionar todo <kbd>Ctrl+A</kbd></div>
-    </div>
+    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="items" @close="closeMenu" />
+    <ColumnFormatDialog
+      v-if="fmtDlg !== null"
+      :column="rs.columns[fmtDlg]"
+      :suggested="suggestKind(rs.types[fmtDlg])"
+      :current="formats[fmtDlg]"
+      @apply="applyFormat"
+      @close="fmtDlg = null"
+    />
     <div class="head" :style="{ width }">
       <div class="rn" :class="{ on: allOn }" :style="{ width: RN + 'px' }" title="Seleccionar todo (Ctrl+A)" @mousedown.prevent="selectAll" @contextmenu.prevent="ctx($event, 'cell', 0, 0)" />
       <div
         v-for="(c, i) in rs.columns"
         :key="i"
-        :class="{ on: colOn(i) }"
+        :class="{ on: colOn(i), fmt: formats[i] }"
         :style="{ width: ws[i] + 'px' }"
+        :title="formats[i] ? 'Columna con formato' : undefined"
         @mousedown.prevent="down('col', 0, i, $event)"
         @mouseenter="over('col', 0, i)"
         @contextmenu.prevent="ctx($event, 'col', 0, i)"
@@ -192,7 +407,7 @@ function fit(i: number) {
           @mousedown.prevent="down('cell', from + i, j, $event)"
           @mouseenter="over('cell', from + i, j)"
           @contextmenu.prevent="ctx($event, 'cell', from + i, j)"
-        >{{ show(v) }}</div>
+        >{{ show(v, j) }}</div>
       </div>
     </div>
   </div>
@@ -205,6 +420,7 @@ function fit(i: number) {
 .row { display: flex; position: absolute; height: 24px; }
 .head > div, .row > div { padding: 0 8px; box-sizing: border-box; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .head > div { position: relative; cursor: pointer; }
+.head > div.fmt { text-decoration: underline dotted; text-underline-offset: 3px; }
 .rn { position: sticky; left: 0; z-index: 2; background: var(--panel2); color: var(--muted); text-align: right; cursor: pointer; }
 .head > .rn { z-index: 4; }
 .rn.on, .head > div.on { background: var(--accent-bg); color: #fff; }
@@ -213,9 +429,4 @@ function fit(i: number) {
 .rz:hover { background: var(--accent); }
 .alt > div:not(.rn):not(.sel) { background: #ffffff06; }
 .null { color: var(--muted); font-style: italic; }
-.menu { position: fixed; z-index: 10; min-width: 240px; padding: 4px 0; background: var(--panel2); border: 1px solid var(--border); box-shadow: 0 2px 8px #000a; font: 13px 'Segoe UI', sans-serif; line-height: 1.4; }
-.menu div { display: flex; justify-content: space-between; gap: 24px; padding: 4px 16px; cursor: pointer; }
-.menu div:hover { background: var(--accent-bg); }
-.menu kbd { color: var(--muted); font: inherit; }
-.menu hr { margin: 4px 0; border: 0; border-top: 1px solid var(--border); }
 </style>
