@@ -1,0 +1,239 @@
+// Conecta el autocompletado y el hover (sql/intellisense.ts) con Monaco.
+import { monaco } from './monaco'
+import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, type Item, type Table } from './sql/intellisense.ts'
+import { inCommentOrString } from './sql/lexer.ts'
+
+export interface SqlContext {
+  /** Base activa de la pestaña ('' si aún no se sabe: no se sugiere nada). */
+  database(): string
+  databases(): string[]
+  catalog(db: string): Promise<Catalog>
+}
+
+const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+const K = monaco.languages.CompletionItemKind
+const KIND = { table: K.Struct, view: K.Interface, column: K.Field, keyword: K.Keyword, procedure: K.Method, function: K.Function, snippet: K.Snippet, database: K.Folder }
+// orden en el widget: snippets, columnas, tablas, rutinas, bases, keywords
+const PRIO = { snippet: 0, column: 1, table: 2, view: 2, procedure: 3, function: 3, database: 4, keyword: 5 }
+
+/** catálogo de la base activa + tablas de otras bases que el statement referencia ("otraBase..tabla"), para resolver sus alias. */
+async function catalogForCtx(ctx: SqlContext, db: string, sql: string, skip?: string): Promise<Catalog> {
+  let cat = await ctx.catalog(db)
+  for (const d of crossDbNames(sql)) {
+    if (eq(d, db) || (skip && eq(d, skip))) continue
+    try {
+      const o = await ctx.catalog(d)
+      cat = { ...cat, tables: [...cat.tables, ...o.tables], routines: [...cat.routines, ...o.routines] }
+    } catch { /* base inexistente o sin permisos: se ignora */ }
+  }
+  return { ...cat, databases: ctx.databases() }
+}
+
+/**
+ * Tab expande directo, sin abrir el widget: "SELECT *|", "INSERT INTO t|", "UPDATE t SET|" o "EXEC proc|".
+ * Monaco solo pide sugerencias al TECLEAR un carácter disparador: con el cursor puesto a mano tras el "*" y Tab no pasaba nada.
+ * Sin snippet que expandir, Tab sigue siendo Tab (indentar).
+ */
+export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, ctx: SqlContext) {
+  // filtro local para no meterle latencia al Tab de indentar; el motor decide si de verdad hay snippet
+  const looksExpandable = (l: string) =>
+    /\*$/.test(l) || /\bSET$/i.test(l) || /\bINSERT\s+INTO\s+[[\]"\w.]+$/i.test(l) || /\bEXEC(UTE)?\s+[[\]"\w.]+$/i.test(l)
+
+  editor.addCommand(
+    monaco.KeyCode.Tab,
+    async () => {
+      const indent = () => editor.trigger('keyboard', 'tab', {})
+      const model = editor.getModel()
+      const pos = editor.getPosition()
+      const db = ctx.database()
+      if (!model || !pos || !db) return indent()
+      const before = model.getValueInRange({ startLineNumber: pos.lineNumber, startColumn: 1, endLineNumber: pos.lineNumber, endColumn: pos.column })
+      if (!looksExpandable(before) || inCommentOrString(model.getValue(), model.getOffsetAt(pos))) return indent()
+
+      try {
+        const sql = model.getValue()
+        const items = complete(sql, model.getOffsetAt(pos), await catalogForCtx(ctx, db, sql))
+        const snip = items.find(i => i.kind === 'snippet')
+        if (!snip) return indent()
+
+        // "*" o "alias.*" se reemplazan; si no, se separa de la palabra anterior
+        const charBefore = before.slice(-1)
+        const overwriteBefore = /\w+\.\*$/.exec(before)?.[0].length ?? (charBefore === '*' ? 1 : 0)
+        let text = snip.insert ?? snip.label
+        if (overwriteBefore === 0 && charBefore !== '' && !/\s/.test(charBefore)) text = ` ${text}`
+
+        // "DECLARE @p ..." de los OUTPUT va antes del EXEC; al caer antes del cursor, lo desplaza: se recalcula su posición
+        let at = pos
+        if (snip.leading !== undefined && snip.leadingAt !== undefined) {
+          const ep = model.getPositionAt(snip.leadingAt)
+          const shift = (snip.leading.match(/\n/g) ?? []).length
+          at = new monaco.Position(pos.lineNumber + shift, ep.lineNumber === pos.lineNumber ? pos.column - (ep.column - 1) : pos.column)
+          editor.executeEdits('exec-declare', [{ range: new monaco.Range(ep.lineNumber, ep.column, ep.lineNumber, ep.column), text: snip.leading }], [new monaco.Selection(at.lineNumber, at.column, at.lineNumber, at.column)])
+        }
+
+        // snippetController2 es el mismo que usa el widget: da la navegación con Tab entre los valores ($1, $2...)
+        const sc = editor.getContribution('snippetController2') as { insert: (t: string, o?: { overwriteBefore?: number }) => void } | null
+        if (sc?.insert) sc.insert(text, { overwriteBefore })
+        else editor.executeEdits('tab-expand', [{ range: new monaco.Range(at.lineNumber, at.column - overwriteBefore, at.lineNumber, at.column), text: text.replace(/\$\{\d+:?([^}]*)\}|\$\d+/g, '$1') }])
+      } catch {
+        indent()
+      }
+    },
+    '!suggestWidgetVisible && !inSnippetMode && editorTextFocus',
+  )
+}
+
+export function registerSqlProviders(ctx: SqlContext) {
+  let latest = 0 // respuestas fuera de orden: solo vale la del último pedido
+  const catalogFor = (db: string, sql: string, skip?: string) => catalogForCtx(ctx, db, sql, skip)
+
+  const completion = monaco.languages.registerCompletionItemProvider('sql', {
+    triggerCharacters: ['.', ' ', '*', '(', '@'],
+    provideCompletionItems: async (model, position, context) => {
+      const id = ++latest
+      const db = ctx.database()
+      if (!db) return { suggestions: [] }
+      const sql = model.getValue()
+      const cursor = model.getOffsetAt(position)
+      if (inCommentOrString(sql, cursor)) return { suggestions: [] }
+
+      try {
+        let cat: Catalog
+        // "otraBase.." / "otraBase.esquema." → solo tablas de esa base y esquema
+        const ref = detectDbRef(sql, cursor)
+        if (ref && !eq(ref.db, db)) {
+          try {
+            const other = await ctx.catalog(ref.db)
+            cat = {
+              ...other,
+              tables: other.tables.filter(t => eq(t.schema, ref.schema)),
+              routines: other.routines.filter(r => eq(r.schema, ref.schema)),
+              databases: ctx.databases(),
+            }
+          } catch {
+            cat = await catalogFor(db, sql)
+          }
+        } else {
+          cat = await catalogFor(db, sql, ref?.db)
+        }
+        if (id !== latest) return { suggestions: [] }
+
+        // solo se tecleó un espacio y no hay contexto claro: mejor callar que abrir el widget a cada espacio
+        const spaceTyped = context.triggerKind === monaco.languages.CompletionTriggerKind.TriggerCharacter && context.triggerCharacter === ' '
+        const items = complete(sql, cursor, cat, { quietGeneric: spaceTyped })
+
+        const line = position.lineNumber
+        const lineBefore = model.getValueInRange({ startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: position.column })
+        const word = model.getWordUntilPosition(position)
+        const typed = /[\w#$]*$/.exec(lineBefore)![0].length // incluye # y $, que Monaco no cuenta como parte de la palabra
+        const wordRange = { startLineNumber: line, endLineNumber: line, startColumn: position.column - typed, endColumn: Math.max(position.column, word.endColumn) }
+        const cursorRange = { startLineNumber: line, endLineNumber: line, startColumn: position.column, endColumn: position.column }
+        const charBefore = lineBefore.slice(-1)
+        // "*" o "alias.*" se reemplazan al expandir columnas
+        const starLen = /\w+\.\*$/.exec(lineBefore)?.[0].length ?? (charBefore === '*' ? 1 : 0)
+        const starRange = { ...cursorRange, startColumn: position.column - starLen }
+        // "@" no cuenta como parte de la palabra: el rango debe cubrirlo
+        const at = /@@?\w*$/.exec(lineBefore)
+        const atRange = at ? { ...cursorRange, startColumn: position.column - at[0].length } : null
+        // pegar el snippet a la palabra anterior ("SETId = ...") sería un error
+        const needsSpace = charBefore !== '' && charBefore !== '*' && charBefore !== '(' && !/\s/.test(charBefore)
+
+        return {
+          suggestions: items.map((it: Item, i) => {
+            const snippet = it.kind === 'snippet'
+            const star = snippet && starLen > 0
+            const raw = it.insert ?? it.label
+            let additionalTextEdits
+            if (it.leading !== undefined && it.leadingAt !== undefined) {
+              const p = model.getPositionAt(it.leadingAt)
+              additionalTextEdits = [{ range: { startLineNumber: p.lineNumber, startColumn: p.column, endLineNumber: p.lineNumber, endColumn: p.column }, text: it.leading }]
+            }
+            return {
+              label: it.label,
+              kind: KIND[it.kind],
+              detail: it.detail,
+              insertText: snippet && !star && needsSpace ? ` ${raw}` : raw,
+              // tabstops ($1, ${1:0}): Monaco los interpreta como snippet
+              insertTextRules: snippet || raw.includes('${') ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet : undefined,
+              preselect: snippet || undefined,
+              sortText: `${PRIO[it.kind]}${String(i).padStart(5, '0')}`,
+              range: snippet ? (star ? starRange : cursorRange) : (atRange ?? wordRange),
+              // "Base.." se inserta solo: al aceptarla se vuelve a abrir el widget para listar sus tablas
+              command: it.kind === 'database' ? { id: 'editor.action.triggerSuggest', title: '' } : undefined,
+              additionalTextEdits,
+            }
+          }),
+        }
+      } catch {
+        return { suggestions: [] } // sin catálogo (sin permisos, sin conexión): mejor sin sugerencias que romper el editor
+      }
+    },
+  })
+
+  const hov = monaco.languages.registerHoverProvider('sql', {
+    provideHover: async (model, position) => {
+      const db = ctx.database()
+      if (!db) return null
+      const sql = model.getValue()
+      const off = model.getOffsetAt(position)
+      if (inCommentOrString(sql, off)) return null
+      try {
+        const h = hover(sql, off, await catalogFor(db, sql))
+        if (!h) return null
+        const a = model.getPositionAt(h.s), b = model.getPositionAt(h.e)
+        return { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), contents: [{ value: markdown(h) }] }
+      } catch {
+        return null
+      }
+    },
+  })
+
+  return () => { completion.dispose(); hov.dispose() }
+}
+
+// ---------- tooltip ----------
+
+const cell = (s: string) => s.replace(/\|/g, '\\|')
+const MAX_ROWS = 60
+
+const TABLE_KIND: Record<Table['kind'], [string, string]> = {
+  Table: ['🗄️', 'Tabla'],
+  View: ['👁️', 'Vista'],
+  TableVariable: ['🧮', 'Variable tabla'],
+  TempTable: ['🗃️', 'Tabla temporal'],
+}
+
+function markdown(h: Hover): string {
+  const head = (icon: string, title: string, label: string) => `${icon} **${cell(title)}** \`${label}\`\n\n---\n\n`
+  const more = (n: number) => (n > MAX_ROWS ? `\n\n… y ${n - MAX_ROWS} más` : '')
+
+  if (h.kind === 'variable') return `${head('🔤', h.name, 'Variable')}\`${h.col?.type ?? ''}\``
+
+  if (h.kind === 'param' && h.param && h.routine) {
+    return `${head('🔧', h.param.name, 'Parámetro')}\`${h.param.type}\`${h.param.out ? ' · OUTPUT' : ''}\n\nde ${h.routine.schema}.${h.routine.name}`
+  }
+
+  if (h.kind === 'routine' && h.routine) {
+    const r = h.routine
+    const title = head(r.kind === 'Function' ? '📐' : '⚙️', `${r.schema}.${r.name}`, r.kind === 'Function' ? 'Función' : 'Procedimiento')
+    if (!r.params.length) return `${title}Sin parámetros.`
+    const rows = r.params.slice(0, MAX_ROWS).map(p => `| ${cell(p.name)} | \`${p.type}\` | ${p.out ? 'OUTPUT' : ''} |`)
+    return `${title}| Parámetro | Tipo | |\n|:---|:---|:---|\n${rows.join('\n')}${more(r.params.length)}`
+  }
+
+  if (h.kind === 'column' && h.col) {
+    const title = head('📌', h.qualifier ? `${h.qualifier}.${h.name}` : h.name, 'Columna')
+    const c = h.col
+    return `${title}| Columna | Tipo | |\n|:---|:---|:---|\n| ${c.pk ? '🔑 ' : ''}${cell(c.name)} | \`${c.type}\` | ${c.nullable ? '' : 'NOT NULL'} |${h.table ? `\n\nde ${h.table.schema ? `${h.table.schema}.` : ''}${h.table.name}` : ''}`
+  }
+
+  if (h.table) {
+    const t = h.table
+    const [icon, label] = TABLE_KIND[t.kind]
+    const title = head(icon, t.schema ? `${t.schema}.${t.name}` : t.name, label)
+    if (!t.cols.length) return `${title}Sin columnas.`
+    const rows = t.cols.slice(0, MAX_ROWS).map(c => `| ${c.pk ? '🔑 ' : ''}${cell(c.name)} | \`${c.type}\` | ${c.nullable ? '' : 'NOT NULL'} |`)
+    return `${title}| Columna | Tipo | |\n|:---|:---|:---|\n${rows.join('\n')}${more(t.cols.length)}`
+  }
+  return ''
+}

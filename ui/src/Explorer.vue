@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { execute } from './api'
+import { invalidate } from './catalog'
 
 type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col'
 interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[] }
@@ -34,6 +35,7 @@ async function rows(sql: string) {
 
 async function load() {
   err.value = ''
+  invalidate() // refrescar el explorador también relee el catálogo del autocompletado
   try {
     const names = (await rows('SELECT name FROM sys.databases ORDER BY name')).map(r => r[0])
     roots.value = names.map(name => node({ label: name, kind: 'db', db: name }))

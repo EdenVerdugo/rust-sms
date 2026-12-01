@@ -6,8 +6,10 @@ import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
 import Grid from './Grid.vue'
 import Options from './Options.vue'
+import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
 import { settings } from './settings'
+import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
@@ -114,6 +116,7 @@ async function run() {
   try {
     if (t.db && t.db !== t.applied) { await execute(t.id, 'USE ' + q(t.db)); t.applied = t.db }
     await runQuery(t.id, sql, onEv, { maxRows: settings.maxRows, db: t.db })
+    if (/\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
     t.msg = `${t.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms`
   } catch (e) {
     t.msg = String(e); t.err = true
@@ -157,6 +160,18 @@ async function doExport(fmt: Format) {
   }
 }
 
+// una pestaña nueva todavía no sabe en qué base está: se lee de su conexión (el autocompletado la necesita)
+async function refreshDb(t: Tab) {
+  if (!connected.value || t.db || t.running) return
+  try {
+    const [[[name]]] = (await execute(t.id, 'SELECT DB_NAME()')).map(r => r.rows)
+    if (!t.db) t.db = t.applied = String(name)
+  } catch { /* sin conexión todavía */ }
+}
+watch([connected, active], () => cur.value && refreshDb(cur.value))
+// calienta el catálogo de la base activa para que el primer autocompletado no espere
+watch(() => [connected.value, cur.value?.db] as const, ([ok, db]) => { if (ok && db) getCatalog(db).catch(() => {}) }, { immediate: true })
+
 function onConnected(p: Profile) {
   profile.value = p
   // las conexiones de las pestañas son nuevas: su base vuelve a ser la inicial del servidor
@@ -165,6 +180,7 @@ function onConnected(p: Profile) {
 
 async function switchConn() {
   await disconnect()
+  invalidate()
   profile.value = null
   dbs.value = []
 }
@@ -178,7 +194,13 @@ onMounted(() => {
     theme: 'sms-dark', automaticLayout: true, minimap: { enabled: false }, fontSize: settings.fontSize,
     fontFamily: "'Cascadia Code', Consolas, monospace", padding: { top: 8 }, scrollBeyondLastLine: false,
     dropIntoEditor: { enabled: true },
+    // sugerencias solo del catálogo (no palabras del texto), Tab acepta y los snippets van arriba
+    wordBasedSuggestions: 'off', tabCompletion: 'on', acceptSuggestionOnEnter: 'off', // Enter solo salta de línea; Tab acepta
+ snippetSuggestions: 'top', quickSuggestions: { other: true, comments: false, strings: false },
   })
+  const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: getCatalog }
+  registerSqlProviders(sqlCtx)
+  registerTabExpand(editor, sqlCtx)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run)
