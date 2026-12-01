@@ -43,6 +43,23 @@ const asideW = ref(Number(store.get('asideW')) || 270)
 const collapsed = ref(store.get('collapsed') === '1')
 const setCollapsed = (v: boolean) => { collapsed.value = v; store.set('collapsed', v ? '1' : '0') }
 
+// altura y estado del panel de resultados, recordados entre sesiones
+const resH = ref(Number(store.get('resH')) || 300)
+const resCollapsed = ref(store.get('resCollapsed') === '1')
+const setResCollapsed = (v: boolean) => { resCollapsed.value = v; store.set('resCollapsed', v ? '1' : '0') }
+
+function startHSplit(e: MouseEvent) {
+  const sec = (e.currentTarget as HTMLElement).closest('section')!.getBoundingClientRect()
+  const move = (ev: MouseEvent) => { resH.value = Math.round(Math.min(sec.height - 200, Math.max(80, sec.bottom - ev.clientY))) }
+  const up = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+    store.set('resH', String(resH.value))
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+
 function startSplit() {
   const move = (e: MouseEvent) => { asideW.value = Math.min(700, Math.max(160, e.clientX)) }
   const up = () => {
@@ -94,6 +111,7 @@ async function run() {
   if (!sql) return
   t.running = true; t.msg = ''; t.err = false
   t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'
+  if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const t0 = performance.now()
   let truncated = false, dropped = 0
   const note = (m: Msg) => { if (t.msgs.length < MAX_MSGS) t.msgs.push(m); else dropped++ }
@@ -248,33 +266,40 @@ onMounted(() => {
 
         <div ref="host" class="editor" />
 
-        <div class="results">
-          <template v-if="cur && (cur.sets.length || cur.msgs.length)">
-            <div class="sets">
+        <div v-if="!resCollapsed" class="hsplit" title="Arrastra para cambiar la altura · doble clic para contraer" @mousedown.prevent="startHSplit" @dblclick="setResCollapsed(true)" />
+        <div :class="['results', { collapsed: resCollapsed }]" :style="resCollapsed ? undefined : { height: resH + 'px' }">
+          <div class="sets">
+            <button class="ghost tog" :title="resCollapsed ? 'Mostrar resultados' : 'Contraer resultados'" @click="setResCollapsed(!resCollapsed)">{{ resCollapsed ? '▴' : '▾' }}</button>
+            <template v-if="cur && (cur.sets.length || cur.msgs.length)">
               <button
                 v-for="(s, i) in cur.sets"
                 :key="i"
-                :class="['ghost', { on: cur.view === 'grid' && i === cur.sel }]"
-                @click="cur.sel = i; cur.view = 'grid'"
+                :class="['ghost', { on: !resCollapsed && cur.view === 'grid' && i === cur.sel }]"
+                @click="cur.sel = i; cur.view = 'grid'; setResCollapsed(false)"
               >Resultado {{ i + 1 }} <small>{{ s.n }}</small></button>
-              <button :class="['ghost', { on: cur.view === 'msgs' }]" @click="cur.view = 'msgs'">
+              <button :class="['ghost', { on: !resCollapsed && cur.view === 'msgs' }]" @click="cur.view = 'msgs'; setResCollapsed(false)">
                 Mensajes <small v-if="cur.msgs.length">{{ cur.msgs.length }}</small>
               </button>
-              <span class="sp" />
-              <template v-if="cur.sets[cur.sel]">
-                <span class="muted">Exportar</span>
-                <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
-                <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>
-              </template>
-            </div>
-            <div v-if="cur.view === 'msgs'" class="msgs">
-              <div v-for="(m, i) in cur.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
-            </div>
-            <div v-else-if="cur.sets[cur.sel]" class="grid-wrap">
-              <Grid :rs="cur.sets[cur.sel]" :key="active + cur.sel" />
-            </div>
+            </template>
+            <span v-else class="muted">Resultados</span>
+            <span class="sp" />
+            <template v-if="cur?.sets[cur.sel]">
+              <span class="muted">Exportar</span>
+              <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
+              <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>
+            </template>
+          </div>
+          <template v-if="!resCollapsed">
+            <template v-if="cur && (cur.sets.length || cur.msgs.length)">
+              <div v-if="cur.view === 'msgs'" class="msgs">
+                <div v-for="(m, i) in cur.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
+              </div>
+              <div v-else-if="cur.sets[cur.sel]" class="grid-wrap">
+                <Grid :rs="cur.sets[cur.sel]" :key="active + cur.sel" />
+              </div>
+            </template>
+            <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
           </template>
-          <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
         </div>
       </section>
     </div>
@@ -318,7 +343,11 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .hint { margin-left: auto; color: var(--muted); font-size: 12px; }
 
 .editor { flex: 1; min-height: 80px; }
-.results { display: flex; flex: 1; flex-direction: column; min-height: 80px; border-top: 1px solid var(--border); background: var(--bg); }
+.hsplit { flex: none; height: 4px; cursor: row-resize; background: var(--border); }
+.hsplit:hover { background: var(--accent); }
+.results { display: flex; flex: none; flex-direction: column; min-height: 34px; max-height: calc(100% - 200px); background: var(--bg); }
+.results.collapsed { border-top: 1px solid var(--border); }
+.tog { padding: 2px 8px; }
 .grid-wrap { flex: 1; min-height: 0; }
 .sets { display: flex; gap: 4px; padding: 4px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .sets .on { background: var(--accent-bg); }
