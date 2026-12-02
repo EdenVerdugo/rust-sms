@@ -32,7 +32,7 @@ import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles,
 import type { MenuItem } from './menu'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
-import { settings } from './settings'
+import { confirmMode, settings } from './settings'
 import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
@@ -535,6 +535,8 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
   }
   if (planDropped) r.msgs.push({ text: `Plan real limitado a las primeras ${planXmls.length} instrucciones; se omitieron ${planDropped.toLocaleString()} planes más (el procedimiento ejecutó muchas más).`, warn: true })
   if (dropped) r.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
+  // sin filas ni mensajes (ALTER PROCEDURE, CREATE, SET…): se avisa que terminó, como SSMS, en vez de dejar el panel vacío
+  if (!r.sets.length && !r.msgs.length && !r.err && r.msg !== 'cancelado') r.msgs.push({ text: `Comandos completados correctamente. (${Math.round(performance.now() - t0)} ms)` })
   if (!r.sets.length && !r.err) r.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
   if (truncated) r.msg += ' · truncado'
   return { cancelled: r.msg === 'cancelado', truncated, ms: Math.round(performance.now() - t0) }
@@ -542,7 +544,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
 
 /** Pide confirmación si la consulta tiene sentencias destructivas (según Opciones → Seguridad). true = seguir. */
 async function confirmDestructive(sql: string, where: string): Promise<boolean> {
-  const hits = needsConfirmation(findDestructive(sql), settings.confirmMode)
+  const hits = needsConfirmation(findDestructive(sql), confirmMode())
   if (!hits.length) return true
   const bad = severe(hits)
   const r = await ask(bad ? '⚠ Sentencia destructiva' : 'Confirmar cambios', `${hits.map(describe).join('\n')}\n\nSe ejecutará en: ${where}`, [
@@ -635,7 +637,7 @@ async function runMulti(t: Tab) {
   const sql = selectedSql()
   if (!sql) return
   await refreshProfileNames()
-  const hits = needsConfirmation(findDestructive(sql), settings.confirmMode)
+  const hits = needsConfirmation(findDestructive(sql), confirmMode())
   const risky = severe(hits)
   const ok = await ask(`Ejecutar en ${m.targets.length} destinos`, `${m.targets.map(targetLabel).join('\n')}${hits.length ? `\n\n⚠ ${hits.map(describe).join('\n⚠ ')}\n\nSe aplicará en TODOS esos destinos.` : ''}`, [
     { label: 'Cancelar', value: 'no', focus: risky },

@@ -65,15 +65,16 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
 
       <section>
         <h3>Seguridad</h3>
-        <label>
+        <label class="chk">
+          <input v-model="settings.confirmDestructive" type="checkbox" />
           Confirmar antes de ejecutar sentencias que modifican o borran
-          <select v-model="settings.confirmMode">
-            <option value="all">DELETE, UPDATE, DROP, TRUNCATE y MERGE (recomendado)</option>
-            <option value="unfiltered">Solo sin WHERE, TRUNCATE y DROP</option>
-            <option value="off">Nunca</option>
-          </select>
-          <small>Se pide confirmación mostrando qué sentencia es, sobre qué objeto y en qué conexión y base se ejecutará. No se avisa de tablas temporales (#t) ni de lo que hay dentro de un CREATE PROCEDURE, TRIGGER, FUNCTION o VIEW. Al ejecutar en varios servidores siempre se confirma.</small>
         </label>
+        <small>DELETE, UPDATE, DROP, TRUNCATE y MERGE: se muestra qué sentencia es, sobre qué objeto y en qué conexión y base se ejecutará. No se avisa de tablas temporales (#t) ni de lo que hay dentro de un CREATE PROCEDURE, TRIGGER, FUNCTION o VIEW. Al ejecutar en varios servidores siempre se confirma.</small>
+        <label class="chk" :class="{ off: !settings.confirmDestructive }">
+          <input v-model="settings.confirmOnlyUnfiltered" type="checkbox" :disabled="!settings.confirmDestructive" />
+          Confirmar solo las sentencias sin WHERE (más TRUNCATE y DROP)
+        </label>
+        <small>Un DELETE o UPDATE con WHERE se ejecuta sin preguntar; el que va sin filtro (afecta todas las filas), TRUNCATE y DROP sí piden confirmación.</small>
       </section>
 
       <section>
@@ -128,6 +129,9 @@ label { display: flex; flex-direction: column; gap: 6px; }
 label input { width: 160px; }
 small { color: var(--muted); line-height: 1.5; }
 small.bad { color: var(--danger); }
+.chk { display: flex; flex-direction: row; align-items: center; gap: 8px; margin-top: 6px; }
+.chk input { width: auto; }
+.chk.off { opacity: 0.5; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 footer { display: flex; align-items: center; padding: 12px 18px; }
 .sp { flex: 1; }
