@@ -652,6 +652,16 @@ async function runMulti(t: Tab) {
   }
 }
 
+// aplica el script de edición de la grilla por la conexión de la pestaña (o del destino que se ve en varios servidores)
+async function applyGridEdits(script: string) {
+  const t = cur.value
+  if (!t) throw new Error('No hay una pestaña activa.')
+  if (t.running) throw new Error('Espera a que termine la ejecución en curso.')
+  const m = t.multi
+  const g = m ? m.targets.find(x => targetKey(x) === m.active) : undefined
+  await execute(g ? connKey(t.id, g) : t.id, script, g ? g.db : t.db, undefined, g?.profileId)
+}
+
 // cancelar: la conexión de la pestaña o, en varios servidores, la de cada destino que sigue corriendo
 function cancelCur() {
   const t = cur.value
@@ -979,7 +989,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
                 <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
               <div v-else-if="res.sets[res.sel]" class="grid-wrap">
-                <Grid :rs="res.sets[res.sel]" :sql="cur!.lastSql" :db="resDb" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
+                <Grid :rs="res.sets[res.sel]" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>

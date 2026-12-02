@@ -1,5 +1,10 @@
+<script lang="ts">
+// Cambios sin aplicar por resultado: cambiar de pestaña o de result set vuelve a crear la grilla, y no deben perderse.
+export const editStore = new WeakMap<object, { pending: Map<string, unknown>; removed: Set<number>; done: Map<string, unknown>; gone: Set<number>; editing: boolean }>()
+</script>
+
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, toRaw, watch } from 'vue'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type { DataSet, Value } from './api'
 import { arrayRows } from './rowstore'
@@ -8,6 +13,8 @@ import { display, suggestKind, type ColumnFormat } from './colformat'
 import ColumnFormatDialog from './ColumnFormat.vue'
 import { extractTableName, parseExecCall, parseTableRef, toCSharp, toDelete, toEndpoint, toInsert, toTypeScript, toUpdate, toZod, type Data } from './codegen'
 import ContextMenu from './ContextMenu.vue'
+import EditReview from './EditReview.vue'
+import { buildScript, isEditableType, parseInput, sameValue, type Col as ECol } from './gridedit'
 import { headBytes, isHex, numericStats, sniff } from './binary'
 import { exportSet, saveBinary } from './export'
 import type { MenuItem } from './menu'
@@ -15,7 +22,7 @@ import { detectKind, isImageUrl, prettyJson, prettyXml } from './pretty'
 import ValueViewer from './ValueViewer.vue'
 
 // sql = consulta que produjo el resultado (de ahí sale la tabla de origen); db = base activa de la pestaña
-const props = defineProps<{ rs: DataSet; sql?: string; db?: string }>()
+const props = defineProps<{ rs: DataSet; sql?: string; db?: string; apply?: (script: string) => Promise<void> }>()
 const emit = defineEmits<{ open: [title: string, text: string, language: string]; notify: [message: string] }>()
 
 const RH = 24, W = 160, RN = 48 // alto de fila fijo (permite virtualizar), ancho por defecto, ancho del número de fila
@@ -204,6 +211,178 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
   }
 }
 
+
+// ---------- edición de datos ----------
+// Se puede editar si el resultado sale de una sola tabla y trae su llave primaria. Los cambios quedan pendientes (marcados) y se
+// aplican juntos desde «Revisar y aplicar», en una transacción.
+
+interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; nullable: boolean[]; label: string }
+const plan = ref<Plan | null>(null)
+const why = ref('') // por qué es de solo lectura
+const editing = ref(false)
+const pending = ref(new Map<string, Value>()) // "fila:columna" → valor nuevo, sin aplicar
+const removed = ref(new Set<number>()) // filas marcadas para eliminar, sin aplicar
+const done = ref(new Map<string, Value>()) // ya aplicados: se ven con el valor nuevo y sin marca
+const gone = ref(new Set<number>()) // filas ya eliminadas en el servidor
+const editor = ref<{ r: number; c: number; text: string } | null>(null)
+const editorInput = ref<HTMLInputElement[] | HTMLInputElement>()
+const review = ref<{ script: string; updates: number; deletes: number; error: string; busy: boolean } | null>(null)
+
+const ck = (r: number, c: number) => `${r}:${c}`
+const changes = computed(() => pending.value.size + removed.value.size)
+const val = (r: number, c: number, v: Value): Value => (pending.value.has(ck(r, c)) ? pending.value.get(ck(r, c))! : done.value.has(ck(r, c)) ? done.value.get(ck(r, c))! : v)
+const rowGone = (r: number) => removed.value.has(r) || gone.value.has(r)
+
+function resetEdits() {
+  editor.value = null; review.value = null
+  const s = editStore.get(toRaw(props.rs)) // si esta grilla ya tenía cambios (se volvió a mostrar), se recuperan
+  editing.value = s?.editing ?? false
+  pending.value = (s?.pending as Map<string, Value>) ?? new Map()
+  removed.value = s?.removed ?? new Set()
+  done.value = (s?.done as Map<string, Value>) ?? new Map()
+  gone.value = s?.gone ?? new Set()
+}
+watch([pending, removed, done, gone, editing], () => editStore.set(toRaw(props.rs), { pending: pending.value, removed: removed.value, done: done.value, gone: gone.value, editing: editing.value }))
+
+const READ_ONLY_SQL = /\b(join|union|except|intersect|distinct|group\s+by|pivot|unpivot|apply|into|over\s*\()/i
+
+async function analyze() {
+  plan.value = null; why.value = ''
+  if (!props.apply) return
+  const sql = (props.sql ?? '').replace(/--.*$/gm, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/'(?:[^']|'')*'/g, "''")
+  if (!/^\s*select\b/i.test(sql) || /;\s*\S/.test(sql)) { why.value = 'Solo se editan consultas SELECT de una sola tabla.'; return }
+  if (READ_ONLY_SQL.test(sql)) { why.value = 'La consulta combina tablas o agrupa: solo se editan resultados de una sola tabla.'; return }
+  const raw = extractTableName(props.sql ?? '')
+  const ref = raw ? parseTableRef(raw) : null
+  const db = ref?.database ?? props.db
+  if (!ref || !db) { why.value = 'No se pudo determinar la tabla de origen.'; return }
+  try {
+    const cat = await getCatalog(db)
+    const t = cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table))
+    if (!t) { why.value = `${ref.table} no es una tabla (las vistas no se editan).`; return }
+    const pk = t.cols.filter(c => c.pk).map(c => c.name)
+    if (!pk.length) { why.value = `${t.name} no tiene llave primaria: no se sabe qué fila cambiar.`; return }
+    const keyIdx = pk.map(n => props.rs.columns.findIndex(c => eq(c, n)))
+    if (keyIdx.includes(-1)) { why.value = `El resultado debe incluir la llave primaria (${pk.join(', ')}).`; return }
+    const canEdit = props.rs.columns.map((name, i) => {
+      const col = t.cols.find(c => eq(c.name, name))
+      return !!col && !col.pk && !col.identity && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type)
+    })
+    if (!canEdit.some(Boolean)) { why.value = 'Ninguna columna del resultado se puede editar.'; return }
+    plan.value = {
+      tableRef: `[${db}].[${t.schema}].[${t.name}]`,
+      keys: keyIdx.map(i => ({ name: props.rs.columns[i], type: props.rs.types[i] })),
+      keyIdx,
+      canEdit,
+      nullable: props.rs.columns.map(name => t.cols.find(c => eq(c.name, name))?.nullable ?? true),
+      label: `${t.schema}.${t.name}`,
+    }
+  } catch (e) {
+    why.value = `No se pudo leer el catálogo: ${e}`
+  }
+}
+watch(() => props.rs, () => { resetEdits(); void analyze() }, { immediate: true })
+
+function selectCell(r: number, c: number) {
+  anchor = { r, c }
+  ranges.value = [{ r0: r, r1: r, c0: c, c1: c }]
+  const b = box.value
+  if (b) { // que la celda quede a la vista
+    const y = r * RH
+    if (y < b.scrollTop) b.scrollTop = y
+    else if (y + RH * 2 > b.scrollTop + b.clientHeight) b.scrollTop = y + RH * 2 - b.clientHeight
+  }
+}
+
+function startEdit(r: number, c: number, initial?: string) {
+  const p = plan.value
+  if (!editing.value || !p || !p.canEdit[c] || rowGone(r) || r >= props.rs.n) return
+  const v = val(r, c, props.rs.rows.get(r, c))
+  editor.value = { r, c, text: initial ?? (v === null ? '' : String(v)) }
+  selectCell(r, c)
+  void nextTick(() => {
+    const el = Array.isArray(editorInput.value) ? editorInput.value[0] : editorInput.value
+    el?.focus()
+    if (initial === undefined) el?.select()
+  })
+}
+
+function setCell(r: number, c: number, value: Value) {
+  const orig = props.rs.rows.get(r, c)
+  const next = new Map(pending.value)
+  if (sameValue(orig, value) && !done.value.has(ck(r, c))) next.delete(ck(r, c))
+  else if (sameValue(val(r, c, orig), value)) return
+  else next.set(ck(r, c), value)
+  pending.value = next
+}
+
+/** Confirma lo escrito: dr/dc mueven la selección (Enter baja, Tab avanza). Devuelve false si el valor no es válido. */
+function commit(dr = 0, dc = 0): boolean {
+  const e = editor.value, p = plan.value
+  if (!e || !p) return true
+  const parsed = parseInput(e.text, props.rs.types[e.c])
+  if (!parsed.ok) { notify(`${props.rs.columns[e.c]}: ${parsed.error}`); return false }
+  if (parsed.value === null && !p.nullable[e.c]) { notify(`${props.rs.columns[e.c]} no admite NULL.`); return false }
+  editor.value = null
+  setCell(e.r, e.c, parsed.value)
+  if (dr || dc) selectCell(Math.min(props.rs.n - 1, Math.max(0, e.r + dr)), Math.min(nC.value - 1, Math.max(0, e.c + dc)))
+  box.value?.focus()
+  return true
+}
+function cancelEdit() { editor.value = null; box.value?.focus() }
+function onBlur() { if (editor.value && !commit()) cancelEdit() } // al salir con el mouse: se confirma, o se descarta si no es válido
+
+function setNull(r: number, c: number) {
+  if (!plan.value?.canEdit[c] || !plan.value.nullable[c]) return notify('Esta columna no admite NULL.')
+  setCell(r, c, null)
+}
+function undoCell(r: number, c: number) { const n = new Map(pending.value); n.delete(ck(r, c)); pending.value = n }
+function markRemoved(R: number[], on: boolean) {
+  const n = new Set(removed.value)
+  for (const r of R) { if (on && !gone.value.has(r)) n.add(r); else n.delete(r) }
+  removed.value = n
+}
+function discard() { pending.value = new Map(); removed.value = new Set(); editor.value = null }
+
+function openReview() {
+  const p = plan.value
+  if (!p) return
+  const rows = new Map<number, { col: ECol; value: Value; c: number }[]>()
+  for (const [k, v] of pending.value) {
+    const [r, c] = k.split(':').map(Number)
+    if (removed.value.has(r)) continue // una fila que se elimina no necesita su UPDATE
+    if (!rows.has(r)) rows.set(r, [])
+    rows.get(r)!.push({ col: { name: props.rs.columns[c], type: props.rs.types[c] }, value: v, c })
+  }
+  const keyOf = (r: number) => p.keyIdx.map(i => props.rs.rows.get(r, i))
+  const updates = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([r, sets]) => ({ key: keyOf(r), set: sets.sort((a, b) => a.c - b.c).map(s => ({ col: s.col, value: s.value })) }))
+  const deletes = [...removed.value].sort((a, b) => a - b).map(keyOf)
+  review.value = { script: buildScript(p.tableRef, p.keys, updates, deletes), updates: updates.length, deletes: deletes.length, error: '', busy: false }
+}
+
+async function applyReview() {
+  const rv = review.value
+  if (!rv || !props.apply) return
+  rv.busy = true; rv.error = ''
+  try {
+    await props.apply(rv.script)
+  } catch (e) {
+    rv.busy = false
+    rv.error = String(e)
+    return
+  }
+  // lo aplicado pasa a verse como dato normal; las filas eliminadas quedan tachadas hasta volver a ejecutar la consulta
+  const d = new Map(done.value)
+  for (const [k, v] of pending.value) { const r = Number(k.split(':')[0]); if (!removed.value.has(r)) d.set(k, v) }
+  done.value = d
+  gone.value = new Set([...gone.value, ...removed.value])
+  const u = rv.updates, x = rv.deletes
+  pending.value = new Map(); removed.value = new Set(); review.value = null
+  notify(`Cambios aplicados: ${u} ${u === 1 ? 'fila actualizada' : 'filas actualizadas'}${x ? `, ${x} ${x === 1 ? 'eliminada' : 'eliminadas'}` : ''}.`)
+}
+
+function toggleEdit() { editing.value = !editing.value; editor.value = null; box.value?.focus() }
+
 function toInsertSql(scope: 'sel' | 'all') {
   const d = scope === 'all' ? allData() : selData()
   if (!d) return
@@ -269,6 +448,7 @@ function openViewer(r: number, c: number) {
 
 // doble clic: abre el visor si hay algo que ver (binario, JSON, XML, imagen por URL o un texto que no cabe en la celda)
 function onDbl(r: number, c: number) {
+  if (editing.value && plan.value?.canEdit[c] && !rowGone(r)) return startEdit(r, c)
   const v = cell(r, c)
   if (v === null || v === undefined) return
   const text = String(v)
@@ -332,6 +512,20 @@ const items = computed<MenuItem[]>(() => {
     out.push({ sep: true })
   }
 
+  if (editing.value && plan.value && m.mode !== 'col') {
+    const { R } = selRC()
+    const one = m.mode === 'cell' && R.length === 1 && selRC().C.length === 1
+    const ok = one && plan.value.canEdit[m.col] && !rowGone(m.row)
+    out.push(
+      { label: 'Editar celda', hint: 'F2', disabled: !ok, action: () => startEdit(m.row, m.col) },
+      { label: 'Poner NULL', hint: 'Ctrl+0', disabled: !ok || !plan.value.nullable[m.col], action: () => setNull(m.row, m.col) },
+      { label: 'Deshacer el cambio de la celda', disabled: !one || !pending.value.has(ck(m.row, m.col)), action: () => undoCell(m.row, m.col) },
+      { sep: true },
+      { label: R.length > 1 ? `Eliminar ${R.length} filas` : 'Eliminar fila', hint: 'Supr', disabled: !R.length || R.every(rowGone), action: () => markRemoved(R, true) },
+      { label: 'Quitar la marca de eliminación', disabled: !R.some(r => removed.value.has(r)), action: () => markRemoved(R, false) },
+      { sep: true },
+    )
+  }
   out.push(
     { label: 'Copiar', hint: 'Ctrl+C', disabled: !has, action: () => copy(false) },
     { label: 'Copiar con encabezados', hint: 'Ctrl+Shift+C', disabled: !has, action: () => copy(true) },
@@ -412,6 +606,14 @@ function applyFormat(fmt: ColumnFormat | null) {
 
 function key(e: KeyboardEvent) {
   if (e.key === 'Escape') closeMenu()
+  if (editing.value && !editor.value) {
+    const one = ranges.value.length === 1 && ranges.value[0].r0 === ranges.value[0].r1 && ranges.value[0].c0 === ranges.value[0].c1
+    const g = ranges.value[ranges.value.length - 1]
+    if (one && (e.key === 'F2' || e.key === 'Enter')) { startEdit(g.r0, g.c0); e.preventDefault(); return }
+    if (one && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { startEdit(g.r0, g.c0, e.key); e.preventDefault(); return }
+    if (e.key === 'Delete' && ranges.value.length && ranges.value.every(x => x.c0 === 0 && x.c1 === nC.value - 1)) { markRemoved(selRC().R, true); e.preventDefault(); return }
+    if ((e.ctrlKey || e.metaKey) && e.key === '0' && one) { setNull(g.r0, g.c0); e.preventDefault(); return }
+  }
   if (!(e.ctrlKey || e.metaKey)) return
   const k = e.key.toLowerCase()
   if (k === 'c') { copy(e.shiftKey); e.preventDefault() }
@@ -474,7 +676,7 @@ function fit(i: number) {
       </div>
     </div>
     <div class="body" :style="{ height: rs.n * RH + 'px', width }">
-      <div v-for="(r, i) in slice" :key="from + i" :class="['row', { alt: (from + i) % 2 }]" :style="{ top: (from + i) * RH + 'px' }">
+      <div v-for="(r, i) in slice" :key="from + i" :class="['row', { alt: (from + i) % 2, del: rowGone(from + i) }]" :style="{ top: (from + i) * RH + 'px' }">
         <div
           class="rn"
           :class="{ on: rowOn(from + i) }"
@@ -486,21 +688,48 @@ function fit(i: number) {
         <div
           v-for="(v, j) in r"
           :key="j"
-          :class="{ null: v === null, sel: inSel(from + i, j) }"
+          :class="{ null: val(from + i, j, v) === null, sel: inSel(from + i, j), chg: pending.has(ck(from + i, j)), ed: editing && plan?.canEdit[j] }"
           :style="{ width: ws[j] + 'px' }"
           @mousedown.prevent="down('cell', from + i, j, $event)"
           @mouseenter="over('cell', from + i, j)"
           @contextmenu.prevent="ctx($event, 'cell', from + i, j)"
           @dblclick="onDbl(from + i, j)"
-        >{{ show(v, j) }}</div>
+        >
+          <input
+            v-if="editor && editor.r === from + i && editor.c === j"
+            ref="editorInput"
+            v-model="editor.text"
+            class="cellinput"
+            @mousedown.stop
+            @keydown.enter.prevent.stop="commit(1, 0)"
+            @keydown.tab.prevent.stop="commit(0, $event.shiftKey ? -1 : 1)"
+            @keydown.esc.prevent.stop="cancelEdit"
+            @keydown.stop
+            @blur="onBlur"
+          />
+          <template v-else>{{ show(val(from + i, j, v), j) }}</template>
+        </div>
       </div>
     </div>
   </div>
-  <div v-if="stats" class="stats">
-    <b>{{ stats.count.toLocaleString() }}</b> {{ stats.count === 1 ? 'celda seleccionada' : 'celdas seleccionadas' }}
-    <template v-if="stats.numeric > 1"> · suma <b>{{ fmt(stats.sum) }}</b> · promedio <b>{{ fmt(stats.sum / stats.numeric) }}</b></template>
-    <template v-else-if="stats.approx"> · selección grande: sin suma</template>
+  <div v-if="stats || plan || why" class="stats">
+    <span v-if="stats" class="st">
+      <b>{{ stats.count.toLocaleString() }}</b> {{ stats.count === 1 ? 'celda seleccionada' : 'celdas seleccionadas' }}
+      <template v-if="stats.numeric > 1"> · suma <b>{{ fmt(stats.sum) }}</b> · promedio <b>{{ fmt(stats.sum / stats.numeric) }}</b></template>
+      <template v-else-if="stats.approx"> · selección grande: sin suma</template>
+    </span>
+    <span class="sp" />
+    <template v-if="plan">
+      <template v-if="editing && changes">
+        <b>{{ changes }}</b> {{ changes === 1 ? 'cambio pendiente' : 'cambios pendientes' }}
+        <button class="sm primary" @click="openReview">Revisar y aplicar…</button>
+        <button class="sm" @click="discard">Descartar</button>
+      </template>
+      <button :class="['sm', { on: editing }]" :disabled="editing && changes > 0" :title="editing ? (changes ? 'Aplica o descarta los cambios pendientes primero' : 'Volver a solo lectura') : `Editar celdas de ${plan.label}: doble clic o F2; los cambios se aplican juntos al final`" @click="toggleEdit">✎ {{ editing ? 'Terminar edición' : 'Editar datos' }}</button>
+    </template>
+    <span v-else-if="why" class="ro" :title="why">🔒 Solo lectura</span>
   </div>
+  <EditReview v-if="review" :script="review.script" :updates="review.updates" :deletes="review.deletes" :error="review.error" :busy="review.busy" :where="plan?.label ?? ''" @apply="applyReview" @cancel="review = null" />
   <ValueViewer v-if="viewer" :title="viewer.title" :value="viewer.value" :kind="viewer.kind" @close="viewer = null" @notify="notify" />
   </div>
 </template>
@@ -508,8 +737,17 @@ function fit(i: number) {
 <style scoped>
 .gwrap { display: flex; flex-direction: column; height: 100%; }
 .grid { flex: 1; min-height: 0; overflow: auto; font: 12px/24px Consolas, monospace; outline: none; user-select: none; }
-.stats { flex: none; padding: 2px 10px; border-top: 1px solid var(--border); background: var(--panel); color: var(--muted); font: 12px/20px "Segoe UI", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stats { flex: none; display: flex; align-items: center; gap: 8px; padding: 2px 10px; border-top: 1px solid var(--border); background: var(--panel); color: var(--muted); font: 12px/20px "Segoe UI", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .stats b { color: var(--text); font-weight: 600; }
+.stats .st { overflow: hidden; text-overflow: ellipsis; }
+.stats .sp { flex: 1; }
+.stats .sm { padding: 0 10px; line-height: 18px; font-size: 12px; }
+.stats .sm.on { border-color: var(--accent); background: var(--accent-bg); }
+.ro { cursor: help; }
+.ed { cursor: cell; }
+.chg { background: #5c4a14 !important; color: #fff; }
+.del > div:not(.rn) { text-decoration: line-through; opacity: 0.45; }
+.cellinput { width: 100%; height: 22px; margin: 0; padding: 0 4px; box-sizing: border-box; font: inherit; border: 1px solid var(--accent); border-radius: 3px; background: var(--bg); color: var(--text); user-select: text; }
 .head { display: flex; position: sticky; top: 0; z-index: 3; background: var(--panel2); font-weight: 600; }
 .body { position: relative; }
 .row { display: flex; position: absolute; height: 24px; }
