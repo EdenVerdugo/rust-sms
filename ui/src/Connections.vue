@@ -2,7 +2,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { connectProfile, deleteProfile, listProfiles, saveProfile, type Profile } from './api'
 
-const emit = defineEmits<{ connected: [p: Profile] }>()
+import { update, updating, updText } from './updates'
+const emit = defineEmits<{ connected: [p: Profile]; update: [] }>()
 
 const profiles = ref<Profile[]>([])
 const last = ref<string | null>(null)
@@ -90,6 +91,10 @@ onMounted(() => refresh())
 
 <template>
   <div class="screen">
+    <div v-if="update" class="upd">
+      <span>Hay una versión nueva de rust-sms: <b>{{ update.version }}</b></span>
+      <button class="primary" :disabled="updating" @click="emit('update')">{{ updating ? updText : '⬆ Actualizar' }}</button>
+    </div>
     <div class="card">
       <aside>
         <div class="brand"><span class="logo">SQL</span><div><b>rust-sms</b><small>Conexiones</small></div></div>
@@ -152,6 +157,7 @@ onMounted(() => refresh())
 </template>
 
 <style scoped>
+.upd { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 1; display: flex; align-items: center; gap: 14px; padding: 8px 8px 8px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); box-shadow: 0 6px 24px #0008; }
 .screen { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(circle at 30% 20%, #232a36, var(--bg) 60%); }
 .card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #0008; overflow: hidden; }
 aside { width: 280px; display: flex; flex-direction: column; background: #1c1f24; border-right: 1px solid var(--border); }

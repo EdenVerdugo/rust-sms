@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
-import { checkNow, update } from './updates'
+import { checkNow, update, updating, updText, watchUpdates } from './updates'
 import History from './History.vue'
 import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
@@ -70,8 +70,6 @@ async function clearHistory() {
 }
 
 // actualizaciones: al arrancar se consulta GitHub Releases; si hay versión nueva aparece un botón en la barra superior
-const updating = ref(false)
-const updText = ref('')
 async function installUpdate() {
   const u = update.value
   if (!u || updating.value) return
@@ -621,9 +619,12 @@ onMounted(() => {
     try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ }
     appReady().catch(() => { /* fuera de Tauri */ })
     checkNow().catch(() => { /* sin red, sin releases o fuera de Tauri */ })
+    stopWatching = watchUpdates()
   })
 })
+let stopWatching: (() => void) | undefined
 onUnmounted(() => {
+  stopWatching?.()
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('focus', onFocus)
 })
@@ -729,7 +730,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
 <template>
   <div class="app">
-    <Connections v-if="!connected" @connected="onConnected" />
+    <Connections v-if="!connected" @connected="onConnected" @update="installUpdate" />
 
     <header class="top">
       <span class="logo">SQL</span><b>rust-sms</b>
