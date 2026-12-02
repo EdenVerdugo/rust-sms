@@ -6,6 +6,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { checkNow, update } from './updates'
 import History from './History.vue'
+import PlanView from './PlanView.vue'
+import { isPlanXml } from './plan'
 import { addEntry, type Entry } from './history'
 import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
@@ -30,7 +32,8 @@ interface Msg { text: string; error?: boolean; warn?: boolean }
 interface Tab {
   id: string; title: string
   sets: DataSet[]; sel: number // result sets y el que se muestra
-  msgs: Msg[]; view: 'grid' | 'msgs' // mensajes del servidor (PRINT, errores, filas afectadas)
+  msgs: Msg[]; view: 'grid' | 'msgs' | 'plan' // mensajes del servidor (PRINT, errores, filas afectadas)
+  plan: { xmls: string[]; kind: 'estimado' | 'real' } | null // plan de ejecución de la última consulta
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
@@ -160,7 +163,7 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   })
   if (opts.view) viewStates.set(id, opts.view)
   tabs.value.push({
-    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '',
+    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, running: false, msg: '', err: false, db, applied: '', lastSql: '',
     lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
@@ -387,6 +390,48 @@ function close(id: string) {
   scheduleSave()
 }
 
+// plan de ejecución: "real" acompaña a la ejecución (SET STATISTICS XML) y "estimado" no ejecuta nada (SET SHOWPLAN_XML)
+const actualPlan = ref(false)
+
+/** Saca de los resultados los result sets que son planes y los deja en la pestaña "Plan". */
+function takePlan(t: Tab) {
+  const xmls: string[] = []
+  t.sets = t.sets.filter(s => {
+    const v = s.rows.length ? s.rows.get(0, 0) : null
+    if (s.columns.length === 1 && isPlanXml(v)) { xmls.push(v); return false }
+    return true
+  })
+  t.sel = 0
+  if (xmls.length) t.plan = { xmls, kind: 'real' }
+}
+
+async function showEstimated() {
+  const t = cur.value
+  if (!t || t.running || !connected.value || t.lang !== 'sql') return
+  const sel = editor.getSelection()
+  const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
+  if (!sql) return
+  t.running = true; t.msg = 'Calculando el plan estimado…'; t.err = false
+  let on = false
+  try {
+    if (t.db && t.db !== t.applied) { await execute(t.id, 'USE ' + q(t.db)); t.applied = t.db }
+    await execute(t.id, 'SET SHOWPLAN_XML ON', undefined, true)
+    on = true
+    // sin reintento: una conexión nueva no tendría el SET y la consulta se ejecutaría de verdad
+    const sets = await execute(t.id, sql, t.db, true)
+    const xmls = sets.flatMap(s => s.rows.map(r => r[0])).filter(isPlanXml)
+    if (!xmls.length) throw new Error('El servidor no devolvió un plan para esta consulta')
+    t.plan = { xmls, kind: 'estimado' }; t.view = 'plan'
+    if (resCollapsed.value) setResCollapsed(false)
+    t.msg = 'Plan estimado'
+  } catch (e) {
+    t.msg = String(e); t.err = true
+  } finally {
+    if (on) await execute(t.id, 'SET SHOWPLAN_XML OFF', undefined, true).catch(() => { /* conexión perdida: el SET se va con ella */ })
+    t.running = false
+  }
+}
+
 async function run() {
   const t = cur.value
   if (!t || t.running || !connected.value || t.lang !== 'sql') return
@@ -394,7 +439,7 @@ async function run() {
   const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
   if (!sql) return
   t.running = true; t.msg = ''; t.err = false; t.lastSql = sql
-  t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'
+  t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'; t.plan = null
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const t0 = performance.now()
   let truncated = false, dropped = 0, memoryFull = false
@@ -424,9 +469,12 @@ async function run() {
       note({ text: `Resultado limitado a ${e.max.toLocaleString()} filas (Opciones → Máximo de filas). La conexión de esta pestaña se reinició.`, warn: true })
     }
   }
+  const withPlan = actualPlan.value
   try {
     if (t.db && t.db !== t.applied) { await execute(t.id, 'USE ' + q(t.db)); t.applied = t.db }
+    if (withPlan) await execute(t.id, 'SET STATISTICS XML ON')
     await runQuery(t.id, sql, onEv, { maxRows: settings.maxRows, db: t.db })
+    if (withPlan) takePlan(t)
     if (/\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
     t.msg = `${t.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms`
   } catch (e) {
@@ -436,6 +484,7 @@ async function run() {
     t.view = 'msgs'
     if (cancelled) t.applied = '' // conexión descartada: se reaplica USE en la próxima ejecución
   } finally {
+    if (withPlan) await execute(t.id, 'SET STATISTICS XML OFF').catch(() => { /* conexión descartada */ })
     t.running = false
     t.sets.forEach(s => s.rows.finish?.()) // libera la capacidad sobrante de los arreglos
   }
@@ -535,6 +584,8 @@ onMounted(() => {
   registerTabExpand(editor, sqlCtx)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, showEstimated)
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyM, () => { actualPlan.value = !actualPlan.value })
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run)
   window.addEventListener('keydown', onKey, true)
   // al cerrar la ventana se guarda la sesión antes de salir
@@ -674,6 +725,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
           </select>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
+          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
+          <button :class="['ghost', { on: actualPlan }]" title="Al ejecutar, incluye el plan de ejecución real (Ctrl+M)" @click="actualPlan = !actualPlan">Plan real {{ actualPlan ? '✓' : '' }}</button>
           <button class="ghost" title="Consultas ejecutadas anteriormente" @click="showHistory = true">Historial</button>
           <span class="vsep" />
           <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
@@ -689,7 +742,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
         <div :class="['results', { collapsed: resCollapsed }]" :style="resCollapsed ? undefined : { height: resH + 'px' }">
           <div class="sets">
             <button class="ghost tog" :title="resCollapsed ? 'Mostrar resultados' : 'Contraer resultados'" @click="setResCollapsed(!resCollapsed)">{{ resCollapsed ? '▴' : '▾' }}</button>
-            <template v-if="cur && (cur.sets.length || cur.msgs.length)">
+            <template v-if="cur && (cur.sets.length || cur.msgs.length || cur.plan)">
               <button
                 v-for="(s, i) in cur.sets"
                 :key="i"
@@ -699,6 +752,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
               <button :class="['ghost', { on: !resCollapsed && cur.view === 'msgs' }]" @click="cur.view = 'msgs'; setResCollapsed(false)">
                 Mensajes <small v-if="cur.msgs.length">{{ cur.msgs.length }}</small>
               </button>
+              <button v-if="cur.plan" :class="['ghost', { on: !resCollapsed && cur.view === 'plan' }]" @click="cur.view = 'plan'; setResCollapsed(false)">Plan <small>{{ cur.plan.kind }}</small></button>
             </template>
             <span v-else class="muted">Resultados</span>
             <span class="sp" />
@@ -709,8 +763,11 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             </template>
           </div>
           <template v-if="!resCollapsed">
-            <template v-if="cur && (cur.sets.length || cur.msgs.length)">
-              <div v-if="cur.view === 'msgs'" class="msgs">
+            <template v-if="cur && (cur.sets.length || cur.msgs.length || cur.plan)">
+              <div v-if="cur.view === 'plan' && cur.plan" class="grid-wrap">
+                <PlanView :xmls="cur.plan.xmls" :kind="cur.plan.kind" @open="sql => openTab(sql)" />
+              </div>
+              <div v-else-if="cur.view === 'msgs'" class="msgs">
                 <div v-for="(m, i) in cur.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
               <div v-else-if="cur.sets[cur.sel]" class="grid-wrap">
@@ -776,6 +833,7 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .grid-wrap { flex: 1; min-height: 0; }
 .sets { display: flex; gap: 4px; padding: 4px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .sets .on { background: var(--accent-bg); }
+.toolbar .on { background: var(--accent-bg); border-color: var(--accent); }
 .sets { align-items: center; }
 .sets small, .muted { margin-left: 4px; color: var(--muted); }
 .msgs { flex: 1; padding: 10px 14px; overflow: auto; font: 13px/1.6 Consolas, monospace; white-space: pre-wrap; user-select: text; }

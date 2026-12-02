@@ -35,6 +35,8 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 - **Panel redimensionable y colapsable**, con la altura y el estado recordados.
 - **Exportar** el resultado en pantalla a CSV (UTF-8 con BOM) y JSON, por partes para no cargar todo en memoria.
 - **Exportar la consulta a archivo:** el botón **Exportar consulta…** ejecuta de nuevo la consulta (la selección o todo el editor) en una conexión aparte y la escribe directo a CSV o JSON, en streaming y **sin el tope de filas**: millones de filas sin llenar la memoria. Muestra las filas y el tiempo y se puede cancelar (el archivo a medias se borra). Exporta el primer result set.
+- **Plan de ejecución:** **Plan estimado** (Ctrl+L) muestra el plan sin ejecutar la consulta; **Plan real** (Ctrl+M) lo incluye al ejecutar, con las filas, ejecuciones y tiempos reales. Se dibuja como un árbol de operadores (raíz a la izquierda) con el costo de cada uno en %, las líneas más gruesas donde pasan más filas, avisos del plan y un panel con las propiedades del operador seleccionado (objeto, predicados, costos, filas estimadas y reales). Si el servidor sugiere un índice faltante, **Abrir CREATE INDEX** lo abre en una pestaña. El plan estimado nunca ejecuta la consulta: si la conexión se pierde a medias, falla en vez de reintentar.
+- **Historial de consultas:** botón **Historial** con las últimas 500 consultas ejecutadas (fecha, servidor, base, filas y tiempo), búsqueda, y abrir en pestaña nueva o insertar en el editor.
 
 ### Menú contextual de resultados
 

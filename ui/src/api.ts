@@ -29,7 +29,7 @@ export type Ev =
   | { kind: 'end' }
 
 /** Ejecuta en streaming: `on` recibe columnas, lotes de filas, mensajes y conteos. Rechaza con el error del servidor (llega tras los eventos). */
-export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string } = {}) {
+export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean } = {}) {
   return new Promise<void>((resolve, reject) => {
     const ch = new Channel<Ev>()
     let result: { err?: unknown } | null = null
@@ -43,7 +43,7 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
     ch.onmessage = e => {
       if (e.kind === 'end') { ended = true; fin() } else on(e)
     }
-    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, onEvent: ch }).then(
+    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, noRetry: opts.noRetry ?? null, onEvent: ch }).then(
       () => { result = {}; fin() },
       err => {
         result = { err }
@@ -55,12 +55,12 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
 }
 
 /** Junta todo en memoria: para consultas internas pequeñas (explorador, USE, DB_NAME). */
-export async function execute(tab: string, sql: string, db?: string) {
+export async function execute(tab: string, sql: string, db?: string, noRetry?: boolean) {
   const out: ResultSet[] = []
   await run(tab, sql, (e) => {
     if (e.kind === 'columns') out[e.set] = { columns: e.columns, rows: [] }
     else if (e.kind === 'rows') for (const r of e.rows) out[e.set].rows.push(r)
-  }, { db })
+  }, { db, noRetry })
   return out
 }
 

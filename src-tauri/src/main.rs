@@ -139,10 +139,11 @@ async fn execute(
     sql: String,
     max_rows: usize,
     init_db: Option<String>,
+    no_retry: Option<bool>,
     on_event: Channel<Event>,
     app: State<'_, App>,
 ) -> Result<(), String> {
-    let r = exec(tab, sql, max_rows, init_db, on_event.clone(), app.inner()).await;
+    let r = exec(tab, sql, max_rows, init_db, no_retry.unwrap_or(false), on_event.clone(), app.inner()).await;
     let _ = on_event.send(Event::End);
     r
 }
@@ -156,7 +157,8 @@ async fn fresh(cfg: &ConnConfig, init_db: &Option<String>) -> Result<Mssql, Stri
     Ok(db)
 }
 
-async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, on_event: Channel<Event>, app: &App) -> Result<(), String> {
+/// `no_retry`: no reintentar con una conexión nueva (el plan estimado depende de un SET de la sesión que una conexión nueva no tiene).
+async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, no_retry: bool, on_event: Channel<Event>, app: &App) -> Result<(), String> {
     let cfg = app.cfg.lock().await.clone().ok_or("sin conexión")?;
     let existing = app.conns.lock().await.remove(&tab);
     let mut reused = existing.is_some();
@@ -190,7 +192,7 @@ async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>
             Ok((d, Err(e))) => {
                 if matches!(e, Error::Server { .. }) {
                     app.conns.lock().await.insert(tab, d); // error de SQL: la conexión sigue sana
-                } else if reused && attempt == 0 && !emitted.load(Ordering::Relaxed) {
+                } else if reused && !no_retry && attempt == 0 && !emitted.load(Ordering::Relaxed) {
                     // conexión inactiva cortada por la red: se reintenta una vez con una nueva, sin que el usuario lo note
                     db = fresh(&cfg, &init_db).await?;
                     reused = false;
