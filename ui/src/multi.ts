@@ -6,10 +6,6 @@ export const targetKey = (t: Target) => `${t.profileId}::${t.db}`
 /** Clave de la conexión de un destino dentro de una pestaña: "pestaña::perfil::base" (el backend cierra todas las que empiezan con "pestaña::"). */
 export const connKey = (tabId: string, t: Target) => `${tabId}::${targetKey(t)}`
 
-/** ¿Modifica datos o estructura? Solo para advertir antes de lanzar la consulta a varios destinos. */
-export const looksDestructive = (sql: string) =>
-  /\b(insert|update|delete|merge|drop|truncate|alter|create|exec|execute|sp_rename|grant|revoke)\b/i.test(sql.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, ''))
-
 /** Sin repetidos y en el orden dado. */
 export function uniqueTargets(list: Target[]): Target[] {
   const seen = new Set<string>()

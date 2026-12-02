@@ -64,6 +64,19 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
       </section>
 
       <section>
+        <h3>Seguridad</h3>
+        <label>
+          Confirmar antes de ejecutar sentencias que modifican o borran
+          <select v-model="settings.confirmMode">
+            <option value="all">DELETE, UPDATE, DROP, TRUNCATE y MERGE (recomendado)</option>
+            <option value="unfiltered">Solo sin WHERE, TRUNCATE y DROP</option>
+            <option value="off">Nunca</option>
+          </select>
+          <small>Se pide confirmación mostrando qué sentencia es, sobre qué objeto y en qué conexión y base se ejecutará. No se avisa de tablas temporales (#t) ni de lo que hay dentro de un CREATE PROCEDURE, TRIGGER, FUNCTION o VIEW. Al ejecutar en varios servidores siempre se confirma.</small>
+        </label>
+      </section>
+
+      <section>
         <h3>Editor</h3>
         <label>
           Tamaño de fuente

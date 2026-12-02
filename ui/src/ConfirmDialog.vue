@@ -1,23 +1,27 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 
-export interface Choice { label: string; value: string; primary?: boolean; danger?: boolean }
+export interface Choice { label: string; value: string; primary?: boolean; danger?: boolean; focus?: boolean }
 defineProps<{ title: string; message: string; choices: Choice[] }>()
 const emit = defineEmits<{ choose: [value: string] }>()
 
 // Esc equivale a cancelar
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('choose', 'cancel')
-onMounted(() => window.addEventListener('keydown', esc))
+const box = ref<HTMLElement>()
+onMounted(() => {
+  window.addEventListener('keydown', esc)
+  box.value?.querySelector<HTMLButtonElement>('button[data-focus]')?.focus() // la opción segura recibe el foco: Enter no ejecuta por accidente
+})
 onUnmounted(() => window.removeEventListener('keydown', esc))
 </script>
 
 <template>
   <div class="overlay" @mousedown.self="emit('choose', 'cancel')">
-    <div class="dialog" role="alertdialog" :aria-label="title">
+    <div ref="box" class="dialog" role="alertdialog" :aria-label="title">
       <h2>{{ title }}</h2>
       <p>{{ message }}</p>
       <footer>
-        <button v-for="c in choices" :key="c.value" :class="[{ primary: c.primary, danger: c.danger }]" @click="emit('choose', c.value)">{{ c.label }}</button>
+        <button v-for="c in choices" :key="c.value" :class="[{ primary: c.primary, danger: c.danger }]" :data-focus="c.focus ? '' : undefined" @click="emit('choose', c.value)">{{ c.label }}</button>
       </footer>
     </div>
   </div>

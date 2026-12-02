@@ -11,7 +11,8 @@ import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
 import MultiTargets from './MultiTargets.vue'
 import PromptDialog from './PromptDialog.vue'
-import { connKey, looksDestructive, summary, targetKey, type Target } from './multi'
+import { connKey, summary, targetKey, type Target } from './multi'
+import { describe, findDestructive, needsConfirmation, severe } from './guard'
 import { snapshot, StatsAcc, type Stats } from './stats'
 import { isPlanXml } from './plan'
 import { addEntry, type Entry } from './history'
@@ -536,6 +537,19 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
   return { cancelled: r.msg === 'cancelado', truncated, ms: Math.round(performance.now() - t0) }
 }
 
+/** Pide confirmación si la consulta tiene sentencias destructivas (según Opciones → Seguridad). true = seguir. */
+async function confirmDestructive(sql: string, where: string): Promise<boolean> {
+  const hits = needsConfirmation(findDestructive(sql), settings.confirmMode)
+  if (!hits.length) return true
+  const bad = severe(hits)
+  const r = await ask(bad ? '⚠ Sentencia destructiva' : 'Confirmar cambios', `${hits.map(describe).join('\n')}\n\nSe ejecutará en: ${where}`, [
+    { label: 'Cancelar', value: 'no', focus: true },
+    { label: 'Ejecutar de todas formas', value: 'si', danger: bad, primary: !bad },
+  ])
+  return r === 'si'
+}
+const whereOf = (t: Tab) => `${profile.value?.name ?? ''} / ${t.db || '(base actual)'}`
+
 const selectedSql = () => {
   const sel = editor.getSelection()
   return (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
@@ -547,7 +561,9 @@ async function run() {
   if (t.multi) return runMulti(t)
   const sql = selectedSql()
   if (!sql) return
-  t.running = true; t.lastSql = sql
+  t.running = true // mientras se confirma no se admite otra ejecución
+  if (!(await confirmDestructive(sql, whereOf(t)))) { t.running = false; return }
+  t.lastSql = sql
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
   if (!cancelled) {
@@ -608,9 +624,10 @@ async function runMulti(t: Tab) {
   const sql = selectedSql()
   if (!sql) return
   await refreshProfileNames()
-  const risky = looksDestructive(sql)
-  const ok = await ask(`Ejecutar en ${m.targets.length} destinos`, `${m.targets.map(targetLabel).join('\n')}${risky ? '\n\n⚠ La consulta parece modificar datos o estructura: se aplicará en TODOS esos destinos.' : ''}`, [
-    { label: 'Cancelar', value: 'no' },
+  const hits = needsConfirmation(findDestructive(sql), settings.confirmMode)
+  const risky = severe(hits)
+  const ok = await ask(`Ejecutar en ${m.targets.length} destinos`, `${m.targets.map(targetLabel).join('\n')}${hits.length ? `\n\n⚠ ${hits.map(describe).join('\n⚠ ')}\n\nSe aplicará en TODOS esos destinos.` : ''}`, [
+    { label: 'Cancelar', value: 'no', focus: risky },
     { label: `Ejecutar en ${m.targets.length}`, value: 'si', primary: !risky, danger: risky },
   ])
   if (ok !== 'si') return
@@ -645,12 +662,13 @@ function cancelCur() {
 
 // exportar la consulta (la selección o todo el editor) directo a un archivo, sin el tope de filas
 const exportJob = ref<{ sql: string; db: string; name: string } | null>(null)
-function openExportQuery() {
+async function openExportQuery() {
   const t = cur.value
   if (!t || !connected.value || t.lang !== 'sql') return
   const sel = editor.getSelection()
   const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
   if (!sql) return flash('Escribe una consulta para exportar')
+  if (!(await confirmDestructive(sql, whereOf(t)))) return
   exportJob.value = { sql, db: t.db, name: t.title.replace(/\.sql$/i, '') }
 }
 

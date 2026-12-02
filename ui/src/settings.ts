@@ -6,6 +6,8 @@ const defaults = {
   maxRows: 200_000,
   /** Tamaño de fuente del editor SQL. */
   fontSize: 14,
+  /** Confirmación antes de ejecutar sentencias destructivas: 'all' = DELETE, UPDATE, DROP, TRUNCATE y MERGE; 'unfiltered' = solo sin WHERE, TRUNCATE y DROP; 'off' = nunca. */
+  confirmMode: 'all' as 'all' | 'unfiltered' | 'off',
 }
 
 function load() {
