@@ -15,6 +15,10 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 ### Explorador y editor
 
 - **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas. Lista virtualizada (aguanta miles de objetos), filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y panel colapsable.
+- **Script como… (clic derecho en un objeto):** en una pestaña nueva de esa base.
+  - **Tablas:** `SELECT`, `INSERT`, `UPDATE` y `DELETE` con marcadores `<columna, tipo,>` como los de SSMS, y un `CREATE TABLE` completo con `IDENTITY`, valores por defecto, columnas calculadas, llave primaria, restricciones únicas, índices (con `INCLUDE` y filtro), claves foráneas y `CHECK`.
+  - **Vistas, procedimientos y funciones:** `CREATE` (su definición), `ALTER`, `EXEC` o la llamada, y `DROP`. El `DROP` usa `IF OBJECT_ID(…)`, que funciona también en SQL Server 2008.
+  - **Bases:** "Nueva consulta" en esa base.
 - **Editor T-SQL:** pestañas, selector de base por pestaña, ejecutar la selección o todo (F5 o Ctrl+Enter) y cancelar. Solo Tab acepta sugerencias; Enter salta de línea.
 - **Archivos .sql:** abrir varios a la vez (Ctrl+O), guardar (Ctrl+S) y guardar como (Ctrl+Shift+S). Respeta la codificación del archivo (UTF-8 con o sin BOM, UTF-16 como lo guarda SSMS, o ANSI Windows-1252) y los saltos de línea. Las pestañas con cambios sin guardar muestran un punto y preguntan antes de cerrarse; Ctrl+N abre una pestaña nueva y Ctrl+W cierra la actual.
 - **Más formas de abrir archivos:** el menú **Recientes** (los últimos 12), arrastrar `.sql` desde el Explorador de Windows a la ventana y abrirlos desde el sistema: con un doble clic o «Abrir con» el archivo entra en la ventana que ya está abierta, sin lanzar otra instancia. Un archivo que ya no se puede abrir sale de la lista.
@@ -29,7 +33,8 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 - **En streaming:** las filas llegan por lotes mientras corre la consulta, con varios result sets, mensajes del servidor (`PRINT`, errores con número y línea, filas afectadas) y un tope de filas configurable en Opciones.
 - **Grilla virtualizada:** selección de celdas, filas y columnas con Ctrl, Shift y arrastre; copiar con o sin encabezados; columnas redimensionables; formato por columna (miles, decimales, patrón de fecha). La barra inferior muestra el conteo, la suma y el promedio de la selección.
 - **Panel redimensionable y colapsable**, con la altura y el estado recordados.
-- **Exportar** el resultado a CSV (UTF-8 con BOM) y JSON, por partes para no cargar todo en memoria.
+- **Exportar** el resultado en pantalla a CSV (UTF-8 con BOM) y JSON, por partes para no cargar todo en memoria.
+- **Exportar la consulta a archivo:** el botón **Exportar consulta…** ejecuta de nuevo la consulta (la selección o todo el editor) en una conexión aparte y la escribe directo a CSV o JSON, en streaming y **sin el tope de filas**: millones de filas sin llenar la memoria. Muestra las filas y el tiempo y se puede cancelar (el archivo a medias se borra). Exporta el primer result set.
 
 ### Menú contextual de resultados
 
@@ -83,11 +88,27 @@ La primera compilación de Rust tarda varios minutos. Sin `--no-bundle` también
 
 En ambos casos, Windows 10 y 11 no permiten que un programa se declare el predeterminado: una sola vez, clic derecho en un `.sql` → **Abrir con** → **Elegir otra aplicación** → rust-sms → **Siempre**.
 
+## Rendimiento
+
+Medido en Windows 11 con el ejecutable de release y SQL Server 2022 en Docker local (valores aproximados, varían con el equipo):
+
+| Escenario | Resultado |
+| --- | --- |
+| Arranque hasta ventana usable (mediana de 5) | **870 ms** (810–1160) |
+| Memoria en reposo | 448 MB de conjunto de trabajo y 278 MB de memoria privada, sumando WebView2 |
+| Consulta de 200.000 filas (tope por defecto) | 1,3 s; +89 MB de memoria privada |
+| Consulta de 1.000.000 filas (sin tope) | 5,7 s; +111 MB de memoria privada (antes +330 MB): las filas se guardan por columnas en arreglos tipados, no como objetos de JavaScript |
+| Desplazarse por 1.000.000 de filas | 200 saltos de scroll en 2,7 s (unos 13 ms por cuadro) |
+
+El proceso propio en Rust pesa unos 28 MB; el resto es WebView2, que es el costo de usar el motor web del sistema. Con resultados enormes, el tope de filas de Opciones es lo que protege la memoria; para volcar millones de filas sin cargarlas, usa **Exportar consulta…**.
+
+Para medir el arranque y la memoria en reposo en tu equipo: `.\scripts\measure-startup.ps1 -Runs 5`. La app anota el momento en que está lista solo si existe la variable de entorno `SMS_PERF_LOG`.
+
 ## Pruebas
 
 ```
 cd ui && npm test        # autocompletado, hover y generadores de código/SQL (Node, sin frameworks)
-cargo test               # driver y tope de filas; necesitan un SQL Server real
+cargo test               # driver, tope de filas y exportación; necesitan un SQL Server real
 ```
 
 Las pruebas de Rust leen la conexión de un archivo `.env` en la raíz (ignorado por git) y se omiten si no existe:

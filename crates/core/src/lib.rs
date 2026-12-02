@@ -1,5 +1,7 @@
 //! Núcleo sin UI: trait `Driver` por motor + tipos comunes.
+mod export;
 mod mssql;
+pub use export::{export_query, Format};
 pub use mssql::Mssql;
 use std::future::Future;
 

@@ -1,10 +1,11 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
+import type { RowStore } from './rowstore'
 
 // Enteros fuera del rango seguro de JS (±2^53) y binarios ("0x…") llegan como texto
 export type Value = null | boolean | number | string
 export interface ResultSet { columns: string[]; rows: Value[][] }
 /** Result set en pantalla: `rows` no es reactivo (puede tener millones de filas); `n` avisa cuántas hay. */
-export interface DataSet { columns: string[]; types: string[]; rows: Value[][]; n: number }
+export interface DataSet { columns: string[]; types: string[]; rows: RowStore; n: number }
 
 export interface Profile {
   id: string; name: string; host: string; port: number; user: string
@@ -65,3 +66,23 @@ export async function execute(tab: string, sql: string, db?: string) {
 
 export const cancel = (tab: string) => invoke<void>('cancel', { tab })
 export const closeTab = (tab: string) => invoke<void>('close_tab', { tab })
+
+export type ExportEv = { kind: 'progress'; rows: number } | { kind: 'done'; rows: number } | { kind: 'error'; message: string } | { kind: 'cancelled' }
+
+/**
+ * Ejecuta la consulta en una conexión propia y la escribe directo en `path` (sin tope de filas, sin pasar por la UI).
+ * `on` recibe el avance; la promesa se resuelve con el evento final: done, error o cancelled.
+ */
+export function exportToFile(sql: string, path: string, format: 'csv' | 'json', db: string, on: (e: ExportEv) => void) {
+  return new Promise<ExportEv>(resolve => {
+    const ch = new Channel<ExportEv>()
+    ch.onmessage = e => (e.kind === 'progress' ? on(e) : resolve(e))
+    invoke<void>('export_to_file', { sql, path, format, initDb: db || null, onEvent: ch }).catch(e => resolve({ kind: 'error', message: String(e) }))
+  })
+}
+
+/** Cancela la exportación en curso. */
+export const cancelExport = () => invoke<void>('cancel', { tab: '__export' })
+
+/** Avisa al backend que la ventana ya es usable (editor creado y sesión restaurada). Solo deja rastro con SMS_PERF_LOG, para medir el arranque. */
+export const appReady = () => invoke<void>('app_ready')

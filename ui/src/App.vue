@@ -4,11 +4,12 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
-import { cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
+import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import ContextMenu from './ContextMenu.vue'
 import Explorer from './Explorer.vue'
+import ExportQuery from './ExportQuery.vue'
 import Grid from './Grid.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
@@ -16,6 +17,7 @@ import { exportSet, type Format } from './export'
 import { basename, fileStamps, loadSession, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
+import { ColumnarRows } from './rowstore'
 import { settings } from './settings'
 import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 
@@ -348,15 +350,24 @@ async function run() {
   t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const t0 = performance.now()
-  let truncated = false, dropped = 0
+  let truncated = false, dropped = 0, memoryFull = false
   const note = (m: Msg) => { if (t.msgs.length < MAX_MSGS) t.msgs.push(m); else dropped++ }
   // llegan columnas, lotes de filas y mensajes mientras corre; las filas van a un array no reactivo
   const onEv = (e: Ev) => {
-    if (e.kind === 'columns') t.sets[e.set] = { columns: e.columns, types: e.types, rows: markRaw([]), n: 0 }
+    if (e.kind === 'columns') t.sets[e.set] = { columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 }
     else if (e.kind === 'rows') {
       const s = t.sets[e.set]
-      for (const r of e.rows) s.rows.push(r)
-      s.n = s.rows.length
+      try {
+        ;(s.rows as ColumnarRows).append(e.rows)
+        s.n = s.rows.length
+      } catch (err) {
+        // sin memoria para seguir guardando el resultado: se corta la consulta en vez de dejarlo a medias sin aviso
+        if (!memoryFull) {
+          memoryFull = true
+          note({ text: `Se agotó la memoria al guardar el resultado (${err}). Se detuvo la lectura; usa Exportar consulta… para volcar resultados muy grandes.`, error: true })
+          void cancel(t.id)
+        }
+      }
     } else if (e.kind === 'message') {
       note({ text: e.number ? `Msg ${e.number}, nivel ${e.class}, línea ${e.line}: ${e.text}` : e.text })
     } else if (e.kind === 'affected') {
@@ -379,6 +390,7 @@ async function run() {
     if (cancelled) t.applied = '' // conexión descartada: se reaplica USE en la próxima ejecución
   } finally {
     t.running = false
+    t.sets.forEach(s => s.rows.finish?.()) // libera la capacidad sobrante de los arreglos
   }
   if (dropped) t.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
   if (!t.sets.length && !t.err) t.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
@@ -390,6 +402,17 @@ async function run() {
     const [[[name]]] = (await execute(t.id, 'SELECT DB_NAME()', t.db)).map(r => r.rows)
     t.db = t.applied = String(name)
   } catch { /* cancelado o sin conexión */ }
+}
+
+// exportar la consulta (la selección o todo el editor) directo a un archivo, sin el tope de filas
+const exportJob = ref<{ sql: string; db: string; name: string } | null>(null)
+function openExportQuery() {
+  const t = cur.value
+  if (!t || !connected.value || t.lang !== 'sql') return
+  const sel = editor.getSelection()
+  const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
+  if (!sql) return flash('Escribe una consulta para exportar')
+  exportJob.value = { sql, db: t.db, name: t.title.replace(/\.sql$/i, '') }
 }
 
 // exporta el result set que se está viendo (lo que hay en memoria, respetando el tope de filas)
@@ -479,7 +502,10 @@ onMounted(() => {
   // un .sql abierto desde el sistema con la app ya abierta llega por este evento (ver single-instance en el backend)
   listen<string[]>('open-files', e => { void (async () => { for (const f of e.payload) await openPath(f) })() }).catch(() => { /* fuera de Tauri */ })
   // y con la app cerrada, el .sql viene en la línea de comandos
-  restoreSession().then(async () => { try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ } })
+  restoreSession().then(async () => {
+    try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ }
+    appReady().catch(() => { /* fuera de Tauri */ })
+  })
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey, true)
@@ -559,6 +585,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
+    <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />
     <ContextMenu v-if="recentMenu" :x="recentMenu.x" :y="recentMenu.y" :items="recentItems" @close="closeRecent" />
     <div v-if="dropHint" class="drop"><span>Suelta aquí para abrir el archivo</span></div>
     <ConfirmDialog
@@ -591,6 +618,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <option v-if="!cur.db" value="">(base actual)</option>
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
           </select>
+          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
           <span class="vsep" />
           <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
           <button class="ghost" title="Archivos recientes" @click.stop="toggleRecent">Recientes ▾</button>

@@ -17,7 +17,8 @@ async fn main() {
     })
     .await
     .unwrap();
-    match db.query(&sql, 0, |e| println!("{e:?}")).await {
+    let json = std::env::var("SMS_JSON").is_ok(); // SMS_JSON=1: un evento por línea en JSON, para otros scripts
+    match db.query(&sql, 0, |e| if json { println!("{}", serde_json::to_string(&e).unwrap()) } else { println!("{e:?}") }).await {
         Ok(o) => println!("{o:?}"),
         Err(e) => println!("ERROR: {e}"),
     }

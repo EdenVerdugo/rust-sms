@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import type { DataSet } from './api'
+import type { DataSet, Value } from './api'
+import { arrayRows } from './rowstore'
 import { getCatalog } from './catalog'
 import { display, suggestKind, type ColumnFormat } from './colformat'
 import ColumnFormatDialog from './ColumnFormat.vue'
@@ -44,7 +45,7 @@ const from = computed(() => Math.max(0, first.value - 8)) // filas extra arriba 
 const slice = computed(() => (props.rs.n, props.rs.rows.slice(from.value, first.value + Math.ceil(h.value / RH) + 8))) // lee n: rows no es reactivo
 const width = computed(() => RN + ws.value.reduce((a, b) => a + b, 0) + 'px')
 
-const show = (v: DataSet['rows'][number][number], c: number) => display(v, formats.value[c])
+const show = (v: Value, c: number) => display(v, formats.value[c])
 
 const inSel = (r: number, c: number) => ranges.value.some(g => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1)
 const rowOn = (r: number) => ranges.value.some(g => g.c0 === 0 && g.c1 === nC.value - 1 && r >= g.r0 && r <= g.r1)
@@ -98,10 +99,14 @@ function selRC() {
 }
 
 /** recorte con los valores reales de las filas y columnas seleccionadas */
+/** arreglo disperso con solo las filas pedidas (para los generadores que indexan por número de fila) */
+const sparse = (R: number[]) => { const o: Value[][] = []; for (const r of R) o[r] = props.rs.rows.row(r); return o }
+const cell = (r: number, c: number) => (r >= 0 && r < props.rs.n ? props.rs.rows.get(r, c) : undefined)
+
 function selData(): Data | null {
   const { R, C } = selRC()
   if (!R.length) return null
-  return { columns: C.map(c => props.rs.columns[c]), types: C.map(c => props.rs.types[c]), rows: R.map(r => C.map(c => props.rs.rows[r][c])) }
+  return { columns: C.map(c => props.rs.columns[c]), types: C.map(c => props.rs.types[c]), rows: R.map(r => C.map(c => props.rs.rows.get(r, c))) }
 }
 
 const allData = (): Data => ({ columns: props.rs.columns, types: props.rs.types, rows: props.rs.rows.slice(0, props.rs.n) })
@@ -129,7 +134,7 @@ async function writeClip(text: string) {
 function copy(withHead: boolean) {
   if (!ranges.value.length) return
   const { R, C } = selRC()
-  const lines = R.map(r => C.map(c => (inSel(r, c) ? show(props.rs.rows[r][c], c) : '')).join('\t'))
+  const lines = R.map(r => C.map(c => (inSel(r, c) ? show(props.rs.rows.get(r, c), c) : '')).join('\t'))
   if (withHead) lines.unshift(C.map(c => props.rs.columns[c]).join('\t'))
   writeClip(lines.join('\n'))
 }
@@ -144,9 +149,15 @@ async function copyAs(gen: (d: Data, name: string) => string, what: string) {
 // ---------- descargar ----------
 
 /** con formatos de columna, lo que se exporta es lo que se ve; sin ellos, las filas tal cual */
-function formatted(rows: DataSet['rows'], cols: number[]) {
+function formatted(rows: DataSet['rows'], cols: number[]): DataSet['rows'] {
   if (!cols.some(c => formats.value[c])) return rows
-  return rows.map(r => r.map((v, i) => (formats.value[cols[i]] && v !== null ? display(v, formats.value[cols[i]]) : v)))
+  const f = (v: Value, i: number) => (formats.value[cols[i]] && v !== null ? display(v as never, formats.value[cols[i]]) : v)
+  return {
+    get length() { return rows.length },
+    get: (r, c) => f(rows.get(r, c), c),
+    row: r => rows.row(r).map(f),
+    slice: (a, b) => rows.slice(a, b).map(r => r.map(f)),
+  }
 }
 
 async function download(fmt: 'csv' | 'json', scope: 'sel' | 'all') {
@@ -154,13 +165,13 @@ async function download(fmt: 'csv' | 'json', scope: 'sel' | 'all') {
     let set: DataSet
     if (scope === 'all') {
       const cols = props.rs.columns.map((_, i) => i)
-      const rows = formatted(props.rs.rows.slice(0, props.rs.n), cols)
-      set = { columns: props.rs.columns, types: props.rs.types, rows, n: rows.length }
+      const rows = formatted(props.rs.rows, cols)
+      set = { columns: props.rs.columns, types: props.rs.types, rows, n: props.rs.n }
     } else {
       const { C } = selRC()
       const d = selData()
       if (!d) return
-      set = { ...d, rows: formatted(d.rows, C), n: d.rows.length }
+      set = { ...d, rows: formatted(arrayRows(d.rows), C), n: d.rows.length }
     }
     const r = await exportSet(set, fmt, scope === 'all' ? 'resultados' : 'seleccion')
     if (r) notify(`Exportadas ${r.rows.toLocaleString()} filas a ${r.path}`)
@@ -205,7 +216,7 @@ async function toUpdateSql() {
   if (R.length !== 1) return
   const tk = await tableKeys()
   if (typeof tk === 'string') return notify(tk)
-  const sql = toUpdate(props.rs.columns, props.rs.types, props.rs.rows[R[0]], C, tk.tableRef, tk.keys)
+  const sql = toUpdate(props.rs.columns, props.rs.types, props.rs.rows.row(R[0]), C, tk.tableRef, tk.keys)
   if (!sql) return notify(`Faltan columnas: el resultado debe incluir la llave (${tk.keys.join(', ')}) y alguna columna más seleccionada.`)
   emit('open', 'UPDATE — selección', sql, 'sql')
 }
@@ -215,7 +226,7 @@ async function toDeleteSql() {
   if (!R.length) return
   const tk = await tableKeys()
   if (typeof tk === 'string') return notify(tk)
-  const sql = toDelete(props.rs.columns, props.rs.types, props.rs.rows, R, tk.tableRef, tk.keys)
+  const sql = toDelete(props.rs.columns, props.rs.types, sparse(R), R, tk.tableRef, tk.keys)
   if (!sql) return notify(`El resultado no incluye las columnas de la llave (${tk.keys.join(', ')}).`)
   emit('open', 'DELETE — selección', sql, 'sql')
 }
@@ -240,12 +251,12 @@ async function toEndpointCode() {
 
 /** el valor binario "0x…" de la celda, si la columna es binaria y trae contenido */
 function binaryOf(r: number, c: number): string | null {
-  const v = props.rs.rows[r]?.[c]
+  const v = cell(r, c)
   return props.rs.types[c] === 'binary' && isHex(v) ? v : null
 }
 
 function openViewer(r: number, c: number) {
-  const v = props.rs.rows[r]?.[c]
+  const v = cell(r, c)
   if (v === null || v === undefined) return
   const title = `${props.rs.columns[c]} (fila ${r + 1})`
   const text = String(v)
@@ -258,7 +269,7 @@ function openViewer(r: number, c: number) {
 
 // doble clic: abre el visor si hay algo que ver (binario, JSON, XML, imagen por URL o un texto que no cabe en la celda)
 function onDbl(r: number, c: number) {
-  const v = props.rs.rows[r]?.[c]
+  const v = cell(r, c)
   if (v === null || v === undefined) return
   const text = String(v)
   if (binaryOf(r, c) || text.length > 60 || detectKind(text) !== null) openViewer(r, c)
@@ -284,7 +295,7 @@ const stats = computed(() => {
   if (area > STATS_MAX_CELLS) return { count: area, numeric: 0, sum: 0, approx: true }
   const { R, C } = selRC()
   const cells: [unknown, string][] = []
-  for (const r of R) for (const c of C) if (inSel(r, c)) cells.push([props.rs.rows[r][c], props.rs.types[c]])
+  for (const r of R) for (const c of C) if (inSel(r, c)) cells.push([props.rs.rows.get(r, c), props.rs.types[c]])
   const n = numericStats(cells)
   return { count: cells.length, numeric: n.count, sum: n.sum, approx: false }
 })
@@ -337,7 +348,7 @@ const items = computed<MenuItem[]>(() => {
   )
 
   // según el contenido de la celda: vista previa, valor completo, enlace, JSON o XML
-  const value = m.mode === 'cell' ? props.rs.rows[m.row]?.[m.col] : null
+  const value = m.mode === 'cell' ? cell(m.row, m.col) : null
   const kind = detectKind(value)
   if (value !== null && value !== undefined) {
     const bin = binaryOf(m.row, m.col)
@@ -353,12 +364,12 @@ const items = computed<MenuItem[]>(() => {
       out.push({ sep: true }, { label: img ? 'Vista previa de imagen…' : 'Ver valor completo…', action: () => openViewer(m.row, m.col) })
     }
   }
-  if (kind === 'url') out.push({ label: 'Abrir enlace en el navegador', action: () => openUrl(String(props.rs.rows[m.row][m.col]).trim()).catch(e => notify(`No se pudo abrir el enlace: ${e}`)) })
+  if (kind === 'url') out.push({ label: 'Abrir enlace en el navegador', action: () => openUrl(String(props.rs.rows.get(m.row, m.col)).trim()).catch(e => notify(`No se pudo abrir el enlace: ${e}`)) })
   if (kind === 'json' || kind === 'xml') {
     out.push({
       label: `Abrir ${kind.toUpperCase()} formateado en pestaña nueva`,
       action: () => {
-        const raw = String(props.rs.rows[m.row][m.col])
+        const raw = String(props.rs.rows.get(m.row, m.col))
         emit('open', `${props.rs.columns[m.col]} (fila ${m.row + 1})`, kind === 'json' ? prettyJson(raw) : prettyXml(raw), kind)
       },
     })

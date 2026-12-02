@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { execute } from './api'
-import { invalidate } from './catalog'
+import { getCatalog, invalidate } from './catalog'
+import ContextMenu from './ContextMenu.vue'
+import { loadTableDdl } from './ddl'
+import type { MenuItem } from './menu'
+import { alterFromCreate, fullName, scriptCreateTable, scriptDelete, scriptDrop, scriptExec, scriptFunctionCall, scriptInsert, scriptSelect, scriptUpdate } from './scriptgen'
 
 type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col'
 interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[] }
@@ -81,12 +85,106 @@ async function activate(n: N) {
   const full = () => `${q(n.db)}.${q(n.schema!)}.${q(n.name!)}`
   try {
     if (n.kind === 'table' || n.kind === 'view') emit('open', `SELECT TOP 100 * FROM ${full()}`, n.db)
-    else if (n.kind === 'proc' || n.kind === 'func') {
-      const [[def]] = await rows(`SELECT definition FROM ${q(n.db)}.sys.sql_modules WHERE object_id = OBJECT_ID(N'${lit(full())}')`)
-      emit('open', def ?? '-- sin definición (objeto cifrado)', n.db)
-    }
+    else if (n.kind === 'proc' || n.kind === 'func') emit('open', await definition(n), n.db)
   } catch (e) { err.value = String(e) }
 }
+
+// ---------- "Script como…" (clic derecho) ----------
+
+const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+/** Definición (CREATE…) de una vista, procedimiento o función, tal como la guarda SQL Server. */
+async function definition(n: N): Promise<string> {
+  const id = `${q(n.db)}.${q(n.schema!)}.${q(n.name!)}`
+  const [rs] = await execute(TAB, `SELECT definition FROM ${q(n.db)}.sys.sql_modules WHERE object_id = OBJECT_ID(N'${lit(id)}')`)
+  const def = rs?.rows[0]?.[0]
+  if (def === null || def === undefined) throw new Error(`${n.schema}.${n.name} no tiene definición visible (objeto cifrado o sin permisos)`)
+  return String(def)
+}
+
+async function catalogTable(n: N) {
+  const t = (await getCatalog(n.db)).tables.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
+  if (!t) throw new Error(`No se encontró ${n.schema}.${n.name} en el catálogo; actualiza el explorador (⟳)`)
+  return t
+}
+
+async function catalogRoutine(n: N) {
+  const r = (await getCatalog(n.db)).routines.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
+  if (!r) throw new Error(`No se encontró ${n.schema}.${n.name} en el catálogo; actualiza el explorador (⟳)`)
+  return r
+}
+
+/** Abre el script en una pestaña nueva de esa base; si falla, el error se muestra en el explorador. */
+const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
+  try {
+    err.value = ''
+    emit('open', await build(), n.db)
+  } catch (e) {
+    err.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+const SEP: MenuItem = { sep: true }
+
+function menuFor(n: N): MenuItem[] {
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'col') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
+  if (n.kind === 'folder') return []
+
+  const name = fullName(n.schema!, n.name!)
+  const copy: MenuItem = { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(name) }
+  const create = { label: 'CREATE', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
+  const alter = { label: 'ALTER', action: scriptTo(n, async () => alterFromCreate(await definition(n))) }
+  const drop = { label: 'DROP', action: scriptTo(n, () => scriptDrop(n.kind as 'table' | 'view' | 'proc' | 'func', n.schema!, n.name!)) }
+
+  if (n.kind === 'table') {
+    return [
+      {
+        label: 'Script como',
+        children: [
+          { label: 'SELECT (primeras 1000 filas)', action: scriptTo(n, async () => scriptSelect(await catalogTable(n), 1000)) },
+          { label: 'SELECT', action: scriptTo(n, async () => scriptSelect(await catalogTable(n))) },
+          { label: 'INSERT', action: scriptTo(n, async () => scriptInsert(await catalogTable(n))) },
+          { label: 'UPDATE', action: scriptTo(n, async () => scriptUpdate(await catalogTable(n))) },
+          { label: 'DELETE', action: scriptTo(n, async () => scriptDelete(await catalogTable(n))) },
+          SEP,
+          create,
+          drop,
+        ],
+      },
+      copy,
+    ]
+  }
+  if (n.kind === 'view') {
+    return [
+      {
+        label: 'Script como',
+        children: [
+          { label: 'SELECT (primeras 1000 filas)', action: scriptTo(n, async () => scriptSelect(await catalogTable(n), 1000)) },
+          { label: 'SELECT', action: scriptTo(n, async () => scriptSelect(await catalogTable(n))) },
+          SEP,
+          create,
+          alter,
+          drop,
+        ],
+      },
+      copy,
+    ]
+  }
+  const call = n.kind === 'proc'
+    ? { label: 'EXEC', action: scriptTo(n, async () => scriptExec(await catalogRoutine(n))) }
+    : { label: 'SELECT (llamada)', action: scriptTo(n, async () => scriptFunctionCall(await catalogRoutine(n))) }
+  return [{ label: 'Script como', children: [call, SEP, create, alter, drop] }, copy]
+}
+
+const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null)
+function onCtx(e: MouseEvent, n: N) {
+  const items = menuFor(n)
+  menu.value = items.length ? { x: e.clientX, y: e.clientY, items } : null
+}
+const closeMenu = () => (menu.value = null)
+onMounted(() => window.addEventListener('mousedown', closeMenu))
+onUnmounted(() => window.removeEventListener('mousedown', closeMenu))
 
 // texto que se suelta en el editor al arrastrar un nodo
 function dragText(n: N) {
@@ -215,12 +313,14 @@ watch(() => props.connected, c => c && load(), { immediate: true })
           @mousedown="dragStart($event, r.n)"
           @click="onNodeClick(r.n)"
           @dblclick="onNodeDblClick(r.n)"
+          @contextmenu.prevent="onCtx($event, r.n)"
         >
           <span class="arrow">{{ leaf(r.n) ? '' : r.n.open || (f && r.n.children.some(vis) && !hit(r.n)) ? '▾' : '▸' }}</span>
           <span v-if="TAG[r.n.kind]" :class="['tag', r.n.kind]">{{ TAG[r.n.kind] }}</span>{{ r.n.label }}
         </div>
       </div>
     </div>
+    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->
     <div v-if="drag" class="ghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>
   </div>

@@ -245,6 +245,66 @@ async fn save_hex(path: String, hex: String) -> Result<(), String> {
     std::fs::write(&path, bytes).map_err(s)
 }
 
+// ---------- exportar una consulta a un archivo ----------
+
+#[derive(Serialize, Clone)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ExportEvent {
+    Progress { rows: u64 },
+    Done { rows: u64 },
+    Error { message: String },
+    Cancelled,
+}
+
+/// Clave con la que `cancel` aborta la exportación en curso (hay una a la vez).
+const EXPORT_KEY: &str = "__export";
+
+/// Ejecuta `sql` en una conexión propia y escribe el primer result set en `path`, en streaming y sin tope de filas.
+/// Todo el resultado (avance, fin, error o cancelación) llega por el canal; si no termina bien, el archivo incompleto se borra.
+#[tauri::command]
+async fn export_to_file(
+    sql: String,
+    path: String,
+    format: sms_core::Format,
+    init_db: Option<String>,
+    on_event: Channel<ExportEvent>,
+    app: State<'_, App>,
+) -> Result<(), String> {
+    if app.running.lock().unwrap().contains_key(EXPORT_KEY) {
+        return Err("ya hay una exportación en curso".into());
+    }
+    let cfg = app.cfg.lock().await.clone().ok_or("sin conexión")?;
+    let mut db = match fresh(&cfg, &init_db).await {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = on_event.send(ExportEvent::Error { message: e.clone() });
+            return Ok(());
+        }
+    };
+    let (ev, p) = (on_event.clone(), path.clone());
+    let task = tokio::spawn(async move {
+        sms_core::export_query(&mut db, &sql, std::path::Path::new(&p), format, |rows| {
+            let _ = ev.send(ExportEvent::Progress { rows });
+        })
+        .await
+    });
+    app.running.lock().unwrap().insert(EXPORT_KEY.into(), task.abort_handle());
+    let out = task.await;
+    app.running.lock().unwrap().remove(EXPORT_KEY);
+    let _ = on_event.send(match out {
+        Ok(Ok(rows)) => ExportEvent::Done { rows },
+        Ok(Err(e)) => {
+            let _ = std::fs::remove_file(&path);
+            ExportEvent::Error { message: s(e) }
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&path); // cancelada: el archivo a medias no sirve
+            ExportEvent::Cancelled
+        }
+    });
+    Ok(())
+}
+
 // ---------- archivos .sql y sesión ----------
 
 /// Marca de un archivo para detectar cambios hechos fuera de la app: fecha de modificación (ms desde 1970) y tamaño.
@@ -426,7 +486,24 @@ async fn file_association(action: String) -> Result<bool, String> {
     }
 }
 
+// ---------- medición del arranque ----------
+
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// La UI avisa cuando ya es usable. Con la variable SMS_PERF_LOG apuntando a un archivo, anota los ms desde que arrancó el proceso
+/// (si no está definida no hace nada), para medir el arranque desde fuera.
+#[tauri::command]
+fn app_ready() {
+    use std::io::Write;
+    if let (Ok(p), Some(t)) = (std::env::var("SMS_PERF_LOG"), START.get()) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "ready_ms={}", t.elapsed().as_millis());
+        }
+    }
+}
+
 fn main() {
+    let _ = START.set(std::time::Instant::now());
     tauri::Builder::default()
         // una sola instancia: abrir un .sql con la app ya abierta lo manda a la ventana existente
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -441,7 +518,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, startup_files, file_association
+            read_text_file, write_text_file, file_stamps, session_load, session_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");
