@@ -345,7 +345,7 @@ const items = computed<MenuItem[]>(() => {
     if (bin && sn) {
       out.push(
         { sep: true },
-        { label: sn.kind === 'image' ? 'Vista previa de imagen…' : sn.kind === 'pdf' ? 'Vista previa del PDF…' : 'Ver como hexadecimal…', action: () => openViewer(m.row, m.col) },
+        { label: sn.kind === 'image' || sn.kind === 'tiff' ? 'Vista previa de imagen…' : sn.kind === 'pdf' ? 'Vista previa del PDF…' : 'Ver como hexadecimal…', action: () => openViewer(m.row, m.col) },
         { label: `Guardar como archivo (.${sn.ext})…`, action: () => saveCell(bin, sn.ext) },
       )
     } else {

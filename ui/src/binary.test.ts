@@ -15,7 +15,7 @@ assert.equal(sniff(hexToBytes('0x474946383961')).kind, 'image')
 assert.equal(sniff(hexToBytes('0x52494646' + '24000000' + '57454250')).mime, 'image/webp') // RIFF....WEBP
 assert.equal(sniff(hexToBytes('0x52494646' + '24000000' + '57415645')).kind, 'unknown') // RIFF...WAVE no es WEBP
 assert.equal(sniff(hexToBytes('0x255044462d312e34')).kind, 'pdf')
-assert.deepEqual([sniff(hexToBytes('0x504b0304')).kind, sniff(hexToBytes('0x49492a00')).kind], ['file', 'file']) // ZIP y TIFF no se muestran
+assert.deepEqual([sniff(hexToBytes('0x504b0304')).kind, sniff(hexToBytes('0x49492a00')).kind, sniff(hexToBytes('0x4d4d002a')).kind], ['file', 'tiff', 'tiff']) // ZIP solo se guarda; TIFF se decodifica
 assert.equal(sniff(hexToBytes('0x')).kind, 'unknown')
 assert.equal(sniff(hexToBytes('0x01')).kind, 'unknown')
 

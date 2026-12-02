@@ -2,13 +2,13 @@
 // Puro y sin DOM, para poder probarlo con Node.
 
 export interface Sniffed {
-  kind: 'image' | 'pdf' | 'file' | 'unknown'
+  kind: 'image' | 'tiff' | 'pdf' | 'file' | 'unknown'
   mime: string
   ext: string
   label: string
 }
 
-// null = cualquier byte. kind 'image' se muestra en pantalla; 'pdf' en un visor; 'file' solo se puede guardar.
+// null = cualquier byte. kind 'image' se muestra tal cual; 'tiff' se decodifica aparte (el WebView no lo soporta); 'pdf' va a un visor; 'file' solo se puede guardar.
 const SIGS: { sig: (number | null)[]; s: Sniffed }[] = [
   { sig: [0xff, 0xd8, 0xff], s: { kind: 'image', mime: 'image/jpeg', ext: 'jpg', label: 'Imagen JPEG' } },
   { sig: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], s: { kind: 'image', mime: 'image/png', ext: 'png', label: 'Imagen PNG' } },
@@ -16,8 +16,8 @@ const SIGS: { sig: (number | null)[]; s: Sniffed }[] = [
   { sig: [0x52, 0x49, 0x46, 0x46, null, null, null, null, 0x57, 0x45, 0x42, 0x50], s: { kind: 'image', mime: 'image/webp', ext: 'webp', label: 'Imagen WEBP' } },
   { sig: [0x42, 0x4d], s: { kind: 'image', mime: 'image/bmp', ext: 'bmp', label: 'Imagen BMP' } },
   { sig: [0x00, 0x00, 0x01, 0x00], s: { kind: 'image', mime: 'image/x-icon', ext: 'ico', label: 'Icono' } },
-  { sig: [0x49, 0x49, 0x2a, 0x00], s: { kind: 'file', mime: 'image/tiff', ext: 'tif', label: 'Imagen TIFF' } },
-  { sig: [0x4d, 0x4d, 0x00, 0x2a], s: { kind: 'file', mime: 'image/tiff', ext: 'tif', label: 'Imagen TIFF' } },
+  { sig: [0x49, 0x49, 0x2a, 0x00], s: { kind: 'tiff', mime: 'image/tiff', ext: 'tif', label: 'Imagen TIFF' } },
+  { sig: [0x4d, 0x4d, 0x00, 0x2a], s: { kind: 'tiff', mime: 'image/tiff', ext: 'tif', label: 'Imagen TIFF' } },
   { sig: [0x25, 0x50, 0x44, 0x46], s: { kind: 'pdf', mime: 'application/pdf', ext: 'pdf', label: 'Documento PDF' } },
   { sig: [0x50, 0x4b, 0x03, 0x04], s: { kind: 'file', mime: 'application/zip', ext: 'zip', label: 'ZIP (o docx, xlsx, pptx…)' } },
   { sig: [0x1f, 0x8b], s: { kind: 'file', mime: 'application/gzip', ext: 'gz', label: 'GZIP' } },

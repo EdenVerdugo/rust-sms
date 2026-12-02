@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { headBytes, hexDump, hexToBytes, humanSize, sniff, UNKNOWN } from './binary'
 import { saveBinary } from './export'
 import { prettyJson, prettyXml } from './pretty'
+import { openTiff } from './tiff'
 
 // Visor de un valor de celda: texto completo (con formato para JSON/XML), imagen o PDF desde un binario,
 // volcado hexadecimal de cualquier binario, o una imagen por URL.
@@ -18,14 +19,53 @@ const bytes = isBinary ? hexToBytes(props.value) : null
 const type = bytes ? sniff(headBytes(props.value)) : UNKNOWN
 const size = bytes ? humanSize(bytes.length) : ''
 
-// pestañas: vista previa (imagen/PDF/URL) o contenido crudo (texto/hex)
-const canPreview = props.kind === 'image-url' || (isBinary && (type.kind === 'image' || type.kind === 'pdf'))
+// TIFF: el WebView no lo muestra; se decodifica con utif a PNG, página por página
+let tiff: ReturnType<typeof openTiff> | null = null
+let tiffError = ''
+if (isBinary && type.kind === 'tiff') {
+  try { tiff = openTiff(bytes!) } catch (e) { tiffError = `No se pudo leer el TIFF (${e instanceof Error ? e.message : e}). Guárdalo para abrirlo con otro programa.` }
+}
+const tiffUrl = ref('')
+const tiffBusy = ref(false)
+const note = ref(tiffError) // aviso bajo la barra (error de decodificación)
+const page = ref(0)
+const pages = tiff?.pages ?? 0
+
+// pestañas: vista previa (imagen/PDF/URL/TIFF) o contenido crudo (texto/hex)
+const showsImage = props.kind === 'image-url' || (isBinary && (type.kind === 'image' || type.kind === 'tiff'))
+const canPreview = props.kind === 'image-url' || (isBinary && (type.kind === 'image' || type.kind === 'pdf' || tiff !== null))
 const tab = ref<'preview' | 'raw'>(canPreview ? 'preview' : 'raw')
 
-// el blob se crea una vez y se libera al cerrar
-const blobUrl = canPreview && bytes ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: type.mime })) : null
-onUnmounted(() => blobUrl && URL.revokeObjectURL(blobUrl))
-const src = computed(() => (props.kind === 'image-url' ? props.value : blobUrl ?? ''))
+async function renderPage() {
+  if (!tiff) return
+  tiffBusy.value = true
+  note.value = ''
+  await nextTick()
+  await new Promise(r => setTimeout(r, 0)) // deja pintar "Decodificando…" antes de bloquear con la decodificación
+  try {
+    const p = tiff.page(page.value)
+    const canvas = document.createElement('canvas')
+    canvas.width = p.width
+    canvas.height = p.height
+    canvas.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(p.rgba), p.width, p.height), 0, 0)
+    const blob = await new Promise<Blob | null>(res => canvas.toBlob(res, 'image/png'))
+    if (!blob) throw new Error('no se pudo generar la imagen')
+    if (tiffUrl.value) URL.revokeObjectURL(tiffUrl.value)
+    tiffUrl.value = URL.createObjectURL(blob)
+  } catch (e) {
+    note.value = `No se pudo decodificar esta página del TIFF (${e instanceof Error ? e.message : e}); puede usar una compresión no soportada. Guárdalo para abrirlo con otro programa.`
+    tab.value = 'raw'
+  } finally {
+    tiffBusy.value = false
+  }
+}
+onMounted(renderPage)
+watch(page, renderPage)
+
+// el blob se crea una vez y se libera al cerrar (el del TIFF se regenera por página)
+const blobUrl = canPreview && bytes && !tiff ? URL.createObjectURL(new Blob([bytes as BlobPart], { type: type.mime })) : null
+onUnmounted(() => { if (blobUrl) URL.revokeObjectURL(blobUrl); if (tiffUrl.value) URL.revokeObjectURL(tiffUrl.value) })
+const src = computed(() => (props.kind === 'image-url' ? props.value : tiff ? tiffUrl.value : blobUrl ?? ''))
 
 // texto: con formato para JSON/XML si es válido; si no, tal cual
 const pretty = ref(props.kind === 'json' || props.kind === 'xml')
@@ -92,7 +132,13 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
           <button :class="['ghost', { on: tab === 'raw' }]" @click="tab = 'raw'">{{ isBinary ? 'Hexadecimal' : 'Origen' }}</button>
           <span class="sep" />
         </template>
-        <template v-if="tab === 'preview' && (kind === 'image-url' || type.kind === 'image')">
+        <template v-if="tab === 'preview' && pages > 1">
+          <button class="ghost" title="Página anterior" :disabled="page === 0 || tiffBusy" @click="page--">◂</button>
+          <span class="zoom">Página {{ page + 1 }} de {{ pages }}</span>
+          <button class="ghost" title="Página siguiente" :disabled="page >= pages - 1 || tiffBusy" @click="page++">▸</button>
+          <span class="sep" />
+        </template>
+        <template v-if="tab === 'preview' && showsImage">
           <button class="ghost" title="Alejar" @click="setZoom(zoom / 1.25)">−</button>
           <span class="zoom">{{ fit ? 'Ajustar' : Math.round(zoom * 100) + '%' }}</span>
           <button class="ghost" title="Acercar" @click="setZoom(zoom * 1.25)">+</button>
@@ -108,10 +154,12 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         <button class="ghost" @click="copy">{{ isBinary ? 'Copiar hex' : 'Copiar' }}</button>
       </div>
 
+      <div v-if="note" class="note">{{ note }}</div>
       <div class="body">
         <div v-if="tab === 'preview'" class="preview" :class="{ pdf: type.kind === 'pdf' }">
           <iframe v-if="type.kind === 'pdf'" :src="src" title="Vista previa del PDF" />
-          <img v-else :src="src" :style="imgStyle" :class="{ fit }" alt="Vista previa" @load="onLoad" @error="emit('notify', 'No se pudo cargar la imagen')" />
+          <div v-else-if="tiffBusy" class="busy">Decodificando TIFF…</div>
+          <img v-else-if="src" :src="src" :style="imgStyle" :class="{ fit }" alt="Vista previa" @load="onLoad" @error="emit('notify', 'No se pudo cargar la imagen')" />
         </div>
         <pre v-else :class="{ wrap }">{{ isBinary && !bytes!.length ? '(binario vacío)' : text }}</pre>
       </div>
@@ -131,6 +179,8 @@ header { display: flex; align-items: center; justify-content: space-between; gap
 .sep { width: 1px; height: 18px; margin: 0 6px; background: var(--border); }
 .sp { flex: 1; }
 .zoom { min-width: 56px; text-align: center; color: var(--muted); font-size: 12px; }
+.note { padding: 8px 14px; background: #3b3220; color: #e5c07b; font-size: 12px; line-height: 1.5; }
+.busy { color: var(--muted); }
 .body { flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
 .preview { display: grid; place-items: center; min-height: 100%; padding: 12px; background-color: #14161a; background-image: linear-gradient(45deg, #1d2025 25%, transparent 25%, transparent 75%, #1d2025 75%), linear-gradient(45deg, #1d2025 25%, transparent 25%, transparent 75%, #1d2025 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
 .preview.pdf { display: block; padding: 0; height: 100%; background: none; }

@@ -6,14 +6,47 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 
 ## Qué puede hacer
 
-- **Conexiones:** perfiles guardados, el último usado preseleccionado y contraseña opcional en el almacén seguro del sistema (Credential Manager en Windows). Autenticación SQL con TLS.
-- **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas; filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y colapsable.
-- **Editor T-SQL:** pestañas, selector de base por pestaña, ejecutar la selección o todo (F5 / Ctrl+Enter) y cancelar.
-- **Autocompletado y tooltips:** columnas por alias, tablas con alias corto, keywords por cláusula, referencias a otras bases y variables locales. Tooltips sobre tablas, columnas, procedimientos y funciones. Tab expande `SELECT *`, `INSERT INTO t`, `UPDATE t SET` y `EXEC proc`.
-- **Resultados en streaming:** lotes de filas mientras corre la consulta, varios result sets, mensajes del servidor (`PRINT`, errores con línea, filas afectadas) y tope de filas configurable.
-- **Grilla virtualizada:** selección de celdas, filas y columnas con Ctrl y Shift, copiar con o sin encabezados, columnas redimensionables y formato por columna.
-- **Menú contextual de resultados:** copiar como TypeScript, C# o Zod; convertir a `INSERT`, `UPDATE` y `DELETE`; endpoint .NET; descargar a CSV y JSON; abrir JSON y XML formateados.
-- **Exportar** el resultado a CSV y JSON.
+### Conexión
+
+- **Perfiles guardados:** el último usado queda preseleccionado y la contraseña es opcional y se guarda en el almacén seguro del sistema (Credential Manager en Windows), nunca en un archivo.
+- **TLS y servidores antiguos:** autenticación SQL con TLS. SQL Server 2008 y anteriores solo hablan TLS 1.0, que Windows moderno rechaza; para ellos, el perfil tiene la casilla **Cifrar la conexión (TLS)**, que al desmarcarla conecta sin cifrado (la contraseña viaja casi sin protección: solo en redes de confianza).
+- **Resiliencia:** keepalive, tiempo de espera al conectar y un reintento automático, en la misma base, si una conexión inactiva fue cortada por la red.
+
+### Explorador y editor
+
+- **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas. Lista virtualizada (aguanta miles de objetos), filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y panel colapsable.
+- **Editor T-SQL:** pestañas, selector de base por pestaña, ejecutar la selección o todo (F5 o Ctrl+Enter) y cancelar. Solo Tab acepta sugerencias; Enter salta de línea.
+- **Autocompletado:** columnas por alias, tablas con alias corto (`CatClientes` → `cc`), keywords según la cláusula, referencias a otras bases (`Base..tabla`) y variables o tablas declaradas en el script.
+- **Tooltips:** al pasar el mouse sobre tablas, vistas, columnas, procedimientos y funciones.
+- **Expansión con Tab:** `SELECT *` y `alias.*` se expanden a las columnas; `INSERT INTO t`, `UPDATE t SET`, `EXEC proc` y `Función(` generan sus columnas o parámetros, con los valores seleccionados para editarlos.
+
+### Resultados
+
+- **En streaming:** las filas llegan por lotes mientras corre la consulta, con varios result sets, mensajes del servidor (`PRINT`, errores con número y línea, filas afectadas) y un tope de filas configurable en Opciones.
+- **Grilla virtualizada:** selección de celdas, filas y columnas con Ctrl, Shift y arrastre; copiar con o sin encabezados; columnas redimensionables; formato por columna (miles, decimales, patrón de fecha). La barra inferior muestra el conteo, la suma y el promedio de la selección.
+- **Panel redimensionable y colapsable**, con la altura y el estado recordados.
+- **Exportar** el resultado a CSV (UTF-8 con BOM) y JSON, por partes para no cargar todo en memoria.
+
+### Menú contextual de resultados
+
+- **Copiar** con o sin encabezados, **copiar como** TypeScript, C# o Zod, y **convertir a** `INSERT`, `UPDATE` y `DELETE` (la llave sale del catálogo; el `DELETE` queda dentro de un `BEGIN TRAN` con el `COMMIT` comentado). También genera un **endpoint .NET** (modelo, acceso a datos y Minimal API), con los parámetros reales si la consulta es un `EXEC`.
+- **Descargar** la selección o todo en CSV y JSON.
+
+### Valores de celda: vista previa y visor
+
+Doble clic o clic derecho en una celda con algo que ver abre un visor. El tipo de un binario se detecta por sus primeros bytes, no por el nombre de la columna.
+
+| Contenido | Qué se puede hacer |
+| --- | --- |
+| Imagen (JPEG, PNG, GIF, WEBP, BMP, icono) o URL de imagen | Vista previa con zoom (botones, o Ctrl + rueda), ajustar y 100 % |
+| TIFF | Vista previa decodificada dentro de la app, con selector de página para los de varias páginas |
+| PDF | Visor incrustado |
+| Cualquier binario | Volcado hexadecimal, copiar el valor y **guardar como archivo** con la extensión detectada (`.jpg`, `.pdf`, `.zip`…) |
+| JSON o XML | Visor con formato, o abrirlo formateado y resaltado en una pestaña nueva |
+| Texto largo | Valor completo, con ajuste de líneas y copiar |
+| Enlace | Abrirlo en el navegador del sistema |
+
+Los textos generados desde la grilla (JSON, XML, C#, `INSERT`…) se abren en pestañas nuevas; solo las de SQL se ejecutan.
 
 ## Requisitos (Windows)
 
