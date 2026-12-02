@@ -515,6 +515,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,

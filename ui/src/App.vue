@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
+import { check, type Update } from '@tauri-apps/plugin-updater'
 import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
@@ -41,6 +42,30 @@ interface Tab {
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
 const showOptions = ref(false)
+
+// actualizaciones: al arrancar se consulta GitHub Releases; si hay versión nueva aparece un botón en la barra superior
+const update = ref<Update | null>(null)
+const updating = ref(false)
+async function installUpdate() {
+  const u = update.value
+  if (!u || updating.value) return
+  const r = await ask(`Actualizar a la versión ${u.version}`, `${u.body?.trim() || 'Hay una versión nueva.'}
+
+Se descargará, se cerrará la app para instalarla y se volverá a abrir. Las pestañas se restauran.`, [
+    { label: 'Ahora no', value: 'no' },
+    { label: 'Actualizar', value: 'si', primary: true },
+  ])
+  if (r !== 'si') return
+  updating.value = true
+  try {
+    await flushSession()
+    await u.downloadAndInstall() // en Windows cierra la app y el instalador la reabre
+  } catch (e) {
+    updating.value = false
+    flash(`No se pudo actualizar: ${e}`)
+  }
+}
+
 const profile = ref<Profile | null>(null)
 const connected = computed(() => !!profile.value)
 const dbs = ref<string[]>([])
@@ -505,6 +530,7 @@ onMounted(() => {
   restoreSession().then(async () => {
     try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ }
     appReady().catch(() => { /* fuera de Tauri */ })
+    check().then(u => { update.value = u }).catch(() => { /* sin red, sin releases o fuera de Tauri */ })
   })
 })
 onUnmounted(() => {
@@ -581,6 +607,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <span class="logo">SQL</span><b>rust-sms</b>
       <div v-if="profile" class="pill"><i class="dot" />{{ profile.name }} <small>{{ profile.host }},{{ profile.port }}</small></div>
       <span class="sp" />
+      <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? 'Actualizando…' : `⬆ Actualizar a ${update.version}` }}</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
@@ -684,6 +711,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
 .top { display: flex; align-items: center; gap: 10px; height: 42px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .logo { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 700; font-size: 10px; }
+.update { margin-right: 8px; padding: 3px 12px; border-radius: 14px; background: var(--accent, #3b82f6); color: #fff; border: 0; cursor: pointer; }
+.update:disabled { opacity: .6; cursor: default; }
 .pill { display: flex; align-items: center; margin-left: 12px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
 .pill small { margin-left: 6px; color: var(--muted); }
 

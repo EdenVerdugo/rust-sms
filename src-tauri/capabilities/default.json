@@ -1,5 +1,13 @@
 {
   "identifier": "default",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "opener:default", "core:window:allow-destroy"]
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "opener:default",
+    "core:window:allow-destroy",
+    "updater:default"
+  ]
 }

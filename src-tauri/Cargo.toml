@@ -19,3 +19,4 @@ encoding_rs = "0.8"
 tauri-plugin-single-instance = "2"
 # contraseñas en el almacén del SO (Credential Manager en Windows)
 keyring = { version = "3", features = ["windows-native"] }
+tauri-plugin-updater = "2"

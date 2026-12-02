@@ -134,3 +134,11 @@ La arquitectura está pensada para varios motores: añadir otro es implementar e
 ## Licencia
 
 [MIT](LICENSE). `vendor/tiberius` conserva su propia licencia (MIT o Apache-2.0).
+
+## Publicar una versión y actualizaciones
+
+Un tag `v*` dispara `.github/workflows/release.yml`: compila el instalador NSIS, lo firma y publica el Release con `latest.json`. La app consulta ese archivo al arrancar y, si hay una versión mayor, muestra el botón **⬆ Actualizar a X** en la barra superior; al aceptar descarga, verifica la firma, instala y se reabre con las pestañas restauradas.
+
+Una sola vez: `npx tauri signer generate -w ~/.tauri/rust-sms.key`, poner la clave pública en `plugins.updater.pubkey` de `src-tauri/tauri.conf.json` y la privada y su contraseña en los secrets del repo `TAURI_SIGNING_PRIVATE_KEY` y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+Cada versión: subir `version` en `src-tauri/tauri.conf.json` y `src-tauri/Cargo.toml`, commit, `git tag v0.2.0` y `git push --tags`.

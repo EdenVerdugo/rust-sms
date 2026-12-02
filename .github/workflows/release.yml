@@ -1,0 +1,34 @@
+name: Release
+
+# Al empujar un tag v* (git tag v0.2.0 && git push --tags) compila el instalador, lo firma
+# para el actualizador y publica el Release con latest.json.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: ui/package-lock.json }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: npm ci
+        working-directory: ui
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: .
+          tauriScript: ./ui/node_modules/.bin/tauri
+          tagName: ${{ github.ref_name }}
+          releaseName: rust-sms ${{ github.ref_name }}
+          releaseBody: Ver el historial de cambios en el README.
+          args: --bundles nsis --config src-tauri/tauri.release.conf.json
