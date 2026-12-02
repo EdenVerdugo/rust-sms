@@ -2,6 +2,7 @@
 name = "sms-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "winauth", "rust_decimal", "chrono"] }
