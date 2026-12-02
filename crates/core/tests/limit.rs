@@ -12,6 +12,7 @@ async fn max_rows_trunca_y_avisa() {
         password: e("MSSQL_PASSWORD"),
         database: None,
         trust_cert: true,
+        encrypt: true,
     })
     .await
     .unwrap();

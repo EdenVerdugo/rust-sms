@@ -8,7 +8,7 @@ export interface DataSet { columns: string[]; types: string[]; rows: Value[][]; 
 
 export interface Profile {
   id: string; name: string; host: string; port: number; user: string
-  database: string | null; trust_cert: boolean; save_password: boolean
+  database: string | null; trust_cert: boolean; encrypt: boolean; save_password: boolean
 }
 export interface Store { last: string | null; profiles: Profile[] }
 

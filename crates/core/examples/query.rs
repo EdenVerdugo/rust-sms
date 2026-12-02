@@ -13,6 +13,7 @@ async fn main() {
         password: env("MSSQL_PASSWORD"),
         database: None,
         trust_cert: true,
+        encrypt: true,
     })
     .await
     .unwrap();

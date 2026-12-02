@@ -11,6 +11,9 @@ pub struct ConnConfig {
     pub password: String,
     pub database: Option<String>,
     pub trust_cert: bool,
+    /// false = sin TLS (servidores antiguos como SQL Server 2008, que solo hablan TLS 1.0). La contraseña viaja apenas ofuscada.
+    #[serde(default = "yes")]
+    pub encrypt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -109,4 +112,8 @@ pub trait Driver: Sized + Send {
             Ok(out)
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }

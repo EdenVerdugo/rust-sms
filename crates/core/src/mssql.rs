@@ -19,6 +19,10 @@ impl Driver for Mssql {
         if cfg.trust_cert {
             c.trust_cert();
         }
+        if !cfg.encrypt {
+            // NotSupported: ni siquiera el login va por TLS; el servidor lo acepta si no tiene "Force Encryption"
+            c.encryption(tiberius::EncryptionLevel::NotSupported);
+        }
         // sin timeout, un host inalcanzable bloquea ~20 s en Windows
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(c.get_addr()))
             .await

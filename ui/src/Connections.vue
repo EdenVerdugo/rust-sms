@@ -15,7 +15,7 @@ const askPassword = ref(false) // el perfil no tiene contraseña guardada
 const pwInput = ref<HTMLInputElement>()
 
 function blank(): Profile {
-  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, save_password: true }
+  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true }
 }
 
 const isNew = computed(() => !profiles.value.some(p => p.id === form.value.id))
@@ -35,6 +35,12 @@ async function refresh(select?: string | null) {
   last.value = st.last
   pick(st.profiles.find(p => p.id === (select ?? st.last)) ?? st.profiles[0] ?? null)
 }
+
+// -2146893007 (SEC_E_ALGORITHM_MISMATCH): cliente y servidor no comparten versión de TLS, típico de SQL Server 2008
+const hint = (msg: string) =>
+  /TLS|-2146893007|-2146893018/i.test(msg) && form.value.encrypt
+    ? `${msg}\n\nEl servidor probablemente solo soporta TLS antiguo (SQL Server 2008 o anterior). Desactiva "Cifrar la conexión (TLS)" para este perfil.`
+    : msg
 
 // guarda el perfil (si lo escrito cambió) y conecta; sin contraseña guardada ni escrita la pide
 async function connect() {
@@ -59,7 +65,7 @@ async function connect() {
     }
     emit('connected', p)
   } catch (e) {
-    err.value = String(e)
+    err.value = hint(String(e))
   } finally {
     busy.value = false
   }
@@ -125,7 +131,12 @@ onMounted(() => refresh())
         </div>
         <label>Base de datos inicial <input :value="form.database ?? ''" placeholder="(opcional)" @input="form.database = ($event.target as HTMLInputElement).value" /></label>
         <label class="check"><input v-model="form.save_password" type="checkbox" /> Guardar contraseña en este equipo (almacén seguro de Windows)</label>
-        <label class="check"><input v-model="form.trust_cert" type="checkbox" /> Confiar en el certificado del servidor</label>
+        <label class="check"><input v-model="form.trust_cert" type="checkbox" :disabled="!form.encrypt" /> Confiar en el certificado del servidor</label>
+        <label class="check"><input v-model="form.encrypt" type="checkbox" /> Cifrar la conexión (TLS)</label>
+        <div v-if="!form.encrypt" class="warn">
+          Sin cifrado la contraseña y los datos viajan casi sin protección: úsalo solo en redes de confianza, para servidores antiguos
+          (SQL Server 2008 y anteriores) que no soportan el TLS actual. Si el servidor fuerza el cifrado, esto no basta.
+        </div>
 
         <div v-if="err" class="err">{{ err }}</div>
 
@@ -164,7 +175,8 @@ label input { color: var(--text); font-size: 13px; }
 .grow { flex: 1; }
 .port { width: 100px; }
 .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
-.err { padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); }
+.err { padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
+.warn { padding: 8px 10px; border-radius: 5px; background: #3b3220; color: #e5c07b; font-size: 12px; line-height: 1.5; }
 .actions { display: flex; align-items: center; margin-top: auto; }
 .sp { flex: 1; }
 </style>

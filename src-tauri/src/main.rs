@@ -36,6 +36,8 @@ struct Profile {
     user: String,
     database: Option<String>,
     trust_cert: bool,
+    #[serde(default = "yes")]
+    encrypt: bool,
     save_password: bool,
 }
 
@@ -110,7 +112,7 @@ async fn connect_profile(app: AppHandle, id: String, password: Option<String>, s
         None if p.save_password => secret(&id)?.get_password().map_err(|_| "PASSWORD_REQUIRED".to_string())?,
         None => return Err("PASSWORD_REQUIRED".into()),
     };
-    let cfg = ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert };
+    let cfg = ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert, encrypt: p.encrypt };
     Mssql::connect(&cfg).await.map_err(s)?; // prueba de conexión
     *state.cfg.lock().await = Some(cfg);
     state.conns.lock().await.clear();
@@ -239,4 +241,8 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");
+}
+
+fn yes() -> bool {
+    true
 }
