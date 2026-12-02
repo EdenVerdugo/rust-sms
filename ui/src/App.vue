@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { computed, markRaw, onMounted, onUnmounted, ref, watch } from 'vue'
+import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
+import ContextMenu from './ContextMenu.vue'
 import Explorer from './Explorer.vue'
 import Grid from './Grid.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, loadSession, pickFiles, pickSavePath, readTextFile, saveSession, suggestedName, writeTextFile, type Encoding, type Session } from './files'
+import { basename, fileStamps, loadSession, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import type { MenuItem } from './menu'
+import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { settings } from './settings'
 import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 
@@ -28,6 +33,8 @@ interface Tab {
   path: string | null // archivo en disco, si la pestaña viene de uno o ya se guardó
   encoding: Encoding // con la que se leyó el archivo; al guardar se conserva
   dirty: boolean // cambios sin guardar
+  stamp: Stamp | null // marca del archivo al leerlo o guardarlo: si en disco cambia, otro programa lo modificó
+  missing: boolean // el archivo ya no existe en disco
 }
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
@@ -89,7 +96,7 @@ const viewStates = new Map<string, unknown>() // cursor, selección y scroll por
 let sessionProfile: string | null = null // perfil con el que se guardó la sesión: solo con él se conservan las bases de cada pestaña
 let ready = false // no guardar la sesión antes de restaurarla
 
-interface OpenOpts { title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean }
+interface OpenOpts { title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
 
 function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const id = 't' + ++n
@@ -105,7 +112,7 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   if (opts.view) viewStates.set(id, opts.view)
   tabs.value.push({
     id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '',
-    lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty,
+    lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
   scheduleSave()
@@ -113,14 +120,83 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
 
 const flash = (m: string) => { const t = cur.value; if (t) { t.msg = m; t.err = false } } // mensaje breve en la barra de estado
 
+// archivos recientes (el menú "Recientes")
+const recent = ref<string[]>(loadRecent())
+const touchRecent = (p: string) => { recent.value = addRecent(recent.value, p); saveRecent(recent.value) }
+
 async function openPath(p: string) {
   const open = tabs.value.find(t => t.path && t.path.toLowerCase() === p.toLowerCase())
   if (open) { activate(open.id); return } // ya está abierto: se muestra esa pestaña en vez de duplicarla
   try {
     const f = await readTextFile(p)
-    openTab(f.text, cur.value?.db ?? '', { title: basename(p), path: p, encoding: f.encoding })
+    const blank = cur.value
+    if (blank && !blank.path && !blank.dirty && blank.lang === 'sql' && !blank.sets.length && !blank.msgs.length && models.get(blank.id)!.getValue() === '') {
+      // la pestaña en blanco que hay al arrancar se aprovecha en lugar de dejarla al lado
+      const model = models.get(blank.id)!
+      model.setValue(f.text)
+      savedVersion.set(blank.id, model.getAlternativeVersionId())
+      Object.assign(blank, { title: basename(p), path: p, encoding: f.encoding, stamp: f.stamp, dirty: false })
+      scheduleSave()
+    } else {
+      openTab(f.text, cur.value?.db ?? '', { title: basename(p), path: p, encoding: f.encoding, stamp: f.stamp })
+    }
+    touchRecent(p)
   } catch (e) {
+    recent.value = removeRecent(recent.value, p) // un archivo que ya no se puede abrir sale de la lista
+    saveRecent(recent.value)
     flash(`No se pudo abrir ${basename(p)}: ${e}`)
+  }
+}
+
+// ---------- cambios hechos fuera de la app ----------
+
+/** Vuelve a leer el archivo de la pestaña y reemplaza su texto, conservando el cursor y el scroll. */
+async function reloadFromDisk(t: Tab) {
+  const f = await readTextFile(t.path!)
+  const model = models.get(t.id)!
+  const view = t.id === active.value ? editor.saveViewState() : null
+  model.setValue(f.text)
+  if (view) editor.restoreViewState(view)
+  savedVersion.set(t.id, model.getAlternativeVersionId())
+  Object.assign(t, { dirty: false, encoding: f.encoding, stamp: f.stamp, missing: false })
+}
+
+let checking = false
+/** Compara la marca de cada archivo abierto con la de disco. Sin cambios locales se recarga solo; con cambios locales pregunta. */
+async function checkFiles(only?: Tab) {
+  const list = (only ? [only] : tabs.value).filter(t => t.path && t.stamp)
+  if (checking || confirmState.value || !list.length) return
+  checking = true
+  try {
+    const now = await fileStamps(list.map(t => t.path!))
+    for (const [i, t] of list.entries()) {
+      const s = now[i]
+      if (!s) {
+        // el archivo desapareció: la pestaña conserva el texto, queda como sin guardar y guardar lo recrea
+        if (!t.missing) {
+          t.missing = true
+          savedVersion.set(t.id, -1)
+          t.dirty = true
+          flash(`«${t.title}» ya no existe en el disco (movido o borrado); se conserva el texto`)
+        }
+        continue
+      }
+      t.missing = false
+      if (s.mtime === t.stamp!.mtime && s.size === t.stamp!.size) continue
+      if (!t.dirty) {
+        await reloadFromDisk(t)
+        flash(`«${t.title}» cambió en el disco y se recargó`)
+        continue
+      }
+      const r = await ask('El archivo cambió en el disco', `«${t.title}» fue modificado por otro programa y tienes cambios sin guardar aquí. ¿Qué versión quieres?`, [
+        { label: 'Recargar del disco', value: 'reload', danger: true },
+        { label: 'Conservar la mía', value: 'keep', primary: true },
+      ])
+      if (r === 'reload') await reloadFromDisk(t)
+      else t.stamp = s // se queda con la suya; no se vuelve a preguntar por este cambio
+    }
+  } catch { /* sin acceso al disco: se reintenta en el próximo foco */ } finally {
+    checking = false
   }
 }
 
@@ -137,16 +213,25 @@ async function saveTab(t: Tab, as = false): Promise<boolean> {
     path = picked
   }
   try {
+    // si otro programa cambió el archivo desde que lo abrimos, guardar lo pisaría sin que se note
+    if (t.path === path && t.stamp && !t.missing) {
+      const [s] = await fileStamps([path])
+      if (s && (s.mtime !== t.stamp.mtime || s.size !== t.stamp.size)) {
+        const r = await ask('El archivo cambió en el disco', `«${t.title}» fue modificado por otro programa. Si guardas, se perderán esos cambios.`, [
+          { label: 'Sobrescribir', value: 'overwrite', danger: true },
+          { label: 'Cancelar', value: 'cancel', primary: true },
+        ])
+        if (r !== 'overwrite') return false
+      }
+    }
     const model = models.get(t.id)!
     const wanted = t.encoding
-    const used = await writeTextFile(path, model.getValue(), wanted)
-    t.encoding = used
-    t.path = path
-    t.title = basename(path)
+    const w = await writeTextFile(path, model.getValue(), wanted)
+    Object.assign(t, { encoding: w.encoding, path, title: basename(path), stamp: w.stamp, missing: false, dirty: false })
     savedVersion.set(t.id, model.getAlternativeVersionId())
-    t.dirty = false
+    touchRecent(path)
     // la codificación del archivo se conserva; solo cambia si no admite algún carácter del texto
-    flash(used === wanted ? `Guardado: ${path}` : `Guardado como ${used} (el texto tiene caracteres que ${wanted} no admite): ${path}`)
+    flash(w.encoding === wanted ? `Guardado: ${path}` : `Guardado como ${w.encoding} (el texto tiene caracteres que ${wanted} no admite): ${path}`)
     scheduleSave()
     return true
   } catch (e) {
@@ -182,7 +267,7 @@ function sessionSnapshot(): Session {
     profileId: profile.value?.id ?? sessionProfile,
     active: Math.max(0, tabs.value.findIndex(t => t.id === active.value)),
     tabs: tabs.value.map(t => ({
-      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, db: t.db, view: viewStates.get(t.id) ?? null,
+      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, view: viewStates.get(t.id) ?? null,
     })),
   }
 }
@@ -204,15 +289,17 @@ async function restoreSession() {
   if (!s?.tabs.length) { openTab(); ready = true; return }
   sessionProfile = s.profileId
   for (const st of s.tabs) {
-    let { text, encoding, dirty, path } = st
+    let { text, encoding, dirty, path, stamp } = st
     // una pestaña sin cambios pendientes se relee del disco (el archivo pudo cambiar fuera); si ya no existe queda como texto sin guardar
     if (path && !dirty) {
-      try { const f = await readTextFile(path); text = f.text; encoding = f.encoding } catch { path = null; dirty = true }
+      try { const f = await readTextFile(path); text = f.text; encoding = f.encoding; stamp = f.stamp } catch { path = null; dirty = true; stamp = null }
     }
-    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, view: st.view, silent: true })
+    // con cambios pendientes se conserva la marca de cuando se abrió: si el archivo cambió mientras la app estaba cerrada, el aviso salta al verificar
+    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true })
   }
   activate(tabs.value[Math.min(s.active, tabs.value.length - 1)].id)
   ready = true
+  checkFiles() // incluye los archivos con cambios pendientes que cambiaron en disco
 }
 
 // texto generado desde la grilla (INSERT, UPDATE, código, JSON formateado…): se abre en una pestaña nueva
@@ -235,6 +322,8 @@ function activate(id: string) {
   if (vs) editor.restoreViewState(vs as monaco.editor.ICodeEditorViewState)
   editor.focus()
   scheduleSave()
+  const t = tabs.value.find(x => x.id === id)
+  if (t?.path) void checkFiles(t) // al volver a una pestaña se revisa si su archivo cambió
 }
 
 function close(id: string) {
@@ -375,12 +464,73 @@ onMounted(() => {
   window.addEventListener('keydown', onKey, true)
   // al cerrar la ventana se guarda la sesión antes de salir
   getCurrentWindow().onCloseRequested(() => flushSession()).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
-  restoreSession()
+  window.addEventListener('focus', onFocus)
+  window.addEventListener('mousedown', closeRecent)
+  // archivos de Windows soltados sobre la ventana
+  getCurrentWebview().onDragDropEvent(e => {
+    const p = e.payload
+    if (p.type === 'enter') dropHint.value = p.paths.some(isTextPath)
+    else if (p.type === 'leave') dropHint.value = false
+    else if (p.type === 'drop') {
+      dropHint.value = false
+      void (async () => { for (const f of p.paths.filter(isTextPath)) await openPath(f) })()
+    }
+  }).catch(() => { /* fuera de Tauri */ })
+  // un .sql abierto desde el sistema con la app ya abierta llega por este evento (ver single-instance en el backend)
+  listen<string[]>('open-files', e => { void (async () => { for (const f of e.payload) await openPath(f) })() }).catch(() => { /* fuera de Tauri */ })
+  // y con la app cerrada, el .sql viene en la línea de comandos
+  restoreSession().then(async () => { try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ } })
 })
-onUnmounted(() => window.removeEventListener('keydown', onKey, true))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKey, true)
+  window.removeEventListener('focus', onFocus)
+  window.removeEventListener('mousedown', closeRecent)
+})
+
+const onFocus = () => { void checkFiles() } // al volver a la app se revisa si algún archivo abierto cambió en disco
+const isTextPath = (p: string) => /.(sql|txt)$/i.test(p)
+
+// ---------- menú Recientes, soltar archivos y arrastrar desde el explorador ----------
+
+const recentMenu = ref<{ x: number; y: number } | null>(null)
+const closeRecent = () => (recentMenu.value = null)
+function toggleRecent(e: MouseEvent) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  recentMenu.value = { x: r.left, y: r.bottom + 2 }
+}
+const recentItems = computed<MenuItem[]>(() =>
+  recent.value.length
+    ? [
+        ...recent.value.map(p => ({ label: basename(p), hint: shortDir(p), action: () => openPath(p) })),
+        { sep: true },
+        { label: 'Borrar la lista', action: () => { recent.value = []; saveRecent([]) } },
+      ]
+    : [{ label: 'No hay archivos recientes', disabled: true }],
+)
+
+const dropHint = ref(false)
+
+const overEditor = (x: number, y: number) => {
+  const r = host.value?.getBoundingClientRect()
+  return !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+// al arrastrar un nombre del explorador, el cursor del editor sigue al mouse para mostrar dónde caerá
+function onDragMove(x: number, y: number) {
+  if (!overEditor(x, y)) return
+  const p = editor.getTargetAtClientPoint(x, y)?.position
+  if (p) editor.setPosition(p)
+}
+function onDragDrop(text: string, x: number, y: number) {
+  if (!overEditor(x, y)) return
+  const p = editor.getTargetAtClientPoint(x, y)?.position ?? editor.getPosition()
+  if (!p) return
+  editor.executeEdits('explorer-drop', [{ range: new monaco.Range(p.lineNumber, p.column, p.lineNumber, p.column), text, forceMoveMarkers: true }])
+  editor.focus()
+}
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && recentMenu.value) { recentMenu.value = null; return }
   if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
@@ -409,6 +559,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
+    <ContextMenu v-if="recentMenu" :x="recentMenu.x" :y="recentMenu.y" :items="recentItems" @close="closeRecent" />
+    <div v-if="dropHint" class="drop"><span>Suelta aquí para abrir el archivo</span></div>
     <ConfirmDialog
       v-if="confirmState"
       :title="confirmState.title"
@@ -419,7 +571,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <Explorer :connected="connected" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" />
+        <Explorer :connected="connected" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @dragmove="onDragMove" @dragdrop="onDragDrop" />
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
       <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)">»</button>
@@ -441,6 +593,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </select>
           <span class="vsep" />
           <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
+          <button class="ghost" title="Archivos recientes" @click.stop="toggleRecent">Recientes ▾</button>
           <button class="ghost" :disabled="!cur" title="Guardar (Ctrl+S)" @click="cur && saveTab(cur)">Guardar</button>
           <button class="ghost" :disabled="!cur" title="Guardar como… (Ctrl+Shift+S)" @click="cur && saveTab(cur, true)">Guardar como…</button>
           <span class="hint">F5 o Ctrl+Enter · ejecuta la selección, o todo si no hay</span>
@@ -518,6 +671,8 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .tab:hover { background: var(--hover); }
 .tab.on { margin-bottom: -1px; background: var(--bg); border-color: var(--border); border-top: 2px solid var(--accent); color: var(--text); }
 .modified { margin-left: -2px; color: var(--accent); font-size: 10px; }
+.drop { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(11, 27, 51, 0.8); border: 2px dashed var(--accent); pointer-events: none; }
+.drop span { padding: 10px 18px; border-radius: 8px; background: var(--panel); font-size: 15px; }
 .vsep { align-self: stretch; width: 1px; margin: 2px 4px; background: var(--border); }
 .x { opacity: 0.5; font-size: 15px; line-height: 1; }
 .x:hover { opacity: 1; color: var(--danger); }

@@ -4,11 +4,20 @@ import { open, save } from '@tauri-apps/plugin-dialog'
 
 /** Codificaciones que maneja el backend; las de archivos existentes se conservan al guardar. */
 export type Encoding = 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'windows-1252'
-export interface TextFile { text: string; encoding: Encoding }
+/** Marca de un archivo en disco (fecha de modificación en ms y tamaño): si cambia, otro programa lo modificó. */
+export interface Stamp { mtime: number; size: number }
+export interface TextFile { text: string; encoding: Encoding; stamp: Stamp }
+export interface Written { encoding: Encoding; stamp: Stamp }
 
 export const readTextFile = (path: string) => invoke<TextFile>('read_text_file', { path })
-/** Devuelve la codificación realmente usada (puede cambiar si la pedida no admite algún carácter). */
-export const writeTextFile = (path: string, text: string, encoding: string) => invoke<Encoding>('write_text_file', { path, text, encoding })
+/** Devuelve la codificación realmente usada (puede cambiar si la pedida no admite algún carácter) y la marca nueva del archivo. */
+export const writeTextFile = (path: string, text: string, encoding: string) => invoke<Written>('write_text_file', { path, text, encoding })
+/** Marcas actuales de varios archivos; null = ya no existe. */
+export const fileStamps = (paths: string[]) => invoke<(Stamp | null)[]>('file_stamps', { paths })
+/** Archivos con los que se lanzó la app (doble clic en un .sql con la app asociada). */
+export const startupFiles = () => invoke<string[]>('startup_files')
+/** Registro de la app para abrir .sql: 'status' consulta, 'register' y 'remove' lo cambian; devuelve si queda registrada. */
+export const fileAssociation = (action: 'status' | 'register' | 'remove') => invoke<boolean>('file_association', { action })
 
 export const basename = (p: string) => p.split(/[\\/]/).pop() || p
 
@@ -36,6 +45,7 @@ export interface SavedTab {
   path: string | null
   encoding: Encoding
   dirty: boolean // true = el texto guardado aquí difiere del archivo (o no hay archivo)
+  stamp: Stamp | null // marca del archivo cuando se leyó o guardó: permite avisar si cambió mientras la app estaba cerrada
   db: string
   view: unknown // estado de vista de Monaco (cursor, selección, scroll)
 }

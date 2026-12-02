@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
+import { fileAssociation } from './files'
 import { resetSettings, settings } from './settings'
 
 const emit = defineEmits<{ close: [] }>()
@@ -12,8 +13,20 @@ const clamp = (v: unknown, min: number, max: number, def: number) => {
 const onRows = (e: Event) => (settings.maxRows = clamp((e.target as HTMLInputElement).value, 0, 50_000_000, 200_000))
 const onFont = (e: Event) => (settings.fontSize = clamp((e.target as HTMLInputElement).value, 10, 28, 14))
 
+// registro de la app para abrir archivos .sql (solo Windows)
+const registered = ref(false)
+const assocAvailable = ref(true)
+const assocMsg = ref('')
+async function assoc(action: 'register' | 'remove') {
+  assocMsg.value = ''
+  try { registered.value = await fileAssociation(action) } catch (e) { assocMsg.value = String(e) }
+}
+
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
-onMounted(() => window.addEventListener('keydown', esc))
+onMounted(() => {
+  fileAssociation('status').then(v => (registered.value = v)).catch(() => (assocAvailable.value = false))
+  window.addEventListener('keydown', esc)
+})
 onUnmounted(() => window.removeEventListener('keydown', esc))
 </script>
 
@@ -42,6 +55,20 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         </label>
       </section>
 
+      <section v-if="assocAvailable">
+        <h3>Archivos .sql</h3>
+        <div class="row">
+          <span>{{ registered ? 'rust-sms está registrado para abrir archivos .sql' : 'Sin registrar' }}</span>
+          <button v-if="!registered" @click="assoc('register')">Registrar para .sql</button>
+          <button v-else @click="assoc('remove')">Quitar registro</button>
+        </div>
+        <small>
+          Registrar añade rust-sms a «Abrir con» de los archivos .sql. Windows no deja que un programa se ponga como predeterminado:
+          haz clic derecho en un .sql → Abrir con → Elegir otra aplicación → rust-sms → Siempre. Si mueves el ejecutable, vuelve a registrar.
+        </small>
+        <small v-if="assocMsg" class="bad">{{ assocMsg }}</small>
+      </section>
+
       <footer>
         <button class="ghost" @click="resetSettings">Restablecer valores</button>
         <span class="sp" />
@@ -61,6 +88,8 @@ section { padding: 12px 18px; border-bottom: 1px solid var(--border); }
 label { display: flex; flex-direction: column; gap: 6px; }
 label input { width: 160px; }
 small { color: var(--muted); line-height: 1.5; }
+small.bad { color: var(--danger); }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
 footer { display: flex; align-items: center; padding: 12px 18px; }
 .sp { flex: 1; }
 </style>

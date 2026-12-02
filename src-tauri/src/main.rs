@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex as StdMutex,
     },
 };
-use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tokio::{sync::Mutex, task::AbortHandle};
 
 /// Una conexión por pestaña (conserva USE/transacciones). Cancelar = abortar la tarea y soltar la conexión.
@@ -247,10 +247,36 @@ async fn save_hex(path: String, hex: String) -> Result<(), String> {
 
 // ---------- archivos .sql y sesión ----------
 
+/// Marca de un archivo para detectar cambios hechos fuera de la app: fecha de modificación (ms desde 1970) y tamaño.
+#[derive(Serialize, Clone, Copy)]
+struct Stamp {
+    mtime: u64,
+    size: u64,
+}
+
+fn stamp(path: &str) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some(Stamp { mtime, size: m.len() })
+}
+
 #[derive(Serialize)]
 struct TextFile {
     text: String,
     encoding: String,
+    stamp: Stamp,
+}
+
+#[derive(Serialize)]
+struct Written {
+    encoding: String,
+    stamp: Stamp,
+}
+
+/// Marcas actuales de varios archivos (None = ya no existe): la UI las compara con las que guardó al leerlos.
+#[tauri::command]
+async fn file_stamps(paths: Vec<String>) -> Vec<Option<Stamp>> {
+    paths.iter().map(|p| stamp(p)).collect()
 }
 
 /// Lee un archivo de texto detectando su codificación: BOM de UTF-8 o UTF-16 (SSMS suele guardar así), UTF-8 sin BOM
@@ -259,20 +285,21 @@ struct TextFile {
 async fn read_text_file(path: String) -> Result<TextFile, String> {
     use encoding_rs::{Encoding, UTF_16LE, UTF_8, WINDOWS_1252};
     let bytes = std::fs::read(&path).map_err(s)?;
+    let stamp = stamp(&path).ok_or("no se pudo leer la fecha del archivo")?;
     if let Some((enc, n)) = Encoding::for_bom(&bytes) {
         let label = if enc == UTF_8 { "utf-8-bom" } else if enc == UTF_16LE { "utf-16le" } else { "utf-16be" };
-        return Ok(TextFile { text: enc.decode_without_bom_handling(&bytes[n..]).0.into_owned(), encoding: label.into() });
+        return Ok(TextFile { text: enc.decode_without_bom_handling(&bytes[n..]).0.into_owned(), encoding: label.into(), stamp });
     }
     Ok(match std::str::from_utf8(&bytes) {
-        Ok(t) => TextFile { text: t.to_owned(), encoding: "utf-8".into() },
-        Err(_) => TextFile { text: WINDOWS_1252.decode_without_bom_handling(&bytes).0.into_owned(), encoding: "windows-1252".into() },
+        Ok(t) => TextFile { text: t.to_owned(), encoding: "utf-8".into(), stamp },
+        Err(_) => TextFile { text: WINDOWS_1252.decode_without_bom_handling(&bytes).0.into_owned(), encoding: "windows-1252".into(), stamp },
     })
 }
 
 /// Guarda el texto con la codificación pedida y devuelve la que se usó: si Windows-1252 no puede representar algún
 /// carácter, se pasa a UTF-8 con BOM en lugar de perder texto.
 #[tauri::command]
-async fn write_text_file(path: String, text: String, encoding: String) -> Result<String, String> {
+async fn write_text_file(path: String, text: String, encoding: String) -> Result<Written, String> {
     fn utf8_bom(text: &str) -> Vec<u8> {
         let mut out = vec![0xEF, 0xBB, 0xBF];
         out.extend_from_slice(text.as_bytes());
@@ -296,7 +323,7 @@ async fn write_text_file(path: String, text: String, encoding: String) -> Result
         _ => (utf8_bom(&text), "utf-8-bom"),
     };
     std::fs::write(&path, bytes).map_err(s)?;
-    Ok(used.into())
+    Ok(Written { encoding: used.into(), stamp: stamp(&path).ok_or("no se pudo leer la fecha del archivo")? })
 }
 
 fn session_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -324,14 +351,97 @@ async fn session_save(app: AppHandle, json: String) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(s)
 }
 
+// ---------- abrir .sql desde el sistema ----------
+
+/// Rutas de archivos entre los argumentos (doble clic en un .sql con la app asociada); ignora opciones y rutas que no existen.
+fn files_in(args: impl Iterator<Item = String>) -> Vec<String> {
+    args.filter(|a| !a.starts_with('-') && std::path::Path::new(a).is_file()).collect()
+}
+
+/// Archivos con los que se lanzó esta instancia.
+#[tauri::command]
+fn startup_files() -> Vec<String> {
+    files_in(std::env::args().skip(1))
+}
+
+/// Registro de la app como opción para abrir archivos .sql, en HKCU (no pide administrador). Windows 10 y 11 no dejan que un
+/// programa se ponga como predeterminado: queda en "Abrir con" y el usuario lo elige una vez con "Siempre".
+#[cfg(windows)]
+mod assoc {
+    use std::{os::windows::process::CommandExt, process::Command};
+
+    const PROG: &str = r"HKCU\Software\Classes\rust-sms.sql";
+    const EXT: &str = r"HKCU\Software\Classes\.sql\OpenWithProgids";
+
+    fn reg(args: &[&str]) -> Result<(), String> {
+        let out = Command::new("reg").args(args).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?; // sin ventana de consola
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    }
+
+    fn app_key() -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Ok(format!(r"HKCU\Software\Classes\Applications\{}", exe.file_name().ok_or("sin nombre de ejecutable")?.to_string_lossy()))
+    }
+
+    pub fn registered() -> bool {
+        reg(&["query", PROG]).is_ok()
+    }
+
+    pub fn register() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+        let open = format!("\"{exe}\" \"%1\"");
+        let app = app_key()?;
+        reg(&["add", PROG, "/ve", "/d", "Script SQL (rust-sms)", "/f"])?;
+        reg(&["add", &format!(r"{PROG}\DefaultIcon"), "/ve", "/d", &format!("\"{exe}\",0"), "/f"])?;
+        reg(&["add", &format!(r"{PROG}\shell\open\command"), "/ve", "/d", &open, "/f"])?;
+        reg(&["add", EXT, "/v", "rust-sms.sql", "/t", "REG_NONE", "/f"])?;
+        reg(&["add", &format!(r"{app}\shell\open\command"), "/ve", "/d", &open, "/f"])?;
+        reg(&["add", &format!(r"{app}\SupportedTypes"), "/v", ".sql", "/t", "REG_SZ", "/d", "", "/f"])
+    }
+
+    pub fn remove() -> Result<(), String> {
+        // cada clave por separado: si alguna no existe, las demás se borran igual
+        let _ = reg(&["delete", EXT, "/v", "rust-sms.sql", "/f"]);
+        let _ = reg(&["delete", &app_key()?, "/f"]);
+        reg(&["delete", PROG, "/f"]).or_else(|e| if registered() { Err(e) } else { Ok(()) })
+    }
+}
+
+/// "status", "register" o "remove"; devuelve si la app queda registrada para .sql.
+#[tauri::command]
+async fn file_association(action: String) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        match action.as_str() {
+            "register" => assoc::register()?,
+            "remove" => assoc::remove()?,
+            _ => {}
+        }
+        Ok(assoc::registered())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err("solo disponible en Windows".into())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
+        // una sola instancia: abrir un .sql con la app ya abierta lo manda a la ventana existente
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let _ = app.emit("open-files", files_in(args.into_iter().skip(1)));
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, session_load, session_save
+            read_text_file, write_text_file, file_stamps, session_load, session_save, startup_files, file_association
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");
@@ -359,7 +469,7 @@ mod tests {
 
         for enc in ["utf-8-bom", "utf-8", "utf-16le", "utf-16be"] {
             let path = p(enc);
-            assert_eq!(run(write_text_file(path.clone(), text.into(), enc.into())).unwrap(), enc);
+            assert_eq!(run(write_text_file(path.clone(), text.into(), enc.into())).unwrap().encoding, enc);
             let r = run(read_text_file(path)).unwrap();
             assert_eq!((r.text.as_str(), r.encoding.as_str()), (text, enc), "{enc}");
         }
@@ -369,12 +479,73 @@ mod tests {
         std::fs::write(&ansi, [b'S', 0xE9, b'!']).unwrap(); // "Sé!"
         let r = run(read_text_file(ansi.clone())).unwrap();
         assert_eq!((r.text.as_str(), r.encoding.as_str()), ("Sé!", "windows-1252"));
-        assert_eq!(run(write_text_file(ansi.clone(), "Sé!".into(), "windows-1252".into())).unwrap(), "windows-1252");
+        assert_eq!(run(write_text_file(ansi.clone(), "Sé!".into(), "windows-1252".into())).unwrap().encoding, "windows-1252");
         assert_eq!(std::fs::read(&ansi).unwrap(), [b'S', 0xE9, b'!']);
 
         // un carácter que Windows-1252 no tiene: se pasa a UTF-8 con BOM en vez de perderlo
-        assert_eq!(run(write_text_file(ansi.clone(), "Ñ → ✓".into(), "windows-1252".into())).unwrap(), "utf-8-bom");
+        assert_eq!(run(write_text_file(ansi.clone(), "Ñ → ✓".into(), "windows-1252".into())).unwrap().encoding, "utf-8-bom");
         assert_eq!(run(read_text_file(ansi)).unwrap().text, "Ñ → ✓");
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests_archivos {
+    use super::*;
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    /// La marca de un archivo coincide con la que devolvió al leerlo o guardarlo y cambia cuando alguien más lo modifica.
+    #[test]
+    fn marcas_detectan_cambios_externos() {
+        let dir = std::env::temp_dir().join("sms-test-stamps");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.sql").to_string_lossy().into_owned();
+        let gone = dir.join("no-existe.sql").to_string_lossy().into_owned();
+
+        let w = run(write_text_file(p.clone(), "SELECT 1".into(), "utf-8".into())).unwrap();
+        let r = run(read_text_file(p.clone())).unwrap();
+        let now = run(file_stamps(vec![p.clone(), gone])).into_iter().collect::<Vec<_>>();
+        assert_eq!((w.stamp.mtime, w.stamp.size), (r.stamp.mtime, r.stamp.size));
+        assert_eq!(now[0].map(|s| (s.mtime, s.size)), Some((r.stamp.mtime, r.stamp.size)));
+        assert!(now[1].is_none(), "un archivo que no existe no tiene marca");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p, "SELECT 1; SELECT 2").unwrap(); // otro programa lo edita
+        let after = run(file_stamps(vec![p])).remove(0).unwrap();
+        assert_ne!((after.mtime, after.size), (r.stamp.mtime, r.stamp.size));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rutas_de_la_linea_de_comandos() {
+        let dir = std::env::temp_dir().join("sms-test-args");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.sql");
+        std::fs::write(&f, "").unwrap();
+        let args = ["--flag".to_string(), f.to_string_lossy().into_owned(), "no-existe.sql".to_string()];
+        assert_eq!(files_in(args.into_iter()), vec![f.to_string_lossy().into_owned()]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Toca el registro de Windows (HKCU): se ejecuta a mano con `cargo test -- --ignored` y no deja nada registrado.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn asociacion_de_archivos_sql() {
+        let antes = assoc::registered();
+        assoc::register().unwrap();
+        assert!(assoc::registered());
+        // el comando de apertura debe quedar como: "ruta\app.exe" "%1"
+        let q = std::process::Command::new("reg").args(["query", r"HKCU\Software\Classes\rust-sms.sql\shell\open\command"]).output().unwrap();
+        let out = String::from_utf8_lossy(&q.stdout).into_owned();
+        assert!(out.contains(r#"" "%1""#), "{out}");
+        assoc::remove().unwrap();
+        assert!(!assoc::registered());
+        if antes {
+            assoc::register().unwrap(); // lo dejó como estaba
+        }
     }
 }

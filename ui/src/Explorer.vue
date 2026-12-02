@@ -7,7 +7,11 @@ type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col'
 interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[] }
 
 const props = defineProps<{ connected: boolean }>()
-const emit = defineEmits<{ open: [sql: string, db: string]; dbs: [names: string[]]; collapse: [] }>()
+const emit = defineEmits<{
+  open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []
+  dragmove: [x: number, y: number] // mientras se arrastra un nombre: el editor mueve el cursor para mostrar dónde caerá
+  dragdrop: [text: string, x: number, y: number]
+}>()
 
 const TAB = '_explorer'
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
@@ -91,11 +95,38 @@ function dragText(n: N) {
   if (n.kind === 'folder') return ''
   return `${q(n.schema!)}.${q(n.name!)}`
 }
-function dragstart(e: DragEvent, n: N) {
-  const t = dragText(n)
-  if (!t) return e.preventDefault()
-  e.dataTransfer?.setData('text/plain', t)
+// Arrastre propio con el mouse (no el HTML5): el WebView debe dejar el drag-drop nativo activo para poder soltar archivos
+// de Windows en la ventana, y con eso el arrastre HTML5 entre elementos de la página deja de funcionar.
+const drag = ref<{ text: string; x: number; y: number } | null>(null)
+let justDragged = false // el clic que sigue a soltar un arrastre no debe expandir ni abrir nada
+
+function dragStart(e: MouseEvent, n: N) {
+  const text = dragText(n)
+  if (!text || e.button !== 0) return
+  const [x0, y0] = [e.clientX, e.clientY]
+  let moving = false
+  const move = (ev: MouseEvent) => {
+    if (!moving && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return // umbral: un clic con temblor no es un arrastre
+    moving = true
+    drag.value = { text, x: ev.clientX, y: ev.clientY }
+    emit('dragmove', ev.clientX, ev.clientY)
+  }
+  const up = (ev: MouseEvent) => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+    if (moving) {
+      justDragged = true
+      setTimeout(() => (justDragged = false))
+      emit('dragdrop', text, ev.clientX, ev.clientY)
+    }
+    drag.value = null
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
 }
+
+const onNodeClick = (n: N) => { if (!justDragged) toggle(n) }
+const onNodeDblClick = (n: N) => { if (!justDragged) activate(n) }
 
 // filtro: un nodo se ve si coincide o si algún descendiente cargado coincide
 // el texto se aplica con 150 ms de retraso para no recalcular el árbol en cada tecla
@@ -180,17 +211,18 @@ watch(() => props.connected, c => c && load(), { immediate: true })
           :key="r.i"
           class="node"
           :title="r.n.label"
-          :draggable="!!dragText(r.n)"
           :style="{ top: r.i * RH + 'px', paddingLeft: 8 + r.d * 14 + 'px' }"
-          @click="toggle(r.n)"
-          @dblclick="activate(r.n)"
-          @dragstart="dragstart($event, r.n)"
+          @mousedown="dragStart($event, r.n)"
+          @click="onNodeClick(r.n)"
+          @dblclick="onNodeDblClick(r.n)"
         >
           <span class="arrow">{{ leaf(r.n) ? '' : r.n.open || (f && r.n.children.some(vis) && !hit(r.n)) ? '▾' : '▸' }}</span>
           <span v-if="TAG[r.n.kind]" :class="['tag', r.n.kind]">{{ TAG[r.n.kind] }}</span>{{ r.n.label }}
         </div>
       </div>
     </div>
+    <!-- lo que se está arrastrando, siguiendo al mouse -->
+    <div v-if="drag" class="ghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>
   </div>
 </template>
 
@@ -202,7 +234,8 @@ watch(() => props.connected, c => c && load(), { immediate: true })
 .bar button { flex: none; padding: 2px 8px; }
 .search { flex: none; padding: 8px; border-bottom: 1px solid var(--border); }
 .filter { display: block; width: 100%; }
-.list { flex: 1; min-height: 0; overflow: auto; }
+.list { flex: 1; min-height: 0; overflow: auto; user-select: none; }
+.ghost { position: fixed; z-index: 90; max-width: 360px; padding: 2px 8px; overflow: hidden; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent-bg); font: 12px Consolas, monospace; white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
 .spacer { position: relative; min-width: 100%; }
 .node { position: absolute; left: 0; right: 0; height: 22px; line-height: 22px; cursor: pointer; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .node:hover { background: var(--hover); }

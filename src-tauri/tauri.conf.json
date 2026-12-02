@@ -10,8 +10,13 @@
     "frontendDist": "../ui/dist"
   },
   "app": {
-    "windows": [{ "title": "rust-sms", "dragDropEnabled": false, "width": 1280, "height": 800 }],
+    "windows": [{ "title": "rust-sms", "width": 1280, "height": 800 }],
     "security": { "csp": null }
   },
-  "bundle": { "active": true, "targets": "all", "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "fileAssociations": [{ "ext": ["sql"], "name": "SQL Script", "description": "Script SQL", "role": "Editor", "mimeType": "application/sql" }]
+  }
 }

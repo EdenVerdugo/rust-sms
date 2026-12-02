@@ -17,6 +17,8 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 - **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas. Lista virtualizada (aguanta miles de objetos), filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y panel colapsable.
 - **Editor T-SQL:** pestañas, selector de base por pestaña, ejecutar la selección o todo (F5 o Ctrl+Enter) y cancelar. Solo Tab acepta sugerencias; Enter salta de línea.
 - **Archivos .sql:** abrir varios a la vez (Ctrl+O), guardar (Ctrl+S) y guardar como (Ctrl+Shift+S). Respeta la codificación del archivo (UTF-8 con o sin BOM, UTF-16 como lo guarda SSMS, o ANSI Windows-1252) y los saltos de línea. Las pestañas con cambios sin guardar muestran un punto y preguntan antes de cerrarse; Ctrl+N abre una pestaña nueva y Ctrl+W cierra la actual.
+- **Más formas de abrir archivos:** el menú **Recientes** (los últimos 12), arrastrar `.sql` desde el Explorador de Windows a la ventana y abrirlos desde el sistema: con un doble clic o «Abrir con» el archivo entra en la ventana que ya está abierta, sin lanzar otra instancia. Un archivo que ya no se puede abrir sale de la lista.
+- **Cambios hechos fuera de la app:** al volver a la ventana se revisa si algún archivo abierto cambió en disco. Si no tienes cambios locales se recarga solo; si los tienes, pregunta qué versión conservar. Antes de guardar, avisa si el archivo cambió y se perderían esos cambios. Si el archivo desaparece, la pestaña conserva el texto.
 - **Sesión restaurada:** al volver a abrir la app regresan las pestañas, con el cursor y el scroll donde estaban y la base de cada una (con el mismo servidor). Lo que no guardaste en un archivo también vuelve, y se guarda solo poco después de cada cambio, así que un cierre inesperado no pierde lo escrito. Las pestañas de archivos sin cambios se releen del disco por si cambiaron fuera de la app.
 - **Autocompletado:** columnas por alias, tablas con alias corto (`CatClientes` → `cc`), keywords según la cláusula, referencias a otras bases (`Base..tabla`) y variables o tablas declaradas en el script.
 - **Tooltips:** al pasar el mouse sobre tablas, vistas, columnas, procedimientos y funciones.
@@ -72,7 +74,14 @@ ui/node_modules/.bin/tauri dev                 # desarrollo, con recarga en cali
 ui/node_modules/.bin/tauri build --no-bundle   # genera target/release/sms-app.exe
 ```
 
-La primera compilación de Rust tarda varios minutos. Sin `--no-bundle` también se generan los instaladores.
+La primera compilación de Rust tarda varios minutos. Sin `--no-bundle` también se generan los instaladores; para solo el instalador de Windows (NSIS) usa `tauri build --bundles nsis`, que queda en `target/release/bundle/nsis/`.
+
+### Asociar los archivos `.sql`
+
+- **Con el instalador:** registra rust-sms para los `.sql` y lo quita al desinstalar.
+- **Con el ejecutable suelto:** en **⚙ Opciones → Archivos .sql** hay un botón para registrarlo (solo en tu usuario, sin permisos de administrador) y otro para quitarlo.
+
+En ambos casos, Windows 10 y 11 no permiten que un programa se declare el predeterminado: una sola vez, clic derecho en un `.sql` → **Abrir con** → **Elegir otra aplicación** → rust-sms → **Siempre**.
 
 ## Pruebas
 

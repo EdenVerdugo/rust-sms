@@ -16,5 +16,6 @@ serde_json = "1"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 encoding_rs = "0.8"
+tauri-plugin-single-instance = "2"
 # contraseñas en el almacén del SO (Credential Manager en Windows)
 keyring = { version = "3", features = ["windows-native"] }
