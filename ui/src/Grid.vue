@@ -270,7 +270,7 @@ async function analyze() {
     if (keyIdx.includes(-1)) { why.value = `El resultado debe incluir la llave primaria (${pk.join(', ')}).`; return }
     const canEdit = props.rs.columns.map((name, i) => {
       const col = t.cols.find(c => eq(c.name, name))
-      return !!col && !col.pk && !col.identity && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type)
+      return !!col && !col.pk && !col.identity && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type)
     })
     if (!canEdit.some(Boolean)) { why.value = 'Ninguna columna del resultado se puede editar.'; return }
     plan.value = {
@@ -279,8 +279,8 @@ async function analyze() {
       keyIdx,
       canEdit,
       // una fila nueva puede llevar también la llave (salvo IDENTITY, que pone el servidor)
-      canInsert: props.rs.columns.map((name, i) => { const col = t.cols.find(c => eq(c.name, name)); return !!col && !col.identity && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type) }),
-      auto: props.rs.columns.map(name => !!t.cols.find(c => eq(c.name, name))?.identity),
+      canInsert: props.rs.columns.map((name, i) => { const col = t.cols.find(c => eq(c.name, name)); return !!col && !col.identity && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type) }),
+      auto: props.rs.columns.map(name => { const c = t.cols.find(c => eq(c.name, name)); return !!c?.identity || !!c?.computed }),
       nullable: props.rs.columns.map(name => t.cols.find(c => eq(c.name, name))?.nullable ?? true),
       label: `${t.schema}.${t.name}`,
     }

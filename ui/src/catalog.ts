@@ -18,7 +18,7 @@ const typeSql = (ty: string, x: string) => `${ty}.name + CASE
   ELSE '' END`
 
 const tablesSql = (db: string) => `
-SELECT s.name, o.name, o.type, c.name, ${typeSql('ty', 'c')}, c.is_nullable, CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END, c.is_identity
+SELECT s.name, o.name, o.type, c.name, ${typeSql('ty', 'c')}, c.is_nullable, CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END, c.is_identity, c.is_computed
 FROM ${q(db)}.sys.objects o
 JOIN ${q(db)}.sys.schemas s ON s.schema_id = o.schema_id
 JOIN ${q(db)}.sys.columns c ON c.object_id = o.object_id
@@ -46,12 +46,12 @@ async function load(db: string): Promise<Catalog> {
 
   const tables: Table[] = []
   let cur: Table | undefined
-  for (const [schema, name, type, cn, ct, nullable, pk, ident] of t?.rows ?? []) {
+  for (const [schema, name, type, cn, ct, nullable, pk, ident, comp] of t?.rows ?? []) {
     if (!cur || cur.schema !== schema || cur.name !== name) {
       cur = { schema: String(schema), name: String(name), kind: String(type).trim() === 'V' ? 'View' : 'Table', cols: [] }
       tables.push(cur)
     }
-    const col: Col = { name: String(cn), type: String(ct), nullable: yes(nullable), pk: yes(pk), identity: yes(ident) }
+    const col: Col = { name: String(cn), type: String(ct), nullable: yes(nullable), pk: yes(pk), identity: yes(ident), computed: yes(comp) }
     cur.cols.push(col)
   }
 

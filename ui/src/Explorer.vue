@@ -11,7 +11,7 @@ import { alterFromCreate, fullName, scriptCreateTable, scriptDelete, scriptDrop,
 
 // sec = sección de una tabla (Índices, Restricciones, Triggers); meta = un elemento de esa sección
 type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col' | 'sec' | 'meta'
-interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[]; filter?: string; trigger?: boolean }
+interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[]; filter?: string; trigger?: boolean; table?: string }
 
 const props = defineProps<{ connected: boolean; connKey: string }>()
 const emit = defineEmits<{
@@ -139,6 +139,33 @@ async function doRename(n: N, to: string) {
   } catch (e) { err.value = String(e) }
 }
 
+const NO_NAME = /[.[\]'"]/
+const renamingCol = ref<N | null>(null)
+async function doRenameCol(n: N, to: string) {
+  renamingCol.value = null
+  if (!to || to === n.name) return
+  if (NO_NAME.test(to) || to !== to.trim()) { err.value = 'El nombre nuevo no puede llevar puntos, corchetes ni comillas.'; return }
+  try {
+    err.value = ''
+    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(`${q(n.schema!)}.${q(n.table!)}.${q(n.name!)}`)}', N'${lit(to)}', N'COLUMN'`)
+    n.label = to + n.label.slice(n.name!.length)
+    n.name = to
+    invalidate(n.db)
+  } catch (e) { err.value = String(e) }
+}
+
+const renamingDb = ref<N | null>(null)
+async function doRenameDb(n: N, to: string) {
+  renamingDb.value = null
+  if (!to || to === n.db) return
+  if (/[\]'"]/.test(to) || to !== to.trim()) { err.value = 'El nombre nuevo no puede llevar corchetes ni comillas.'; return }
+  try {
+    err.value = ''
+    await execute(TAB, `USE master; ALTER DATABASE ${q(n.db)} MODIFY NAME = ${q(to)}`)
+    await load() // el nombre es la llave de todo el árbol: se relee
+  } catch (e) { err.value = String(e) }
+}
+
 const searching = ref<{ db: string } | null>(null)
 const dbNames = computed(() => roots.value.map(d => d.db))
 
@@ -160,7 +187,7 @@ SELECT name, definition FROM ${q(db)}.sys.check_constraints WHERE parent_object_
 SELECT name, is_disabled FROM ${q(db)}.sys.triggers WHERE parent_id = ${oid} ORDER BY name`
   const [cols, idx, fks, chk, trg] = (await execute(TAB, sql)).map(str)
   const out = cols.map(([c, t, len, nul]) =>
-    node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true }),
+    node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true, ...(n.kind === 'table' ? { schema: n.schema, table: n.name } : {}) }),
   )
   const meta = (label: string, name: string, extra: Partial<N> = {}) => node({ label, kind: 'meta', db, name, loaded: true, ...extra })
   const sec = (label: string, children: N[]) => { if (children.length) out.push(node({ label, kind: 'sec', db, loaded: true, children })) }
@@ -240,8 +267,9 @@ const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
 const SEP: MenuItem = { sep: true }
 
 function menuFor(n: N): MenuItem[] {
-  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Renombrar…', action: () => (renamingDb.value = n) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
   if (n.kind === 'meta' && n.trigger) return [{ label: 'Ver definición', action: () => void activate(n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
+  if (n.kind === 'col' && n.table) return [{ label: 'Renombrar…', action: () => (renamingCol.value = n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' || n.kind === 'meta') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'sec') return []
   if (n.kind === 'folder') {
@@ -461,6 +489,8 @@ defineExpose({ openSearch: () => roots.value.length && (searching.value = { db: 
       </div>
     </div>
     <PromptDialog v-if="prompt" :title="`Filtrar «${prompt.n.label}»`" label="El nombre contiene (vacío quita el filtro)" :value="prompt.n.filter ?? ''" @submit="v => setFilter(prompt!.n, v)" @cancel="prompt = null" />
+    <PromptDialog v-if="renamingCol" :title="`Renombrar columna «${renamingCol.name}»`" label="Nombre nuevo" :value="renamingCol.name ?? ''" ok="Renombrar" note="Usa sp_rename. Vistas, rutinas y aplicaciones que usen el nombre anterior dejarán de funcionar hasta que las corrijas." @submit="v => doRenameCol(renamingCol!, v)" @cancel="renamingCol = null" />
+    <PromptDialog v-if="renamingDb" :title="`Renombrar base «${renamingDb.db}»`" label="Nombre nuevo" :value="renamingDb.db" ok="Renombrar" note="ALTER DATABASE … MODIFY NAME. Falla si hay otras conexiones usando la base. Los archivos físicos conservan su nombre." @submit="v => doRenameDb(renamingDb!, v)" @cancel="renamingDb = null" />
     <PromptDialog v-if="renaming" :title="`Renombrar «${renaming.label}»`" label="Nombre nuevo (sin esquema)" :value="renaming.name ?? ''" ok="Renombrar" note="Usa sp_rename. El texto de la definición (CREATE) no se actualiza solo: si otras rutinas, vistas o aplicaciones usan el nombre anterior, dejarán de funcionar hasta que las corrijas." @submit="v => doRename(renaming!, v)" @cancel="renaming = null" />
     <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />

@@ -3,7 +3,7 @@
 // con un tokenizador propio (ver lexer.ts).
 import { isWordChar, lex, unq, type Tok } from './lexer.ts'
 
-export interface Col { name: string; type: string; nullable: boolean; pk: boolean; identity?: boolean }
+export interface Col { name: string; type: string; nullable: boolean; pk: boolean; identity?: boolean; computed?: boolean }
 export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable'
 export interface Table { schema: string; name: string; kind: TableKind; cols: Col[] }
 export interface Param { name: string; type: string; out: boolean }

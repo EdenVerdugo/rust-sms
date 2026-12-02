@@ -30,6 +30,7 @@ import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
 import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
+import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
@@ -698,10 +699,16 @@ async function openExportQuery() {
 
 // exporta el result set que se está viendo (lo que hay en memoria, respetando el tope de filas)
 const exporting = ref(false)
-async function doExport(fmt: Format) {
+// clic derecho en la pestaña de un resultado: exportar ese result set sin tener que seleccionarlo
+const setMenu = ref<{ x: number; y: number; i: number } | null>(null)
+const setItems = (i: number): MenuItem[] => [
+  { label: 'Exportar a CSV…', disabled: exporting.value || !!cur.value?.running, action: () => void doExport('csv', i) },
+  { label: 'Exportar a JSON…', disabled: exporting.value || !!cur.value?.running, action: () => void doExport('json', i) },
+]
+async function doExport(fmt: Format, i?: number) {
   const t = cur.value
   const r = res.value
-  const set = r?.sets[r.sel]
+  const set = r?.sets[i ?? r.sel]
   if (!t || !set || exporting.value) return
   exporting.value = true
   const prev = t.msg
@@ -986,6 +993,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <span class="sp" />
             <button class="ghost" :disabled="cmpEntries.length < 2" title="Compara el resultado entre dos destinos: filas distintas, que faltan o que sobran" @click="showCmpResults = true">⇄ Comparar resultados</button>
           </div>
+          <ContextMenu v-if="setMenu" :x="setMenu.x" :y="setMenu.y" :items="setItems(setMenu.i)" @close="setMenu = null" />
           <div class="sets">
             <button class="ghost tog" :title="resCollapsed ? 'Mostrar resultados' : 'Contraer resultados'" @click="setResCollapsed(!resCollapsed)">{{ resCollapsed ? '▴' : '▾' }}</button>
             <template v-if="res && (res.sets.length || res.msgs.length || res.plan || res.stats)">
@@ -994,6 +1002,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
                 :key="i"
                 :class="['ghost', { on: !resCollapsed && res.view === 'grid' && i === res.sel }]"
                 @click="res.sel = i; res.view = 'grid'; setResCollapsed(false)"
+                @contextmenu.prevent="setMenu = { x: $event.clientX, y: $event.clientY, i }"
               >Resultado {{ i + 1 }} <small>{{ s.n }}</small></button>
               <button :class="['ghost', { on: !resCollapsed && res.view === 'msgs' }]" @click="res.view = 'msgs'; setResCollapsed(false)">
                 Mensajes <small v-if="res.msgs.length">{{ res.msgs.length }}</small>

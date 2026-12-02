@@ -9,8 +9,8 @@ export const fullName = (schema: string, name: string) => `${q(schema)}.${q(name
 // ---------- SELECT / INSERT / UPDATE / DELETE desde el catálogo ----------
 
 const hasType = (t: string, ...names: string[]) => names.includes(t.split('(')[0].toLowerCase())
-/** Columnas que no se pueden insertar ni actualizar a mano: IDENTITY y rowversion. */
-const writable = (t: Table) => t.cols.filter(c => !c.identity && !hasType(c.type, 'timestamp', 'rowversion'))
+/** Columnas que no se pueden insertar ni actualizar a mano: IDENTITY, calculadas y rowversion. */
+const writable = (t: Table) => t.cols.filter(c => !c.identity && !c.computed && !hasType(c.type, 'timestamp', 'rowversion'))
 const mark = (name: string, type: string) => `<${name}, ${type},>`
 const where = (t: Table) => {
   const pk = t.cols.filter(c => c.pk)
