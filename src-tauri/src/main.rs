@@ -18,6 +18,8 @@ struct App {
     cfg: Mutex<Option<ConnConfig>>,
     conns: Mutex<HashMap<String, Mssql>>,
     running: StdMutex<HashMap<String, AbortHandle>>,
+    /// contraseñas de los perfiles ya usados en esta sesión (las que se escribieron y no están en el almacén del SO): para ejecutar en varios servidores
+    pw: StdMutex<HashMap<String, String>>,
 }
 
 fn s(e: impl ToString) -> String {
@@ -114,6 +116,7 @@ async fn connect_profile(app: AppHandle, id: String, password: Option<String>, s
     };
     let cfg = ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert, encrypt: p.encrypt };
     Mssql::connect(&cfg).await.map_err(s)?; // prueba de conexión
+    state.pw.lock().unwrap().insert(id.clone(), cfg.password.clone());
     *state.cfg.lock().await = Some(cfg);
     state.conns.lock().await.clear();
     st.last = Some(id);
@@ -140,6 +143,34 @@ async fn test_connection(profile: Profile, password: Option<String>) -> Result<S
     Ok(format!("{version} · {} ms", t0.elapsed().as_millis()))
 }
 
+/// Datos de conexión de un perfil guardado para ejecutar en él sin cambiar la conexión activa. Sin contraseña conocida responde "PASSWORD_REQUIRED".
+fn profile_cfg(app: &AppHandle, state: &App, id: &str) -> Result<ConnConfig, String> {
+    let st = load(app)?;
+    let p = st.profiles.into_iter().find(|p| p.id == id).ok_or("perfil no encontrado")?;
+    let known = state.pw.lock().unwrap().get(id).cloned();
+    let password = match known {
+        Some(p) => p,
+        None if p.save_password => secret(id)?.get_password().map_err(|_| "PASSWORD_REQUIRED".to_string())?,
+        None => return Err("PASSWORD_REQUIRED".into()),
+    };
+    Ok(ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert, encrypt: p.encrypt })
+}
+
+/// Recuerda en memoria (solo esta sesión) la contraseña de un perfil, tras comprobar que conecta.
+#[tauri::command]
+async fn unlock_profile(app: AppHandle, id: String, password: String, state: State<'_, App>) -> Result<(), String> {
+    state.pw.lock().unwrap().insert(id.clone(), password);
+    let cfg = match profile_cfg(&app, state.inner(), &id) {
+        Ok(c) => c,
+        Err(e) => { state.pw.lock().unwrap().remove(&id); return Err(e); }
+    };
+    if let Err(e) = Mssql::connect(&cfg).await {
+        state.pw.lock().unwrap().remove(&id);
+        return Err(s(e));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn disconnect(state: State<'_, App>) -> Result<(), String> {
     for h in state.running.lock().unwrap().values() {
@@ -160,10 +191,15 @@ async fn execute(
     max_rows: usize,
     init_db: Option<String>,
     no_retry: Option<bool>,
+    profile: Option<String>, // perfil guardado en el que ejecutar (varios servidores); sin él, la conexión activa
     on_event: Channel<Event>,
+    handle: AppHandle,
     app: State<'_, App>,
 ) -> Result<(), String> {
-    let r = exec(tab, sql, max_rows, init_db, no_retry.unwrap_or(false), on_event.clone(), app.inner()).await;
+    let r = match profile.as_deref().map(|id| profile_cfg(&handle, app.inner(), id)).transpose() {
+        Ok(cfg) => exec(tab, sql, max_rows, init_db, no_retry.unwrap_or(false), cfg, on_event.clone(), app.inner()).await,
+        Err(e) => Err(e),
+    };
     let _ = on_event.send(Event::End);
     r
 }
@@ -178,8 +214,11 @@ async fn fresh(cfg: &ConnConfig, init_db: &Option<String>) -> Result<Mssql, Stri
 }
 
 /// `no_retry`: no reintentar con una conexión nueva (el plan estimado depende de un SET de la sesión que una conexión nueva no tiene).
-async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, no_retry: bool, on_event: Channel<Event>, app: &App) -> Result<(), String> {
-    let cfg = app.cfg.lock().await.clone().ok_or("sin conexión")?;
+async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, no_retry: bool, cfg: Option<ConnConfig>, on_event: Channel<Event>, app: &App) -> Result<(), String> {
+    let cfg = match cfg {
+        Some(c) => c,
+        None => app.cfg.lock().await.clone().ok_or("sin conexión")?,
+    };
     let existing = app.conns.lock().await.remove(&tab);
     let mut reused = existing.is_some();
     let mut db = match existing {
@@ -234,7 +273,14 @@ fn cancel(tab: String, app: State<'_, App>) {
 
 #[tauri::command]
 async fn close_tab(tab: String, app: State<'_, App>) -> Result<(), String> {
-    app.conns.lock().await.remove(&tab);
+    // también las conexiones de sus destinos en modo varios servidores ("pestaña::perfil::base")
+    let sub = format!("{tab}::");
+    app.conns.lock().await.retain(|k, _| *k != tab && !k.starts_with(&sub));
+    for (k, h) in app.running.lock().unwrap().iter() {
+        if k.starts_with(&sub) {
+            h.abort();
+        }
+    }
     Ok(())
 }
 
@@ -560,7 +606,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, test_connection, disconnect, execute, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())

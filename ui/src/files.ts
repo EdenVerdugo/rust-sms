@@ -48,6 +48,7 @@ export interface SavedTab {
   dirty: boolean // true = el texto guardado aquí difiere del archivo (o no hay archivo)
   stamp: Stamp | null // marca del archivo cuando se leyó o guardó: permite avisar si cambió mientras la app estaba cerrada
   db: string
+  multi?: { profileId: string; db: string }[] | null // destinos de «varios servidores»
   view: unknown // estado de vista de Monaco (cursor, selección, scroll)
 }
 export interface Session { v: 1; profileId: string | null; active: number; tabs: SavedTab[] }

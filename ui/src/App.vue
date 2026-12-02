@@ -9,10 +9,13 @@ import History from './History.vue'
 import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
+import MultiTargets from './MultiTargets.vue'
+import PromptDialog from './PromptDialog.vue'
+import { connKey, looksDestructive, summary, targetKey, type Target } from './multi'
 import { snapshot, StatsAcc, type Stats } from './stats'
 import { isPlanXml } from './plan'
 import { addEntry, type Entry } from './history'
-import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
+import { appReady, cancel, closeTab, listProfiles, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
@@ -31,12 +34,17 @@ import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
 interface Msg { text: string; error?: boolean; warn?: boolean }
+// resultado de una ejecución: la pestaña misma (una conexión) o uno de sus destinos (varios servidores)
+type Res = Pick<Tab, 'sets' | 'sel' | 'msgs' | 'view' | 'plan' | 'stats' | 'msg' | 'err' | 'running'>
+const emptyRes = (): Res => ({ sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, msg: '', err: false, running: false })
+interface Multi { targets: Target[]; active: string; results: Record<string, Res> } // active = targetKey del destino que se ve
 interface Tab {
   id: string; title: string
   sets: DataSet[]; sel: number // result sets y el que se muestra
   msgs: Msg[]; view: 'grid' | 'msgs' | 'plan' | 'stats' // mensajes del servidor (PRINT, errores, filas afectadas)
   plan: { xmls: string[]; kind: 'estimado' | 'real' } | null // plan de ejecución de la última consulta
   stats: Stats | null // estadísticas IO/TIME de la última consulta
+  multi: Multi | null // ejecución en varios servidores (null = solo la conexión de la pestaña)
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
@@ -147,6 +155,17 @@ function startSplit() {
 }
 
 const cur = computed(() => tabs.value.find(t => t.id === active.value))
+// lo que muestra el panel de resultados: la pestaña misma o, en varios servidores, el destino elegido
+const res = computed<Res | undefined>(() => {
+  const t = cur.value
+  if (!t) return undefined
+  const m = t.multi
+  return m ? m.results[m.active] ?? emptyRes() : t
+})
+const resDb = computed(() => {
+  const m = cur.value?.multi
+  return m ? m.targets.find(g => targetKey(g) === m.active)?.db ?? '' : cur.value?.db ?? ''
+})
 const statusText = computed(() => (cur.value?.running ? 'Ejecutando…' : cur.value?.err ? 'Error' : cur.value?.msg ?? ''))
 
 // ---------- pestañas, archivos y sesión ----------
@@ -156,7 +175,7 @@ const viewStates = new Map<string, unknown>() // cursor, selección y scroll por
 let sessionProfile: string | null = null // perfil con el que se guardó la sesión: solo con él se conservan las bases de cada pestaña
 let ready = false // no guardar la sesión antes de restaurarla
 
-interface OpenOpts { title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
+interface OpenOpts { multi?: Target[]; title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
 
 function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const id = 't' + ++n
@@ -171,7 +190,7 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   })
   if (opts.view) viewStates.set(id, opts.view)
   tabs.value.push({
-    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, running: false, msg: '', err: false, db, applied: '', lastSql: '',
+    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, db, applied: '', lastSql: '',
     lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
@@ -327,7 +346,7 @@ function sessionSnapshot(): Session {
     profileId: profile.value?.id ?? sessionProfile,
     active: Math.max(0, tabs.value.findIndex(t => t.id === active.value)),
     tabs: tabs.value.map(t => ({
-      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, view: viewStates.get(t.id) ?? null,
+      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, multi: t.multi?.targets ?? null, view: viewStates.get(t.id) ?? null,
     })),
   }
 }
@@ -355,7 +374,7 @@ async function restoreSession() {
       try { const f = await readTextFile(path); text = f.text; encoding = f.encoding; stamp = f.stamp } catch { path = null; dirty = true; stamp = null }
     }
     // con cambios pendientes se conserva la marca de cuando se abrió: si el archivo cambió mientras la app estaba cerrada, el aviso salta al verificar
-    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true })
+    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true, multi: st.multi ?? undefined })
   }
   activate(tabs.value[Math.min(s.active, tabs.value.length - 1)].id)
   ready = true
@@ -430,43 +449,44 @@ async function showEstimated() {
   }
 }
 
-async function run() {
-  const t = cur.value
-  if (!t || t.running || !connected.value || t.lang !== 'sql') return
-  const sel = editor.getSelection()
-  const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
-  if (!sql) return
-  t.running = true; t.msg = ''; t.err = false; t.lastSql = sql
-  t.sets = []; t.sel = 0; t.msgs = []; t.view = 'grid'; t.plan = null; t.stats = null
-  if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
+/**
+ * Ejecuta `sql` volcando el resultado en `r`: la propia pestaña (una conexión, `tgt` = null) o uno de sus destinos (varios servidores).
+ * `key` identifica la conexión en el backend. Devuelve si se canceló o se truncó.
+ */
+async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | null) {
+  const profileId = tgt?.profileId
+  const db = tgt ? tgt.db : t.db
+  const ex = (s: string, d?: string) => execute(key, s, d, undefined, profileId)
+  r.running = true; r.msg = ''; r.err = false
+  r.sets = []; r.sel = 0; r.msgs = []; r.view = 'grid'; r.plan = null; r.stats = null
   const t0 = performance.now()
   let truncated = false, dropped = 0, memoryFull = false
-  const note = (m: Msg) => { if (t.msgs.length < MAX_MSGS) t.msgs.push(m); else dropped++ }
+  const note = (m: Msg) => { if (r.msgs.length < MAX_MSGS) r.msgs.push(m); else dropped++ }
   const withPlan = actualPlan.value
   const withStats = statsOn.value
   const acc = new StatsAcc()
   const planSets = new Set<number>(), planXmls: string[] = []
   let planBytes = 0, planDropped = 0
-  const slot = new Map<number, number>() // número de result set del servidor → posición en t.sets (los de plan no ocupan lugar)
+  const slot = new Map<number, number>() // número de result set del servidor → posición en r.sets (los de plan no ocupan lugar)
   // llegan columnas, lotes de filas y mensajes mientras corre; las filas van a un array no reactivo
   const onEv = (e: Ev) => {
     if (e.kind === 'columns') {
       // con "plan real" cada instrucción devuelve además un result set con su plan en XML: no es un resultado, va a la pestaña Plan
       if (withPlan && e.columns.length === 1 && /showplan/i.test(e.columns[0])) { planSets.add(e.set); return }
-      slot.set(e.set, t.sets.length)
-      t.sets.push({ columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
+      slot.set(e.set, r.sets.length)
+      r.sets.push({ columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
     } else if (e.kind === 'rows') {
       if (planSets.has(e.set)) {
         // un procedimiento con ciclos devuelve el plan de cada ejecución de cada instrucción: se guardan solo las primeras
-        for (const r of e.rows) {
-          const x = r[0]
+        for (const row of e.rows) {
+          const x = row[0]
           if (!isPlanXml(x)) continue
-          if (planXmls.length < MAX_PLANS && planBytes + x.length <= MAX_PLAN_CHARS) { planXmls.push(x); planBytes += x.length; t.plan ??= { xmls: planXmls, kind: 'real' } }
+          if (planXmls.length < MAX_PLANS && planBytes + x.length <= MAX_PLAN_CHARS) { planXmls.push(x); planBytes += x.length; r.plan ??= { xmls: planXmls, kind: 'real' } }
           else planDropped++
         }
         return
       }
-      const s = t.sets[slot.get(e.set)!]
+      const s = r.sets[slot.get(e.set)!]
       try {
         ;(s.rows as ColumnarRows).append(e.rows)
         s.n = s.rows.length
@@ -475,7 +495,7 @@ async function run() {
         if (!memoryFull) {
           memoryFull = true
           note({ text: `Se agotó la memoria al guardar el resultado (${err}). Se detuvo la lectura; usa Exportar consulta… para volcar resultados muy grandes.`, error: true })
-          void cancel(t.id)
+          void cancel(key)
         }
       }
     } else if (e.kind === 'message') {
@@ -489,40 +509,138 @@ async function run() {
     }
   }
   try {
-    if (t.db && t.db !== t.applied) { await execute(t.id, 'USE ' + q(t.db)); t.applied = t.db }
-    if (withPlan) await execute(t.id, 'SET STATISTICS XML ON')
-    if (withStats) await execute(t.id, 'SET STATISTICS IO ON; SET STATISTICS TIME ON')
-    await runQuery(t.id, sql, onEv, { maxRows: settings.maxRows, db: t.db })
-    if (/\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
-    t.msg = `${t.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${t.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
+    if (tgt) await ex('USE ' + q(db), db) // cada destino parte siempre de su base
+    else if (t.db && t.db !== t.applied) { await ex('USE ' + q(t.db)); t.applied = t.db }
+    if (withPlan) await ex('SET STATISTICS XML ON')
+    if (withStats) await ex('SET STATISTICS IO ON; SET STATISTICS TIME ON')
+    await runQuery(key, sql, onEv, { maxRows: settings.maxRows, db, profile: profileId })
+    if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
+    r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
   } catch (e) {
-    t.msg = String(e); t.err = true
-    const cancelled = t.msg === 'cancelado'
-    t.msgs.push({ text: cancelled ? 'Consulta cancelada.' : t.msg, error: !cancelled })
-    t.view = 'msgs'
-    if (cancelled) t.applied = '' // conexión descartada: se reaplica USE en la próxima ejecución
+    r.msg = String(e); r.err = true
+    const cancelled = r.msg === 'cancelado'
+    r.msgs.push({ text: cancelled ? 'Consulta cancelada.' : r.msg, error: !cancelled })
+    r.view = 'msgs'
+    if (cancelled && !tgt) t.applied = '' // conexión descartada: se reaplica USE en la próxima ejecución
   } finally {
-    if (withPlan) await execute(t.id, 'SET STATISTICS XML OFF').catch(() => { /* conexión descartada */ })
-    if (withStats) await execute(t.id, 'SET STATISTICS IO OFF; SET STATISTICS TIME OFF').catch(() => { /* conexión descartada */ })
-    if (withStats && !acc.empty) t.stats = snapshot(acc)
-    t.running = false
-    t.sets.forEach(s => s.rows.finish?.()) // libera la capacidad sobrante de los arreglos
+    if (withPlan) await ex('SET STATISTICS XML OFF').catch(() => { /* conexión descartada */ })
+    if (withStats) await ex('SET STATISTICS IO OFF; SET STATISTICS TIME OFF').catch(() => { /* conexión descartada */ })
+    if (withStats && !acc.empty) r.stats = snapshot(acc)
+    r.running = false
+    r.sets.forEach(s => s.rows.finish?.()) // libera la capacidad sobrante de los arreglos
   }
-  if (t.msg !== 'cancelado') {
-    history.value = addEntry(history.value, { sql, at: Date.now(), server: profile.value?.name ?? '', db: t.db, ms: Math.round(performance.now() - t0), rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
+  if (planDropped) r.msgs.push({ text: `Plan real limitado a las primeras ${planXmls.length} instrucciones; se omitieron ${planDropped.toLocaleString()} planes más (el procedimiento ejecutó muchas más).`, warn: true })
+  if (dropped) r.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
+  if (!r.sets.length && !r.err) r.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
+  if (truncated) r.msg += ' · truncado'
+  return { cancelled: r.msg === 'cancelado', truncated, ms: Math.round(performance.now() - t0) }
+}
+
+const selectedSql = () => {
+  const sel = editor.getSelection()
+  return (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
+}
+
+async function run() {
+  const t = cur.value
+  if (!t || t.running || !connected.value || t.lang !== 'sql') return
+  if (t.multi) return runMulti(t)
+  const sql = selectedSql()
+  if (!sql) return
+  t.running = true; t.lastSql = sql
+  if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
+  const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
+  if (!cancelled) {
+    history.value = addEntry(history.value, { sql, at: Date.now(), server: profile.value?.name ?? '', db: t.db, ms, rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
     persistHistory()
   }
-  if (planDropped) t.msgs.push({ text: `Plan real limitado a las primeras ${planXmls.length} instrucciones; se omitieron ${planDropped.toLocaleString()} planes más (el procedimiento ejecutó muchas más).`, warn: true })
-  if (dropped) t.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
-  if (!t.sets.length && !t.err) t.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
-  if (truncated) t.msg += ' · truncado'
   // el usuario pudo escribir USE: leer la base real de la conexión (si la conexión se descartó no hay nada que leer)
-  if (t.msg === 'cancelado') return
+  if (cancelled) return
   if (truncated) { t.applied = ''; return }
   try {
     const [[[name]]] = (await execute(t.id, 'SELECT DB_NAME()', t.db)).map(r => r.rows)
     t.db = t.applied = String(name)
   } catch { /* cancelado o sin conexión */ }
+}
+
+// ---------- varios servidores: la misma consulta en cada destino (conexión + base), en paralelo y cada uno con su resultado ----------
+
+const profileNames = ref<Record<string, string>>({})
+async function refreshProfileNames() {
+  try { profileNames.value = Object.fromEntries((await listProfiles()).profiles.map(p => [p.id, p.name])) } catch { /* fuera de Tauri */ }
+}
+const targetLabel = (g: Target) => `${profileNames.value[g.profileId] ?? g.profileId} / ${g.db}`
+
+const showTargets = ref(false)
+function openTargets() {
+  void refreshProfileNames()
+  showTargets.value = true
+}
+function applyTargets(list: Target[]) {
+  const t = cur.value
+  showTargets.value = false
+  if (!t) return
+  t.multi = list.length ? { targets: list, active: targetKey(list[0]), results: {} } : null
+  scheduleSave()
+  editor.focus()
+}
+
+// pide la contraseña de los perfiles de los destinos que aún no la tienen en esta sesión; false = el usuario canceló o falló
+const pwPrompt = ref<{ title: string; resolve: (v: string | null) => void } | null>(null)
+const askPassword = (title: string) => new Promise<string | null>(resolve => { pwPrompt.value = { title, resolve } })
+async function ensureAccess(targets: Target[]): Promise<boolean> {
+  for (const pid of new Set(targets.map(g => g.profileId))) {
+    try {
+      await execute(`_multi::${pid}`, 'SELECT 1', undefined, undefined, pid)
+    } catch (e) {
+      if (String(e) !== 'PASSWORD_REQUIRED') { flash(`${profileNames.value[pid] ?? pid}: ${e}`); return false }
+      const pw = await askPassword(`Contraseña de «${profileNames.value[pid] ?? pid}»`)
+      if (pw === null) return false
+      try { await unlockProfile(pid, pw) } catch (e2) { flash(`${profileNames.value[pid] ?? pid}: ${e2}`); return false }
+    }
+  }
+  return true
+}
+
+async function runMulti(t: Tab) {
+  const m = t.multi
+  if (!m || !m.targets.length) return
+  const sql = selectedSql()
+  if (!sql) return
+  await refreshProfileNames()
+  const risky = looksDestructive(sql)
+  const ok = await ask(`Ejecutar en ${m.targets.length} destinos`, `${m.targets.map(targetLabel).join('\n')}${risky ? '\n\n⚠ La consulta parece modificar datos o estructura: se aplicará en TODOS esos destinos.' : ''}`, [
+    { label: 'Cancelar', value: 'no' },
+    { label: `Ejecutar en ${m.targets.length}`, value: 'si', primary: !risky, danger: risky },
+  ])
+  if (ok !== 'si') return
+  t.running = true // mientras se resuelven las contraseñas no se admite otra ejecución
+  try {
+    if (!(await ensureAccess(m.targets))) return
+    await closeTab('_multi') // las conexiones de prueba ya no hacen falta
+    t.lastSql = sql
+    m.results = Object.fromEntries(m.targets.map(g => [targetKey(g), emptyRes()]))
+    if (!m.results[m.active]) m.active = targetKey(m.targets[0])
+    if (resCollapsed.value) setResCollapsed(false)
+    const t0 = performance.now()
+    const outcomes = await Promise.all(m.targets.map(g => execInto(t, m.results[targetKey(g)], connKey(t.id, g), sql, g)))
+    const failed = m.targets.filter(g => m.results[targetKey(g)].err).length
+    const cancelled = outcomes.filter(o => o.cancelled).length
+    t.err = failed - cancelled > 0
+    t.msg = summary(m.targets.length, failed - cancelled, cancelled)
+    history.value = addEntry(history.value, { sql, at: Date.now(), server: `${m.targets.length} destinos`, db: '', ms: Math.round(performance.now() - t0), rows: t.err ? null : m.targets.reduce((a, g) => a + m.results[targetKey(g)].sets.reduce((x, s) => x + s.n, 0), 0), ...(t.err ? { error: t.msg } : {}) })
+    persistHistory()
+  } finally {
+    t.running = false
+  }
+}
+
+// cancelar: la conexión de la pestaña o, en varios servidores, la de cada destino que sigue corriendo
+function cancelCur() {
+  const t = cur.value
+  if (!t) return
+  if (t.multi) { for (const g of t.multi.targets) if (t.multi.results[targetKey(g)]?.running) void cancel(connKey(t.id, g)) }
+  else void cancel(t.id)
 }
 
 // exportar la consulta (la selección o todo el editor) directo a un archivo, sin el tope de filas
@@ -540,7 +658,8 @@ function openExportQuery() {
 const exporting = ref(false)
 async function doExport(fmt: Format) {
   const t = cur.value
-  const set = t?.sets[t.sel]
+  const r = res.value
+  const set = r?.sets[r.sel]
   if (!t || !set || exporting.value) return
   exporting.value = true
   const prev = t.msg
@@ -571,6 +690,7 @@ watch(() => [connected.value, cur.value?.db] as const, ([ok, db]) => { if (ok &&
 
 function onConnected(p: Profile) {
   profile.value = p
+  void refreshProfileNames()
   // las conexiones de las pestañas son nuevas. Con el mismo servidor de la sesión guardada conservan su base (el USE se
   // aplica al ejecutar); con otro, vuelven a la base inicial porque esos nombres de base pueden no existir ahí
   const same = p.id === sessionProfile
@@ -680,9 +800,10 @@ const menus = computed(() => {
       label: 'Consulta',
       items: [
         { label: 'Ejecutar', hint: 'F5', disabled: !idle, action: run },
-        { label: 'Cancelar', disabled: !t?.running, action: () => t && cancel(t.id) },
+        { label: 'Cancelar', disabled: !t?.running, action: cancelCur },
+        { label: 'Ejecutar en varios servidores…', disabled: !sqlOk || !!t?.running, action: openTargets },
         { sep: true },
-        { label: 'Plan de ejecución estimado', hint: 'Ctrl+L', disabled: !idle, action: showEstimated },
+        { label: 'Plan de ejecución estimado', hint: 'Ctrl+L', disabled: !idle || !!t?.multi, action: showEstimated },
         { label: (actualPlan.value ? '✓ ' : '') + 'Incluir plan de ejecución real', hint: 'Ctrl+M', action: () => (actualPlan.value = !actualPlan.value) },
         { label: (statsOn.value ? '✓ ' : '') + 'Incluir estadísticas de E/S y tiempo', action: () => (statsOn.value = !statsOn.value) },
         { sep: true },
@@ -752,6 +873,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
+    <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
+    <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
     <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />
@@ -780,14 +903,15 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
         </div>
 
         <div class="toolbar">
-          <button v-if="cur?.running" class="danger" @click="cancel(active)">■ Cancelar</button>
-          <button v-else class="primary" :disabled="!connected || cur?.lang !== 'sql'" :title="cur?.lang !== 'sql' ? 'Esta pestaña es de solo texto: no se ejecuta' : undefined" @click="run">▶ Ejecutar</button>
-          <select v-if="cur" v-model="cur.db" :disabled="!connected || cur.running" title="Base de datos" @change="changeDb">
+          <button v-if="cur?.running" class="danger" @click="cancelCur">■ Cancelar</button>
+          <button v-else class="primary" :disabled="!connected || cur?.lang !== 'sql'" :title="cur?.lang !== 'sql' ? 'Esta pestaña es de solo texto: no se ejecuta' : undefined" @click="run">▶ Ejecutar{{ cur?.multi ? ` en ${cur.multi.targets.length}` : '' }}</button>
+          <button v-if="cur?.multi" class="ghost multi" title="Elegir en qué servidores y bases se ejecuta" :disabled="cur.running" @click="openTargets">⛁ {{ cur.multi.targets.length }} destinos</button>
+          <select v-if="cur && !cur.multi" v-model="cur.db" :disabled="!connected || cur.running" title="Base de datos" @change="changeDb">
             <option v-if="!cur.db" value="">(base actual)</option>
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
           </select>
-          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
-          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
+          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running || !!cur?.multi" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
+          <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running || !!cur?.multi" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
           <button :class="['ghost', { on: statsOn }]" title="Si está activo, al ejecutar (F5) se miden las lecturas por tabla (IO) y los tiempos (TIME), en la pestaña Estadísticas" @click="statsOn = !statsOn">Estadísticas {{ statsOn ? '✓' : '' }}</button>
           <button :class="['ghost', { on: actualPlan }]" title="Si está activo, al ejecutar (F5) se guarda además el plan con las filas y tiempos reales, en la pestaña Plan junto a los resultados (Ctrl+M)" @click="actualPlan = !actualPlan">Plan real {{ actualPlan ? '✓' : '' }}</button>
           <span class="hint">F5 o Ctrl+Enter · ejecuta la selección, o todo si no hay</span>
@@ -797,42 +921,47 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
         <div v-if="!resCollapsed" class="hsplit" title="Arrastra para cambiar la altura · doble clic para contraer" @mousedown.prevent="startHSplit" @dblclick="setResCollapsed(true)" />
         <div :class="['results', { collapsed: resCollapsed }]" :style="resCollapsed ? undefined : { height: resH + 'px' }">
+          <div v-if="cur?.multi && !resCollapsed" class="targets">
+            <button v-for="g in cur.multi.targets" :key="targetKey(g)" :class="['ghost', { on: targetKey(g) === cur.multi.active }]" :title="targetLabel(g)" @click="cur.multi.active = targetKey(g)">
+              <i :class="['st', cur.multi.results[targetKey(g)]?.running ? 'run' : cur.multi.results[targetKey(g)]?.err ? 'bad' : cur.multi.results[targetKey(g)]?.msg ? 'ok' : '']" />{{ targetLabel(g) }}
+            </button>
+          </div>
           <div class="sets">
             <button class="ghost tog" :title="resCollapsed ? 'Mostrar resultados' : 'Contraer resultados'" @click="setResCollapsed(!resCollapsed)">{{ resCollapsed ? '▴' : '▾' }}</button>
-            <template v-if="cur && (cur.sets.length || cur.msgs.length || cur.plan || cur.stats)">
+            <template v-if="res && (res.sets.length || res.msgs.length || res.plan || res.stats)">
               <button
-                v-for="(s, i) in cur.sets"
+                v-for="(s, i) in res.sets"
                 :key="i"
-                :class="['ghost', { on: !resCollapsed && cur.view === 'grid' && i === cur.sel }]"
-                @click="cur.sel = i; cur.view = 'grid'; setResCollapsed(false)"
+                :class="['ghost', { on: !resCollapsed && res.view === 'grid' && i === res.sel }]"
+                @click="res.sel = i; res.view = 'grid'; setResCollapsed(false)"
               >Resultado {{ i + 1 }} <small>{{ s.n }}</small></button>
-              <button :class="['ghost', { on: !resCollapsed && cur.view === 'msgs' }]" @click="cur.view = 'msgs'; setResCollapsed(false)">
-                Mensajes <small v-if="cur.msgs.length">{{ cur.msgs.length }}</small>
+              <button :class="['ghost', { on: !resCollapsed && res.view === 'msgs' }]" @click="res.view = 'msgs'; setResCollapsed(false)">
+                Mensajes <small v-if="res.msgs.length">{{ res.msgs.length }}</small>
               </button>
-              <button v-if="cur.stats" :class="['ghost', { on: !resCollapsed && cur.view === 'stats' }]" @click="cur.view = 'stats'; setResCollapsed(false)">Estadísticas</button>
-              <button v-if="cur.plan" :class="['ghost', { on: !resCollapsed && cur.view === 'plan' }]" @click="cur.view = 'plan'; setResCollapsed(false)">Plan <small>{{ cur.plan.kind }}</small></button>
+              <button v-if="res.stats" :class="['ghost', { on: !resCollapsed && res.view === 'stats' }]" @click="res.view = 'stats'; setResCollapsed(false)">Estadísticas</button>
+              <button v-if="res.plan" :class="['ghost', { on: !resCollapsed && res.view === 'plan' }]" @click="res.view = 'plan'; setResCollapsed(false)">Plan <small>{{ res.plan.kind }}</small></button>
             </template>
             <span v-else class="muted">Resultados</span>
             <span class="sp" />
-            <template v-if="cur?.sets[cur.sel]">
+            <template v-if="res?.sets[res.sel]">
               <span class="muted">Exportar</span>
-              <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
-              <button class="ghost" :disabled="exporting || cur.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>
+              <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
+              <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>
             </template>
           </div>
           <template v-if="!resCollapsed">
-            <template v-if="cur && (cur.sets.length || cur.msgs.length || cur.plan || cur.stats)">
-              <div v-if="cur.view === 'stats' && cur.stats" class="grid-wrap">
-                <StatsView :stats="cur.stats" />
+            <template v-if="res && (res.sets.length || res.msgs.length || res.plan || res.stats)">
+              <div v-if="res.view === 'stats' && res.stats" class="grid-wrap">
+                <StatsView :stats="res.stats" />
               </div>
-              <div v-else-if="cur.view === 'plan' && cur.plan" class="grid-wrap">
-                <PlanView :xmls="cur.plan.xmls" :kind="cur.plan.kind" @open="sql => openTab(sql)" />
+              <div v-else-if="res.view === 'plan' && res.plan" class="grid-wrap">
+                <PlanView :xmls="res.plan.xmls" :kind="res.plan.kind" @open="sql => openTab(sql)" />
               </div>
-              <div v-else-if="cur.view === 'msgs'" class="msgs">
-                <div v-for="(m, i) in cur.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
+              <div v-else-if="res.view === 'msgs'" class="msgs">
+                <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
-              <div v-else-if="cur.sets[cur.sel]" class="grid-wrap">
-                <Grid :rs="cur.sets[cur.sel]" :sql="cur.lastSql" :db="cur.db" :key="active + cur.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
+              <div v-else-if="res.sets[res.sel]" class="grid-wrap">
+                <Grid :rs="res.sets[res.sel]" :sql="cur!.lastSql" :db="resDb" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
@@ -895,6 +1024,12 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .grid-wrap { flex: 1; min-height: 0; }
 .sets { display: flex; gap: 4px; padding: 4px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .sets .on { background: var(--accent-bg); }
+.targets { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 8px; border-bottom: 1px solid var(--border); background: var(--panel2); }
+.targets .st { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--muted); }
+.targets .st.ok { background: #3fb97b; }
+.targets .st.bad { background: var(--danger); }
+.targets .st.run { background: var(--accent); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: 0.3; } }
 .toolbar .on { background: var(--accent-bg); border-color: var(--accent); }
 .sets { align-items: center; }
 .sets small, .muted { margin-left: 4px; color: var(--muted); }

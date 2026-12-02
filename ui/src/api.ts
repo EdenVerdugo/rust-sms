@@ -19,6 +19,7 @@ export const deleteProfile = (id: string) => invoke<void>('delete_profile', { id
 /** Rechaza con "PASSWORD_REQUIRED" si el perfil no tiene contraseña guardada y no se pasó una. */
 export const connectProfile = (id: string, password: string | null) => invoke<void>('connect_profile', { id, password })
 export const testConnection = (profile: Profile, password: string | null) => invoke<string>('test_connection', { profile, password })
+export const unlockProfile = (id: string, password: string) => invoke<void>('unlock_profile', { id, password })
 export const disconnect = () => invoke<void>('disconnect')
 
 export type Ev =
@@ -30,7 +31,7 @@ export type Ev =
   | { kind: 'end' }
 
 /** Ejecuta en streaming: `on` recibe columnas, lotes de filas, mensajes y conteos. Rechaza con el error del servidor (llega tras los eventos). */
-export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean } = {}) {
+export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean; profile?: string } = {}) {
   return new Promise<void>((resolve, reject) => {
     const ch = new Channel<Ev>()
     let result: { err?: unknown } | null = null
@@ -44,7 +45,7 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
     ch.onmessage = e => {
       if (e.kind === 'end') { ended = true; fin() } else on(e)
     }
-    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, noRetry: opts.noRetry ?? null, onEvent: ch }).then(
+    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, noRetry: opts.noRetry ?? null, profile: opts.profile ?? null, onEvent: ch }).then(
       () => { result = {}; fin() },
       err => {
         result = { err }
@@ -56,12 +57,12 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
 }
 
 /** Junta todo en memoria: para consultas internas pequeñas (explorador, USE, DB_NAME). */
-export async function execute(tab: string, sql: string, db?: string, noRetry?: boolean) {
+export async function execute(tab: string, sql: string, db?: string, noRetry?: boolean, profile?: string) {
   const out: ResultSet[] = []
   await run(tab, sql, (e) => {
     if (e.kind === 'columns') out[e.set] = { columns: e.columns, rows: [] }
     else if (e.kind === 'rows') for (const r of e.rows) out[e.set].rows.push(r)
-  }, { db, noRetry })
+  }, { db, noRetry, profile })
   return out
 }
 

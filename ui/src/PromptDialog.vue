@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 
-const props = defineProps<{ title: string; label: string; value: string; note?: string; ok?: string }>()
+const props = defineProps<{ title: string; label: string; value: string; note?: string; ok?: string; secret?: boolean }>()
 const emit = defineEmits<{ submit: [value: string]; cancel: [] }>()
 const text = ref(props.value)
 const input = ref<HTMLInputElement>()
@@ -13,7 +13,7 @@ onMounted(() => { input.value?.focus(); input.value?.select() })
     <div class="dialog" role="dialog" :aria-label="title" @keydown.esc="emit('cancel')">
       <h2>{{ title }}</h2>
       <label>{{ label }}</label>
-      <input ref="input" v-model="text" @keydown.enter="emit('submit', text.trim())" />
+      <input ref="input" v-model="text" :type="secret ? 'password' : 'text'" autocomplete="off" @keydown.enter="emit('submit', text.trim())" />
       <p v-if="note" class="note">{{ note }}</p>
       <footer>
         <button @click="emit('cancel')">Cancelar</button>
