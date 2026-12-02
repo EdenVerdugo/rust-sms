@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, markRaw, onMounted, ref, watch } from 'vue'
+import { computed, markRaw, onMounted, onUnmounted, ref, watch } from 'vue'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
+import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
 import Grid from './Grid.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
+import { basename, loadSession, pickFiles, pickSavePath, readTextFile, saveSession, suggestedName, writeTextFile, type Encoding, type Session } from './files'
 import { settings } from './settings'
 import { registerSqlProviders, registerTabExpand } from './sqlProviders'
 
@@ -22,6 +25,9 @@ interface Tab {
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
   lang: string // 'sql' o el lenguaje de un texto generado (json, xml, csharp…): solo las pestañas SQL se ejecutan
+  path: string | null // archivo en disco, si la pestaña viene de uno o ya se guardó
+  encoding: Encoding // con la que se leyó el archivo; al guardar se conserva
+  dirty: boolean // cambios sin guardar
 }
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
@@ -76,11 +82,137 @@ function startSplit() {
 const cur = computed(() => tabs.value.find(t => t.id === active.value))
 const statusText = computed(() => (cur.value?.running ? 'Ejecutando…' : cur.value?.err ? 'Error' : cur.value?.msg ?? ''))
 
-function openTab(sql = '', db = cur.value?.db ?? '', opts: { title?: string; language?: string } = {}) {
+// ---------- pestañas, archivos y sesión ----------
+
+const savedVersion = new Map<string, number>() // versión del modelo en el último guardado: igual = sin cambios (también tras deshacer)
+const viewStates = new Map<string, unknown>() // cursor, selección y scroll por pestaña
+let sessionProfile: string | null = null // perfil con el que se guardó la sesión: solo con él se conservan las bases de cada pestaña
+let ready = false // no guardar la sesión antes de restaurarla
+
+interface OpenOpts { title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean }
+
+function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const id = 't' + ++n
-  models.set(id, monaco.editor.createModel(sql, opts.language ?? 'sql'))
-  tabs.value.push({ id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '', lang: opts.language ?? 'sql' })
-  activate(id)
+  const model = monaco.editor.createModel(sql, opts.language ?? 'sql')
+  models.set(id, model)
+  // un texto generado o recién abierto parte "limpio"; solo una sesión restaurada con cambios sin guardar parte sucia
+  savedVersion.set(id, opts.dirty ? -1 : model.getAlternativeVersionId())
+  model.onDidChangeContent(() => {
+    const t = tabs.value.find(x => x.id === id)
+    if (t) t.dirty = model.getAlternativeVersionId() !== savedVersion.get(id)
+    scheduleSave()
+  })
+  if (opts.view) viewStates.set(id, opts.view)
+  tabs.value.push({
+    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '',
+    lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty,
+  })
+  if (!opts.silent) activate(id)
+  scheduleSave()
+}
+
+const flash = (m: string) => { const t = cur.value; if (t) { t.msg = m; t.err = false } } // mensaje breve en la barra de estado
+
+async function openPath(p: string) {
+  const open = tabs.value.find(t => t.path && t.path.toLowerCase() === p.toLowerCase())
+  if (open) { activate(open.id); return } // ya está abierto: se muestra esa pestaña en vez de duplicarla
+  try {
+    const f = await readTextFile(p)
+    openTab(f.text, cur.value?.db ?? '', { title: basename(p), path: p, encoding: f.encoding })
+  } catch (e) {
+    flash(`No se pudo abrir ${basename(p)}: ${e}`)
+  }
+}
+
+async function openFiles() {
+  try { for (const p of await pickFiles()) await openPath(p) } catch (e) { flash(`No se pudo abrir: ${e}`) }
+}
+
+/** Guarda la pestaña; sin archivo (o con `as`) pide dónde. Devuelve false si se cancela o falla. */
+async function saveTab(t: Tab, as = false): Promise<boolean> {
+  let path = t.path
+  if (!path || as) {
+    const picked = await pickSavePath(path ?? suggestedName(t.title, t.lang))
+    if (!picked) return false
+    path = picked
+  }
+  try {
+    const model = models.get(t.id)!
+    const wanted = t.encoding
+    const used = await writeTextFile(path, model.getValue(), wanted)
+    t.encoding = used
+    t.path = path
+    t.title = basename(path)
+    savedVersion.set(t.id, model.getAlternativeVersionId())
+    t.dirty = false
+    // la codificación del archivo se conserva; solo cambia si no admite algún carácter del texto
+    flash(used === wanted ? `Guardado: ${path}` : `Guardado como ${used} (el texto tiene caracteres que ${wanted} no admite): ${path}`)
+    scheduleSave()
+    return true
+  } catch (e) {
+    flash(`No se pudo guardar: ${e}`)
+    return false
+  }
+}
+
+// diálogo de confirmación como promesa
+const confirmState = ref<{ title: string; message: string; choices: Choice[]; resolve: (v: string) => void } | null>(null)
+const ask = (title: string, message: string, choices: Choice[]) => new Promise<string>(resolve => { confirmState.value = { title, message, choices, resolve } })
+
+/** Cierra la pestaña; si tiene cambios sin guardar pregunta antes. */
+async function requestClose(id: string) {
+  const t = tabs.value.find(x => x.id === id)
+  if (!t) return
+  // una pestaña sin archivo y vacía se cierra sin preguntar
+  if (t.dirty && (t.path || models.get(id)!.getValue().trim() !== '')) {
+    const r = await ask('¿Guardar los cambios?', `«${t.title}» tiene cambios sin guardar.`, [
+      { label: 'Guardar', value: 'save', primary: true },
+      { label: 'No guardar', value: 'discard', danger: true },
+      { label: 'Cancelar', value: 'cancel' },
+    ])
+    if (r === 'cancel' || (r === 'save' && !(await saveTab(t)))) return
+  }
+  close(id)
+}
+
+function sessionSnapshot(): Session {
+  if (active.value && models.has(active.value)) viewStates.set(active.value, editor.saveViewState())
+  return {
+    v: 1,
+    profileId: profile.value?.id ?? sessionProfile,
+    active: Math.max(0, tabs.value.findIndex(t => t.id === active.value)),
+    tabs: tabs.value.map(t => ({
+      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, db: t.db, view: viewStates.get(t.id) ?? null,
+    })),
+  }
+}
+
+// la sesión se guarda poco después de cada cambio (si la app se cierra mal, no se pierde lo escrito) y al cerrar la ventana
+let sessionTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleSave() {
+  clearTimeout(sessionTimer)
+  sessionTimer = setTimeout(flushSession, 800)
+}
+async function flushSession() {
+  clearTimeout(sessionTimer)
+  if (!ready || !editor) return
+  try { await saveSession(sessionSnapshot()) } catch { /* sin disco o permisos: no es motivo para molestar */ }
+}
+
+async function restoreSession() {
+  const s = await loadSession()
+  if (!s?.tabs.length) { openTab(); ready = true; return }
+  sessionProfile = s.profileId
+  for (const st of s.tabs) {
+    let { text, encoding, dirty, path } = st
+    // una pestaña sin cambios pendientes se relee del disco (el archivo pudo cambiar fuera); si ya no existe queda como texto sin guardar
+    if (path && !dirty) {
+      try { const f = await readTextFile(path); text = f.text; encoding = f.encoding } catch { path = null; dirty = true }
+    }
+    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, view: st.view, silent: true })
+  }
+  activate(tabs.value[Math.min(s.active, tabs.value.length - 1)].id)
+  ready = true
 }
 
 // texto generado desde la grilla (INSERT, UPDATE, código, JSON formateado…): se abre en una pestaña nueva
@@ -96,18 +228,25 @@ async function changeDb() {
 }
 
 function activate(id: string) {
+  if (active.value && models.has(active.value)) viewStates.set(active.value, editor.saveViewState()) // para volver donde se estaba
   active.value = id
   editor.setModel(models.get(id)!)
+  const vs = viewStates.get(id)
+  if (vs) editor.restoreViewState(vs as monaco.editor.ICodeEditorViewState)
   editor.focus()
+  scheduleSave()
 }
 
 function close(id: string) {
   models.get(id)?.dispose()
   models.delete(id)
+  savedVersion.delete(id)
+  viewStates.delete(id)
   closeTab(id)
   tabs.value = tabs.value.filter(t => t.id !== id)
   if (!tabs.value.length) openTab()
   else if (active.value === id) activate(tabs.value.at(-1)!.id)
+  scheduleSave()
 }
 
 async function run() {
@@ -199,8 +338,12 @@ watch(() => [connected.value, cur.value?.db] as const, ([ok, db]) => { if (ok &&
 
 function onConnected(p: Profile) {
   profile.value = p
-  // las conexiones de las pestañas son nuevas: su base vuelve a ser la inicial del servidor
-  tabs.value.forEach(t => { t.db = ''; t.applied = '' })
+  // las conexiones de las pestañas son nuevas. Con el mismo servidor de la sesión guardada conservan su base (el USE se
+  // aplica al ejecutar); con otro, vuelven a la base inicial porque esos nombres de base pueden no existir ahí
+  const same = p.id === sessionProfile
+  tabs.value.forEach(t => { if (!same) t.db = ''; t.applied = '' })
+  sessionProfile = p.id
+  scheduleSave()
 }
 
 async function switchConn() {
@@ -229,8 +372,29 @@ onMounted(() => {
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run)
-  openTab()
+  window.addEventListener('keydown', onKey, true)
+  // al cerrar la ventana se guarda la sesión antes de salir
+  getCurrentWindow().onCloseRequested(() => flushSession()).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
+  restoreSession()
 })
+onUnmounted(() => window.removeEventListener('keydown', onKey, true))
+
+// atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
+function onKey(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || confirmState.value) return
+  const k = e.key.toLowerCase()
+  const t = cur.value
+  if (k === 's' && t) saveTab(t, e.shiftKey)
+  else if (k === 'o' && !e.shiftKey) openFiles()
+  else if (k === 'n' && !e.shiftKey) openTab()
+  else if (k === 'w' && !e.shiftKey && t) requestClose(t.id)
+  else return
+  e.preventDefault()
+  e.stopPropagation()
+}
+
+// base elegida, nombre o archivo de una pestaña cambian: se guarda la sesión
+watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), scheduleSave)
 </script>
 
 <template>
@@ -245,6 +409,13 @@ onMounted(() => {
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
+    <ConfirmDialog
+      v-if="confirmState"
+      :title="confirmState.title"
+      :message="confirmState.message"
+      :choices="confirmState.choices"
+      @choose="v => { confirmState!.resolve(v); confirmState = null }"
+    />
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
@@ -255,8 +426,8 @@ onMounted(() => {
 
       <section>
         <div class="tabs">
-          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" @click="activate(t.id)">
-            {{ t.title }}<span class="x" title="Cerrar" @click.stop="close(t.id)">×</span>
+          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" @mousedown.middle.prevent="requestClose(t.id)">
+            {{ t.title }}<span v-if="t.dirty" class="modified" title="Cambios sin guardar">●</span><span class="x" title="Cerrar (Ctrl+W)" @click.stop="requestClose(t.id)">×</span>
           </div>
           <button class="ghost plus" title="Nueva consulta" @click="openTab()">+</button>
         </div>
@@ -268,6 +439,10 @@ onMounted(() => {
             <option v-if="!cur.db" value="">(base actual)</option>
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
           </select>
+          <span class="vsep" />
+          <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
+          <button class="ghost" :disabled="!cur" title="Guardar (Ctrl+S)" @click="cur && saveTab(cur)">Guardar</button>
+          <button class="ghost" :disabled="!cur" title="Guardar como… (Ctrl+Shift+S)" @click="cur && saveTab(cur, true)">Guardar como…</button>
           <span class="hint">F5 o Ctrl+Enter · ejecuta la selección, o todo si no hay</span>
         </div>
 
@@ -342,6 +517,8 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .tab { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; color: var(--muted); cursor: pointer; }
 .tab:hover { background: var(--hover); }
 .tab.on { margin-bottom: -1px; background: var(--bg); border-color: var(--border); border-top: 2px solid var(--accent); color: var(--text); }
+.modified { margin-left: -2px; color: var(--accent); font-size: 10px; }
+.vsep { align-self: stretch; width: 1px; margin: 2px 4px; background: var(--border); }
 .x { opacity: 0.5; font-size: 15px; line-height: 1; }
 .x:hover { opacity: 1; color: var(--danger); }
 .plus { align-self: center; padding: 2px 9px; font-size: 16px; }

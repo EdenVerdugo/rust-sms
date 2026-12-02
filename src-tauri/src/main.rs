@@ -245,13 +245,93 @@ async fn save_hex(path: String, hex: String) -> Result<(), String> {
     std::fs::write(&path, bytes).map_err(s)
 }
 
+// ---------- archivos .sql y sesión ----------
+
+#[derive(Serialize)]
+struct TextFile {
+    text: String,
+    encoding: String,
+}
+
+/// Lee un archivo de texto detectando su codificación: BOM de UTF-8 o UTF-16 (SSMS suele guardar así), UTF-8 sin BOM
+/// y, si no es UTF-8 válido, Windows-1252 (ANSI). La codificación se devuelve para guardar luego igual.
+#[tauri::command]
+async fn read_text_file(path: String) -> Result<TextFile, String> {
+    use encoding_rs::{Encoding, UTF_16LE, UTF_8, WINDOWS_1252};
+    let bytes = std::fs::read(&path).map_err(s)?;
+    if let Some((enc, n)) = Encoding::for_bom(&bytes) {
+        let label = if enc == UTF_8 { "utf-8-bom" } else if enc == UTF_16LE { "utf-16le" } else { "utf-16be" };
+        return Ok(TextFile { text: enc.decode_without_bom_handling(&bytes[n..]).0.into_owned(), encoding: label.into() });
+    }
+    Ok(match std::str::from_utf8(&bytes) {
+        Ok(t) => TextFile { text: t.to_owned(), encoding: "utf-8".into() },
+        Err(_) => TextFile { text: WINDOWS_1252.decode_without_bom_handling(&bytes).0.into_owned(), encoding: "windows-1252".into() },
+    })
+}
+
+/// Guarda el texto con la codificación pedida y devuelve la que se usó: si Windows-1252 no puede representar algún
+/// carácter, se pasa a UTF-8 con BOM en lugar de perder texto.
+#[tauri::command]
+async fn write_text_file(path: String, text: String, encoding: String) -> Result<String, String> {
+    fn utf8_bom(text: &str) -> Vec<u8> {
+        let mut out = vec![0xEF, 0xBB, 0xBF];
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+    fn utf16(text: &str, le: bool) -> Vec<u8> {
+        let mut out = if le { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        for u in text.encode_utf16() {
+            out.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+        }
+        out
+    }
+    let (bytes, used) = match encoding.as_str() {
+        "utf-8" => (text.clone().into_bytes(), "utf-8"),
+        "utf-16le" => (utf16(&text, true), "utf-16le"),
+        "utf-16be" => (utf16(&text, false), "utf-16be"),
+        "windows-1252" => {
+            let (b, _, had_errors) = encoding_rs::WINDOWS_1252.encode(&text);
+            if had_errors { (utf8_bom(&text), "utf-8-bom") } else { (b.into_owned(), "windows-1252") }
+        }
+        _ => (utf8_bom(&text), "utf-8-bom"),
+    };
+    std::fs::write(&path, bytes).map_err(s)?;
+    Ok(used.into())
+}
+
+fn session_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(s)?;
+    std::fs::create_dir_all(&dir).map_err(s)?;
+    Ok(dir.join("session.json"))
+}
+
+/// Pestañas de la sesión anterior (JSON que arma la UI); None si todavía no hay.
+#[tauri::command]
+async fn session_load(app: AppHandle) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(session_path(&app)?) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(s(e)),
+    }
+}
+
+/// Escribe a un temporal y renombra: un corte a mitad de escritura no deja la sesión truncada.
+#[tauri::command]
+async fn session_save(app: AppHandle, json: String) -> Result<(), String> {
+    let path = session_path(&app)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(s)?;
+    std::fs::rename(&tmp, &path).map_err(s)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex
+            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
+            read_text_file, write_text_file, session_load, session_save
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");
@@ -259,4 +339,42 @@ fn main() {
 
 fn yes() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    /// Escribe y vuelve a leer con cada codificación: el texto y la codificación detectada deben coincidir.
+    #[test]
+    fn codificaciones_de_archivos_sql() {
+        let dir = std::env::temp_dir().join("sms-test-encodings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let text = "SELECT 'Ñandú – café'\r\nGO\r\n";
+
+        for enc in ["utf-8-bom", "utf-8", "utf-16le", "utf-16be"] {
+            let path = p(enc);
+            assert_eq!(run(write_text_file(path.clone(), text.into(), enc.into())).unwrap(), enc);
+            let r = run(read_text_file(path)).unwrap();
+            assert_eq!((r.text.as_str(), r.encoding.as_str()), (text, enc), "{enc}");
+        }
+
+        // ANSI: un archivo de SSMS en Windows-1252 se lee bien y se guarda igual
+        let ansi = p("ansi");
+        std::fs::write(&ansi, [b'S', 0xE9, b'!']).unwrap(); // "Sé!"
+        let r = run(read_text_file(ansi.clone())).unwrap();
+        assert_eq!((r.text.as_str(), r.encoding.as_str()), ("Sé!", "windows-1252"));
+        assert_eq!(run(write_text_file(ansi.clone(), "Sé!".into(), "windows-1252".into())).unwrap(), "windows-1252");
+        assert_eq!(std::fs::read(&ansi).unwrap(), [b'S', 0xE9, b'!']);
+
+        // un carácter que Windows-1252 no tiene: se pasa a UTF-8 con BOM en vez de perderlo
+        assert_eq!(run(write_text_file(ansi.clone(), "Ñ → ✓".into(), "windows-1252".into())).unwrap(), "utf-8-bom");
+        assert_eq!(run(read_text_file(ansi)).unwrap().text, "Ñ → ✓");
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
