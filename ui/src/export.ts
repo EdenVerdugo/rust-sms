@@ -48,3 +48,11 @@ export async function exportSet(set: DataSet, fmt: Format, name: string) {
   }
   return { path, rows: n }
 }
+
+/** Guarda un valor binario "0x…" como archivo; el nombre sugerido lleva la extensión detectada. null si el usuario cancela. */
+export async function saveBinary(hex: string, name: string, ext: string) {
+  const path = await save({ defaultPath: `${name}.${ext}`, filters: [{ name: ext.toUpperCase(), extensions: [ext] }, { name: 'Todos los archivos', extensions: ['*'] }] })
+  if (!path) return null
+  await invoke<void>('save_hex', { path, hex })
+  return path
+}

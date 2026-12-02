@@ -77,4 +77,10 @@ import '../node_modules/monaco-editor/esm/vs/editor/contrib/suggest/browser/sugg
 import '../node_modules/monaco-editor/esm/vs/editor/common/standaloneStrings.js';
 import '../node_modules/monaco-editor/esm/vs/base/browser/ui/codicons/codicon/codicon-modifiers.css';
 import '../node_modules/monaco-editor/esm/vs/languages/definitions/sql/register.js'
+// resaltado de JSON, XML y C# para las pestañas que se abren desde la grilla (solo tokenizador, sin los servicios de lenguaje)
+import '../node_modules/monaco-editor/esm/vs/languages/definitions/xml/register.js'
+import '../node_modules/monaco-editor/esm/vs/languages/definitions/csharp/register.js'
+import { createTokenizationSupport as createJsonTokens } from '../node_modules/monaco-editor/esm/vs/languages/features/json/tokenization.js'
+monaco.languages.register({ id: 'json', extensions: ['.json'], aliases: ['JSON'] })
+monaco.languages.setTokensProvider('json', createJsonTokens(false))
 export { monaco }

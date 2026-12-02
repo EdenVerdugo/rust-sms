@@ -231,13 +231,27 @@ async fn write_file(path: String, text: String, append: bool) -> Result<(), Stri
     f.write_all(text.as_bytes()).map_err(s)
 }
 
+/// Guarda un valor binario "0x…" como archivo: el hexadecimal viaja tal cual y se decodifica acá.
+#[tauri::command]
+async fn save_hex(path: String, hex: String) -> Result<(), String> {
+    let digits = hex.strip_prefix("0x").ok_or("no es un valor binario")?;
+    if !digits.is_ascii() || digits.len() % 2 != 0 {
+        return Err("hexadecimal inválido".into());
+    }
+    let bytes = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|_| "hexadecimal inválido".to_string()))
+        .collect::<Result<Vec<u8>, _>>()?;
+    std::fs::write(&path, bytes).map_err(s)
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file
+            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

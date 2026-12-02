@@ -21,6 +21,7 @@ interface Tab {
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
+  lang: string // 'sql' o el lenguaje de un texto generado (json, xml, csharp…): solo las pestañas SQL se ejecutan
 }
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
@@ -78,13 +79,13 @@ const statusText = computed(() => (cur.value?.running ? 'Ejecutando…' : cur.va
 function openTab(sql = '', db = cur.value?.db ?? '', opts: { title?: string; language?: string } = {}) {
   const id = 't' + ++n
   models.set(id, monaco.editor.createModel(sql, opts.language ?? 'sql'))
-  tabs.value.push({ id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '' })
+  tabs.value.push({ id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', running: false, msg: '', err: false, db, applied: '', lastSql: '', lang: opts.language ?? 'sql' })
   activate(id)
 }
 
 // texto generado desde la grilla (INSERT, UPDATE, código, JSON formateado…): se abre en una pestaña nueva
 function openText(title: string, text: string, language: string) {
-  openTab(text, cur.value?.db ?? '', { title, language: language === 'sql' ? 'sql' : 'plaintext' })
+  openTab(text, cur.value?.db ?? '', { title, language })
 }
 
 // cambia de base en la conexión de la pestaña (equivale a USE)
@@ -111,7 +112,7 @@ function close(id: string) {
 
 async function run() {
   const t = cur.value
-  if (!t || t.running || !connected.value) return
+  if (!t || t.running || !connected.value || t.lang !== 'sql') return
   const sel = editor.getSelection()
   const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
   if (!sql) return
@@ -262,7 +263,7 @@ onMounted(() => {
 
         <div class="toolbar">
           <button v-if="cur?.running" class="danger" @click="cancel(active)">■ Cancelar</button>
-          <button v-else class="primary" :disabled="!connected" @click="run">▶ Ejecutar</button>
+          <button v-else class="primary" :disabled="!connected || cur?.lang !== 'sql'" :title="cur?.lang !== 'sql' ? 'Esta pestaña es de solo texto: no se ejecuta' : undefined" @click="run">▶ Ejecutar</button>
           <select v-if="cur" v-model="cur.db" :disabled="!connected || cur.running" title="Base de datos" @change="changeDb">
             <option v-if="!cur.db" value="">(base actual)</option>
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>

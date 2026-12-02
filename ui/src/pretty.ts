@@ -32,3 +32,9 @@ export function prettyXml(value: string): string {
   proc.importStylesheet(xslt)
   return new XMLSerializer().serializeToString(proc.transformToDocument(parser.parseFromString(value, 'application/xml')))
 }
+
+/** URL http(s) cuyo camino termina en una extensión de imagen que el WebView puede mostrar. */
+export function isImageUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value)) return false
+  try { return /\.(jpe?g|png|gif|webp|bmp|svg)$/i.test(new URL(value).pathname) } catch { return false }
+}

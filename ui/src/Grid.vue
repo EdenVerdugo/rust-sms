@@ -7,9 +7,11 @@ import { display, suggestKind, type ColumnFormat } from './colformat'
 import ColumnFormatDialog from './ColumnFormat.vue'
 import { extractTableName, parseExecCall, parseTableRef, toCSharp, toDelete, toEndpoint, toInsert, toTypeScript, toUpdate, toZod, type Data } from './codegen'
 import ContextMenu from './ContextMenu.vue'
-import { exportSet } from './export'
+import { headBytes, isHex, numericStats, sniff } from './binary'
+import { exportSet, saveBinary } from './export'
 import type { MenuItem } from './menu'
-import { detectKind, prettyJson, prettyXml } from './pretty'
+import { detectKind, isImageUrl, prettyJson, prettyXml } from './pretty'
+import ValueViewer from './ValueViewer.vue'
 
 // sql = consulta que produjo el resultado (de ahí sale la tabla de origen); db = base activa de la pestaña
 const props = defineProps<{ rs: DataSet; sql?: string; db?: string }>()
@@ -21,6 +23,7 @@ const box = ref<HTMLElement>()
 const ws = ref<number[]>([]) // ancho por columna
 const formats = ref<Record<number, ColumnFormat>>({}) // formato opcional por columna
 const fmtDlg = ref<number | null>(null)
+const viewer = ref<{ title: string; value: string; kind: 'text' | 'json' | 'xml' | 'binary' | 'image-url' } | null>(null)
 
 const nR = computed(() => props.rs.n)
 const nC = computed(() => props.rs.columns.length)
@@ -233,6 +236,60 @@ async function toEndpointCode() {
   emit('open', r.title, r.code, 'csharp')
 }
 
+// ---------- ver el valor de una celda ----------
+
+/** el valor binario "0x…" de la celda, si la columna es binaria y trae contenido */
+function binaryOf(r: number, c: number): string | null {
+  const v = props.rs.rows[r]?.[c]
+  return props.rs.types[c] === 'binary' && isHex(v) ? v : null
+}
+
+function openViewer(r: number, c: number) {
+  const v = props.rs.rows[r]?.[c]
+  if (v === null || v === undefined) return
+  const title = `${props.rs.columns[c]} (fila ${r + 1})`
+  const text = String(v)
+  const bin = binaryOf(r, c)
+  if (bin) { viewer.value = { title, value: bin, kind: 'binary' }; return }
+  const kind = detectKind(text)
+  if (kind === 'url' && isImageUrl(text.trim())) viewer.value = { title, value: text.trim(), kind: 'image-url' }
+  else viewer.value = { title, value: text, kind: kind === 'json' || kind === 'xml' ? kind : 'text' }
+}
+
+// doble clic: abre el visor si hay algo que ver (binario, JSON, XML, imagen por URL o un texto que no cabe en la celda)
+function onDbl(r: number, c: number) {
+  const v = props.rs.rows[r]?.[c]
+  if (v === null || v === undefined) return
+  const text = String(v)
+  if (binaryOf(r, c) || text.length > 60 || detectKind(text) !== null) openViewer(r, c)
+}
+
+async function saveCell(hex: string, ext: string) {
+  try {
+    const p = await saveBinary(hex, 'archivo', ext)
+    if (p) notify(`Guardado en ${p}`)
+  } catch (e) {
+    notify(`No se pudo guardar: ${e}`)
+  }
+}
+
+// ---------- estadísticas de la selección ----------
+
+// recorrer más celdas que esto en cada cambio de selección se nota: pasado el tope solo se cuenta
+const STATS_MAX_CELLS = 200_000
+
+const stats = computed(() => {
+  if (!ranges.value.length) return null
+  const area = ranges.value.reduce((a, g) => a + (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1), 0)
+  if (area > STATS_MAX_CELLS) return { count: area, numeric: 0, sum: 0, approx: true }
+  const { R, C } = selRC()
+  const cells: [unknown, string][] = []
+  for (const r of R) for (const c of C) if (inSel(r, c)) cells.push([props.rs.rows[r][c], props.rs.types[c]])
+  const n = numericStats(cells)
+  return { count: cells.length, numeric: n.count, sum: n.sum, approx: false }
+})
+const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 })
+
 // ---------- menú contextual ----------
 
 const menu = ref<{ x: number; y: number; row: number; col: number; mode: Mode } | null>(null)
@@ -279,8 +336,23 @@ const items = computed<MenuItem[]>(() => {
     { label: 'Seleccionar todo', hint: 'Ctrl+A', action: selectAll },
   )
 
-  // según el contenido de la celda: enlace, JSON o XML
-  const kind = m.mode === 'cell' ? detectKind(props.rs.rows[m.row]?.[m.col]) : null
+  // según el contenido de la celda: vista previa, valor completo, enlace, JSON o XML
+  const value = m.mode === 'cell' ? props.rs.rows[m.row]?.[m.col] : null
+  const kind = detectKind(value)
+  if (value !== null && value !== undefined) {
+    const bin = binaryOf(m.row, m.col)
+    const sn = bin ? sniff(headBytes(bin)) : null
+    if (bin && sn) {
+      out.push(
+        { sep: true },
+        { label: sn.kind === 'image' ? 'Vista previa de imagen…' : sn.kind === 'pdf' ? 'Vista previa del PDF…' : 'Ver como hexadecimal…', action: () => openViewer(m.row, m.col) },
+        { label: `Guardar como archivo (.${sn.ext})…`, action: () => saveCell(bin, sn.ext) },
+      )
+    } else {
+      const img = kind === 'url' && isImageUrl(String(value).trim())
+      out.push({ sep: true }, { label: img ? 'Vista previa de imagen…' : 'Ver valor completo…', action: () => openViewer(m.row, m.col) })
+    }
+  }
   if (kind === 'url') out.push({ label: 'Abrir enlace en el navegador', action: () => openUrl(String(props.rs.rows[m.row][m.col]).trim()).catch(e => notify(`No se pudo abrir el enlace: ${e}`)) })
   if (kind === 'json' || kind === 'xml') {
     out.push({
@@ -364,6 +436,7 @@ function fit(i: number) {
 </script>
 
 <template>
+  <div class="gwrap">
   <div ref="box" class="grid" tabindex="0" @scroll="sync(); closeMenu()" @keydown="key" @contextmenu.prevent>
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="items" @close="closeMenu" />
     <ColumnFormatDialog
@@ -407,14 +480,25 @@ function fit(i: number) {
           @mousedown.prevent="down('cell', from + i, j, $event)"
           @mouseenter="over('cell', from + i, j)"
           @contextmenu.prevent="ctx($event, 'cell', from + i, j)"
+          @dblclick="onDbl(from + i, j)"
         >{{ show(v, j) }}</div>
       </div>
     </div>
   </div>
+  <div v-if="stats" class="stats">
+    <b>{{ stats.count.toLocaleString() }}</b> {{ stats.count === 1 ? 'celda seleccionada' : 'celdas seleccionadas' }}
+    <template v-if="stats.numeric > 1"> · suma <b>{{ fmt(stats.sum) }}</b> · promedio <b>{{ fmt(stats.sum / stats.numeric) }}</b></template>
+    <template v-else-if="stats.approx"> · selección grande: sin suma</template>
+  </div>
+  <ValueViewer v-if="viewer" :title="viewer.title" :value="viewer.value" :kind="viewer.kind" @close="viewer = null" @notify="notify" />
+  </div>
 </template>
 
 <style scoped>
-.grid { overflow: auto; height: 100%; font: 12px/24px Consolas, monospace; outline: none; user-select: none; }
+.gwrap { display: flex; flex-direction: column; height: 100%; }
+.grid { flex: 1; min-height: 0; overflow: auto; font: 12px/24px Consolas, monospace; outline: none; user-select: none; }
+.stats { flex: none; padding: 2px 10px; border-top: 1px solid var(--border); background: var(--panel); color: var(--muted); font: 12px/20px "Segoe UI", sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stats b { color: var(--text); font-weight: 600; }
 .head { display: flex; position: sticky; top: 0; z-index: 3; background: var(--panel2); font-weight: 600; }
 .body { position: relative; }
 .row { display: flex; position: absolute; height: 24px; }
