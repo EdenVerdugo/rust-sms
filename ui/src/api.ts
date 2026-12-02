@@ -3,7 +3,7 @@ import type { RowStore } from './rowstore'
 
 // Enteros fuera del rango seguro de JS (±2^53) y binarios ("0x…") llegan como texto
 export type Value = null | boolean | number | string
-export interface ResultSet { columns: string[]; rows: Value[][] }
+export interface ResultSet { columns: string[]; types: string[]; rows: Value[][] }
 /** Result set en pantalla: `rows` no es reactivo (puede tener millones de filas); `n` avisa cuántas hay. */
 export interface DataSet { columns: string[]; types: string[]; rows: RowStore; n: number }
 
@@ -60,7 +60,7 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
 export async function execute(tab: string, sql: string, db?: string, noRetry?: boolean, profile?: string) {
   const out: ResultSet[] = []
   await run(tab, sql, (e) => {
-    if (e.kind === 'columns') out[e.set] = { columns: e.columns, rows: [] }
+    if (e.kind === 'columns') out[e.set] = { columns: e.columns, types: e.types, rows: [] }
     else if (e.kind === 'rows') for (const r of e.rows) out[e.set].rows.push(r)
   }, { db, noRetry, profile })
   return out

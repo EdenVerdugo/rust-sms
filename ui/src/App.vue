@@ -10,6 +10,9 @@ import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
 import MultiTargets from './MultiTargets.vue'
+import SchemaCompare from './SchemaCompare.vue'
+import CompareResults from './CompareResults.vue'
+import DataCompare from './DataCompare.vue'
 import PromptDialog from './PromptDialog.vue'
 import { connKey, summary, targetKey, type Target } from './multi'
 import { describe, findDestructive, needsConfirmation, severe } from './guard'
@@ -587,6 +590,14 @@ async function refreshProfileNames() {
 }
 const targetLabel = (g: Target) => `${profileNames.value[g.profileId] ?? g.profileId} / ${g.db}`
 
+const schemaCmp = ref<{ source: Target | null } | null>(null) // comparar esquemas
+const showCmpResults = ref(false) // comparar resultados entre destinos
+const dataCmp = ref<{ source: Target | null; table: string } | null>(null) // comparar datos de tablas
+// destinos de la pestaña que ya tienen resultado (sin error): lo que se puede comparar
+const cmpEntries = computed(() => {
+  const m = cur.value?.multi
+  return m ? m.targets.filter(g => m.results[targetKey(g)]?.sets.length && !m.results[targetKey(g)].running).map(g => ({ key: targetKey(g), label: targetLabel(g), sets: m.results[targetKey(g)].sets })) : []
+})
 const showTargets = ref(false)
 function openTargets() {
   void refreshProfileNames()
@@ -835,7 +846,16 @@ const menus = computed(() => {
         { label: (actualPlan.value ? '✓ ' : '') + 'Incluir plan de ejecución real', hint: 'Ctrl+M', action: () => (actualPlan.value = !actualPlan.value) },
         { label: (statsOn.value ? '✓ ' : '') + 'Incluir estadísticas de E/S y tiempo', action: () => (statsOn.value = !statsOn.value) },
         { sep: true },
+        { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
         { label: 'Historial de consultas…', action: () => (showHistory.value = true) },
+      ],
+    },
+    {
+      label: 'Herramientas',
+      items: [
+        { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
+        { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
+        { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
     },
     {
@@ -901,6 +921,9 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
+    <DataCompare v-if="dataCmp" :source="dataCmp.source" :table="dataCmp.table" @close="dataCmp = null; editor.focus()" @open="sql => { dataCmp = null; openTab(sql) }" />
+    <CompareResults v-if="showCmpResults" :entries="cmpEntries" @close="showCmpResults = false; editor.focus()" />
+    <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
@@ -917,7 +940,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <Explorer :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @dragmove="onDragMove" @dragdrop="onDragDrop" />
+        <Explorer :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: profile ? { profileId: profile.id, db } : null })" @compare-data="(db, table) => (dataCmp = { source: profile ? { profileId: profile.id, db } : null, table })" @dragmove="onDragMove" @dragdrop="onDragDrop" />
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
       <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6" /><path d="M11 6l6 6-6 6" /></svg></button>
@@ -953,6 +976,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <button v-for="g in cur.multi.targets" :key="targetKey(g)" :class="['ghost', { on: targetKey(g) === cur.multi.active }]" :title="targetLabel(g)" @click="cur.multi.active = targetKey(g)">
               <i :class="['st', cur.multi.results[targetKey(g)]?.running ? 'run' : cur.multi.results[targetKey(g)]?.err ? 'bad' : cur.multi.results[targetKey(g)]?.msg ? 'ok' : '']" />{{ targetLabel(g) }}
             </button>
+            <span class="sp" />
+            <button class="ghost" :disabled="cmpEntries.length < 2" title="Compara el resultado entre dos destinos: filas distintas, que faltan o que sobran" @click="showCmpResults = true">⇄ Comparar resultados</button>
           </div>
           <div class="sets">
             <button class="ghost tog" :title="resCollapsed ? 'Mostrar resultados' : 'Contraer resultados'" @click="setResCollapsed(!resCollapsed)">{{ resCollapsed ? '▴' : '▾' }}</button>

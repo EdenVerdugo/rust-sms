@@ -15,7 +15,7 @@ interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string
 
 const props = defineProps<{ connected: boolean; connKey: string }>()
 const emit = defineEmits<{
-  open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []
+  open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; compareData: [db: string, table: string]
   dragmove: [x: number, y: number] // mientras se arrastra un nombre: el editor mueve el cursor para mostrar dónde caerá
   dragdrop: [text: string, x: number, y: number]
 }>()
@@ -239,7 +239,7 @@ const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
 const SEP: MenuItem = { sep: true }
 
 function menuFor(n: N): MenuItem[] {
-  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
   if (n.kind === 'meta' && n.trigger) return [{ label: 'Ver definición', action: () => void activate(n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' || n.kind === 'meta') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'sec') return []
@@ -278,6 +278,7 @@ function menuFor(n: N): MenuItem[] {
         ],
       },
       rename,
+      { label: 'Comparar datos con…', action: () => emit('compareData', n.db, `${n.schema}.${n.name}`) },
       copy,
     ]
   }

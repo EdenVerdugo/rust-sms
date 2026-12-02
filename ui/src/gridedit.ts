@@ -59,7 +59,7 @@ export function parseInput(text: string, category: string): Parsed {
 export const sameValue = (a: Value | undefined, b: Value | undefined) => (a === null || a === undefined ? b === null || b === undefined : b !== null && b !== undefined && String(a) === String(b))
 
 /** Literal T-SQL; las fechas con espacio se escriben con T (ISO 8601), que no depende del idioma de la sesión. */
-function literal(v: Value, category: string): string {
+export function literal(v: Value, category: string): string {
   if (typeof v === 'string' && (category === 'datetime' || category === 'datetimeoffset') && /^\d{4}-\d{2}-\d{2} \d/.test(v)) return `'${v.replace(' ', 'T')}'`
   if (typeof v === 'string' && category === 'string') return `N'${v.replace(/'/g, "''")}'` // siempre N: no se pierden acentos en columnas nvarchar
   return sqlLiteral(v, category)
