@@ -397,20 +397,9 @@ function close(id: string) {
   scheduleSave()
 }
 
+const MAX_PLANS = 150, MAX_PLAN_CHARS = 20_000_000 // tope de planes reales guardados por ejecución
 // plan de ejecución: "real" acompaña a la ejecución (SET STATISTICS XML) y "estimado" no ejecuta nada (SET SHOWPLAN_XML)
 const actualPlan = ref(false)
-
-/** Saca de los resultados los result sets que son planes y los deja en la pestaña "Plan". */
-function takePlan(t: Tab) {
-  const xmls: string[] = []
-  t.sets = t.sets.filter(s => {
-    const v = s.rows.length ? s.rows.get(0, 0) : null
-    if (s.columns.length === 1 && isPlanXml(v)) { xmls.push(v); return false }
-    return true
-  })
-  t.sel = 0
-  if (xmls.length) t.plan = { xmls, kind: 'real' }
-}
 
 async function showEstimated() {
   const t = cur.value
@@ -451,11 +440,29 @@ async function run() {
   const t0 = performance.now()
   let truncated = false, dropped = 0, memoryFull = false
   const note = (m: Msg) => { if (t.msgs.length < MAX_MSGS) t.msgs.push(m); else dropped++ }
+  const withPlan = actualPlan.value
+  const planSets = new Set<number>(), planXmls: string[] = []
+  let planBytes = 0, planDropped = 0
+  const slot = new Map<number, number>() // número de result set del servidor → posición en t.sets (los de plan no ocupan lugar)
   // llegan columnas, lotes de filas y mensajes mientras corre; las filas van a un array no reactivo
   const onEv = (e: Ev) => {
-    if (e.kind === 'columns') t.sets[e.set] = { columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 }
-    else if (e.kind === 'rows') {
-      const s = t.sets[e.set]
+    if (e.kind === 'columns') {
+      // con "plan real" cada instrucción devuelve además un result set con su plan en XML: no es un resultado, va a la pestaña Plan
+      if (withPlan && e.columns.length === 1 && /showplan/i.test(e.columns[0])) { planSets.add(e.set); return }
+      slot.set(e.set, t.sets.length)
+      t.sets.push({ columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
+    } else if (e.kind === 'rows') {
+      if (planSets.has(e.set)) {
+        // un procedimiento con ciclos devuelve el plan de cada ejecución de cada instrucción: se guardan solo las primeras
+        for (const r of e.rows) {
+          const x = r[0]
+          if (!isPlanXml(x)) continue
+          if (planXmls.length < MAX_PLANS && planBytes + x.length <= MAX_PLAN_CHARS) { planXmls.push(x); planBytes += x.length; t.plan ??= { xmls: planXmls, kind: 'real' } }
+          else planDropped++
+        }
+        return
+      }
+      const s = t.sets[slot.get(e.set)!]
       try {
         ;(s.rows as ColumnarRows).append(e.rows)
         s.n = s.rows.length
@@ -476,14 +483,12 @@ async function run() {
       note({ text: `Resultado limitado a ${e.max.toLocaleString()} filas (Opciones → Máximo de filas). La conexión de esta pestaña se reinició.`, warn: true })
     }
   }
-  const withPlan = actualPlan.value
   try {
     if (t.db && t.db !== t.applied) { await execute(t.id, 'USE ' + q(t.db)); t.applied = t.db }
     if (withPlan) await execute(t.id, 'SET STATISTICS XML ON')
     await runQuery(t.id, sql, onEv, { maxRows: settings.maxRows, db: t.db })
-    if (withPlan) takePlan(t)
     if (/\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
-    t.msg = `${t.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms`
+    t.msg = `${t.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${t.plan ? ' · plan real en la pestaña Plan' : ''}`
   } catch (e) {
     t.msg = String(e); t.err = true
     const cancelled = t.msg === 'cancelado'
@@ -499,6 +504,7 @@ async function run() {
     history.value = addEntry(history.value, { sql, at: Date.now(), server: profile.value?.name ?? '', db: t.db, ms: Math.round(performance.now() - t0), rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
     persistHistory()
   }
+  if (planDropped) t.msgs.push({ text: `Plan real limitado a las primeras ${planXmls.length} instrucciones; se omitieron ${planDropped.toLocaleString()} planes más (el procedimiento ejecutó muchas más).`, warn: true })
   if (dropped) t.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
   if (!t.sets.length && !t.err) t.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
   if (truncated) t.msg += ' · truncado'
@@ -770,7 +776,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </select>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
-          <button :class="['ghost', { on: actualPlan }]" title="Al ejecutar, incluye el plan de ejecución real (Ctrl+M)" @click="actualPlan = !actualPlan">Plan real {{ actualPlan ? '✓' : '' }}</button>
+          <button :class="['ghost', { on: actualPlan }]" title="Si está activo, al ejecutar (F5) se guarda además el plan con las filas y tiempos reales, en la pestaña Plan junto a los resultados (Ctrl+M)" @click="actualPlan = !actualPlan">Plan real {{ actualPlan ? '✓' : '' }}</button>
           <span class="hint">F5 o Ctrl+Enter · ejecuta la selección, o todo si no hay</span>
         </div>
 
