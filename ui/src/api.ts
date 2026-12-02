@@ -18,6 +18,7 @@ export const saveProfile = (profile: Profile, password: string | null) => invoke
 export const deleteProfile = (id: string) => invoke<void>('delete_profile', { id })
 /** Rechaza con "PASSWORD_REQUIRED" si el perfil no tiene contraseña guardada y no se pasó una. */
 export const connectProfile = (id: string, password: string | null) => invoke<void>('connect_profile', { id, password })
+export const testConnection = (profile: Profile, password: string | null) => invoke<string>('test_connection', { profile, password })
 export const disconnect = () => invoke<void>('disconnect')
 
 export type Ev =

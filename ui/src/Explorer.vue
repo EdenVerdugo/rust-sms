@@ -122,6 +122,22 @@ function setFilter(n: N, v: string) {
 }
 
 // ---------- búsqueda en objetos ----------
+// ---------- renombrar objetos (sp_rename) ----------
+const renaming = ref<N | null>(null)
+async function doRename(n: N, to: string) {
+  renaming.value = null
+  if (!to || to === n.name) return
+  if (/[.[\]'"]/.test(to) || to !== to.trim()) { err.value = 'El nombre nuevo no puede llevar puntos, corchetes ni comillas.'; return }
+  try {
+    err.value = ''
+    const old = `${q(n.schema!)}.${q(n.name!)}`
+    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(old)}', N'${lit(to)}', N'OBJECT'`)
+    n.name = to
+    n.label = `${n.schema}.${to}`
+    invalidate(n.db) // el autocompletado debe ver el nombre nuevo
+  } catch (e) { err.value = String(e) }
+}
+
 const searching = ref<{ db: string } | null>(null)
 const dbNames = computed(() => roots.value.map(d => d.db))
 
@@ -238,6 +254,7 @@ function menuFor(n: N): MenuItem[] {
   // abre en una pestaña el código de la rutina o vista, o el CREATE TABLE reconstruido
   const view: MenuItem = { label: 'Ver definición', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
   const top: MenuItem = { label: 'Seleccionar primeras 100 filas', action: () => void activate(n) }
+  const rename: MenuItem = { label: 'Renombrar…', action: () => (renaming.value = n) }
   const copy: MenuItem = { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(name) }
   const create = { label: 'CREATE', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
   const alter = { label: 'ALTER', action: scriptTo(n, async () => alterFromCreate(await definition(n))) }
@@ -260,6 +277,7 @@ function menuFor(n: N): MenuItem[] {
           drop,
         ],
       },
+      rename,
       copy,
     ]
   }
@@ -278,13 +296,14 @@ function menuFor(n: N): MenuItem[] {
           drop,
         ],
       },
+      rename,
       copy,
     ]
   }
   const call = n.kind === 'proc'
     ? { label: 'EXEC', action: scriptTo(n, async () => scriptExec(await catalogRoutine(n))) }
     : { label: 'SELECT (llamada)', action: scriptTo(n, async () => scriptFunctionCall(await catalogRoutine(n))) }
-  return [view, { label: 'Script como', children: [call, SEP, create, alter, drop] }, copy]
+  return [view, { label: 'Script como', children: [call, SEP, create, alter, drop] }, rename, copy]
 }
 
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null)
@@ -438,6 +457,7 @@ watch(() => props.connected, c => c && load(), { immediate: true })
       </div>
     </div>
     <PromptDialog v-if="prompt" :title="`Filtrar «${prompt.n.label}»`" label="El nombre contiene (vacío quita el filtro)" :value="prompt.n.filter ?? ''" @submit="v => setFilter(prompt!.n, v)" @cancel="prompt = null" />
+    <PromptDialog v-if="renaming" :title="`Renombrar «${renaming.label}»`" label="Nombre nuevo (sin esquema)" :value="renaming.name ?? ''" ok="Renombrar" note="Usa sp_rename. El texto de la definición (CREATE) no se actualiza solo: si otras rutinas, vistas o aplicaciones usan el nombre anterior, dejarán de funcionar hasta que las corrijas." @submit="v => doRename(renaming!, v)" @cancel="renaming = null" />
     <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->

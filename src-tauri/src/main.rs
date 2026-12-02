@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use serde::{Deserialize, Serialize};
-use sms_core::{ConnConfig, Driver, Error, Event, Mssql, Outcome};
+use sms_core::{ConnConfig, Driver, Error, Event, Mssql, Outcome, Value};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -118,6 +118,26 @@ async fn connect_profile(app: AppHandle, id: String, password: Option<String>, s
     state.conns.lock().await.clear();
     st.last = Some(id);
     save(&app, &st)
+}
+
+/// Prueba los datos del formulario sin guardar nada ni cambiar la conexión actual; responde la versión del servidor y lo que tardó.
+/// La contraseña es la escrita o, si no, la guardada del perfil (si ya existe).
+#[tauri::command]
+async fn test_connection(profile: Profile, password: Option<String>) -> Result<String, String> {
+    let password = match password.filter(|p| !p.is_empty()) {
+        Some(p) => p,
+        None if profile.save_password => secret(&profile.id)?.get_password().map_err(|_| "PASSWORD_REQUIRED".to_string())?,
+        None => return Err("PASSWORD_REQUIRED".into()),
+    };
+    let cfg = ConnConfig { host: profile.host, port: profile.port, user: profile.user, password, database: profile.database, trust_cert: profile.trust_cert, encrypt: profile.encrypt };
+    let t0 = std::time::Instant::now();
+    let mut db = Mssql::connect(&cfg).await.map_err(s)?;
+    let rs = db.query_all("SELECT @@VERSION").await.map_err(s)?;
+    let version = match rs.first().and_then(|r| r.rows.first()).and_then(|r| r.first()) {
+        Some(Value::Text(t)) => t.lines().next().unwrap_or("").trim().to_string(),
+        _ => String::new(),
+    };
+    Ok(format!("{version} · {} ms", t0.elapsed().as_millis()))
 }
 
 #[tauri::command]
@@ -540,7 +560,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, delete_profile, connect_profile, test_connection, disconnect, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())

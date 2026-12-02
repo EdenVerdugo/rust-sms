@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { connectProfile, deleteProfile, listProfiles, saveProfile, type Profile } from './api'
+import { connectProfile, deleteProfile, listProfiles, saveProfile, testConnection, type Profile } from './api'
+import { connectionHint } from './connhint'
 
 import { update, updating, updText } from './updates'
 const emit = defineEmits<{ connected: [p: Profile]; update: [] }>()
@@ -38,17 +39,29 @@ async function refresh(select?: string | null) {
   pick(st.profiles.find(p => p.id === (select ?? st.last)) ?? st.profiles[0] ?? null)
 }
 
-// -2146893007 (SEC_E_ALGORITHM_MISMATCH): cliente y servidor no comparten versión de TLS, típico de SQL Server 2008
-const hint = (msg: string) =>
-  /TLS|-2146893007|-2146893018/i.test(msg) && form.value.encrypt
-    ? `${msg}\n\nEl servidor probablemente solo soporta TLS antiguo (SQL Server 2008 o anterior). Desactiva "Cifrar la conexión (TLS)" para este perfil.`
-    : msg
+const hint = (msg: string) => connectionHint(msg, { host: form.value.host.trim(), port: form.value.port, encrypt: form.value.encrypt })
+
+// prueba los datos del formulario sin guardar ni conectar
+const ok = ref('')
+const testing = ref(false)
+async function test() {
+  const f = form.value
+  if (!f.host.trim() || !f.user.trim()) { err.value = 'Servidor y usuario son obligatorios'; ok.value = ''; return }
+  testing.value = true; err.value = ''; ok.value = ''
+  try {
+    ok.value = await testConnection({ ...f, host: f.host.trim(), database: f.database?.trim() || null }, password.value || null)
+  } catch (e) {
+    err.value = String(e) === 'PASSWORD_REQUIRED' ? 'Escribe la contraseña para probar' : hint(String(e))
+  } finally {
+    testing.value = false
+  }
+}
 
 // guarda el perfil (si lo escrito cambió) y conecta; sin contraseña guardada ni escrita la pide
 async function connect() {
   const f = form.value
   if (!f.host.trim() || !f.user.trim()) { err.value = 'Servidor y usuario son obligatorios'; return }
-  busy.value = true; err.value = ''
+  busy.value = true; err.value = ''; ok.value = ''
   try {
     const p: Profile = { ...f, name: f.name.trim() || `${f.user}@${f.host}`, database: f.database?.trim() || null }
     // una contraseña ya guardada no se toca si el campo va vacío
@@ -145,10 +158,12 @@ onMounted(() => refresh())
         </div>
 
         <div v-if="err" class="err">{{ err }}</div>
+        <div v-if="ok" class="okmsg">✓ Conexión correcta · {{ ok }}</div>
 
         <div class="actions">
           <button type="button" class="danger ghost" :disabled="busy || isNew" @click="remove">Eliminar</button>
           <span class="sp" />
+          <button type="button" :disabled="busy || testing" title="Comprueba servidor, puerto y credenciales sin guardar ni conectar" @click="test">{{ testing ? 'Probando…' : 'Probar' }}</button>
           <button class="primary" :disabled="busy">{{ busy ? 'Conectando…' : 'Conectar' }}</button>
         </div>
       </form>
@@ -182,6 +197,8 @@ label input { color: var(--text); font-size: 13px; }
 .grow { flex: 1; }
 .port { width: 100px; }
 .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+.okmsg { padding: 8px 10px; border-radius: 5px; background: #14352a; color: #7ee2a8; word-break: break-word; }
+.actions button + button { margin-left: 8px; }
 .err { padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
 .warn { padding: 8px 10px; border-radius: 5px; background: #3b3220; color: #e5c07b; font-size: 12px; line-height: 1.5; }
 .actions { display: flex; align-items: center; margin-top: auto; }
