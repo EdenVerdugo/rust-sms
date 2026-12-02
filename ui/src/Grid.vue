@@ -1,6 +1,6 @@
 <script lang="ts">
 // Cambios sin aplicar por resultado: cambiar de pestaña o de result set vuelve a crear la grilla, y no deben perderse.
-export const editStore = new WeakMap<object, { pending: Map<string, unknown>; removed: Set<number>; done: Map<string, unknown>; gone: Set<number>; editing: boolean }>()
+export const editStore = new WeakMap<object, { pending: Map<string, unknown>; removed: Set<number>; done: Map<string, unknown>; gone: Set<number>; editing: boolean; added: unknown[][]; inserted: unknown[][] }>()
 </script>
 
 <script setup lang="ts">
@@ -216,7 +216,7 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
 // Se puede editar si el resultado sale de una sola tabla y trae su llave primaria. Los cambios quedan pendientes (marcados) y se
 // aplican juntos desde «Revisar y aplicar», en una transacción.
 
-interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; nullable: boolean[]; label: string }
+interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; canInsert: boolean[]; auto: boolean[]; nullable: boolean[]; label: string }
 const plan = ref<Plan | null>(null)
 const why = ref('') // por qué es de solo lectura
 const editing = ref(false)
@@ -224,12 +224,14 @@ const pending = ref(new Map<string, Value>()) // "fila:columna" → valor nuevo,
 const removed = ref(new Set<number>()) // filas marcadas para eliminar, sin aplicar
 const done = ref(new Map<string, Value>()) // ya aplicados: se ven con el valor nuevo y sin marca
 const gone = ref(new Set<number>()) // filas ya eliminadas en el servidor
+const added = ref<Value[][]>([]) // filas nuevas sin aplicar: undefined = «por defecto» (el servidor pone su valor o IDENTITY)
+const inserted = ref<Value[][]>([]) // filas nuevas ya aplicadas (se ven hasta volver a ejecutar la consulta)
 const editor = ref<{ r: number; c: number; text: string } | null>(null)
 const editorInput = ref<HTMLInputElement[] | HTMLInputElement>()
-const review = ref<{ script: string; updates: number; deletes: number; error: string; busy: boolean } | null>(null)
+const review = ref<{ script: string; updates: number; deletes: number; inserts: number; error: string; busy: boolean } | null>(null)
 
 const ck = (r: number, c: number) => `${r}:${c}`
-const changes = computed(() => pending.value.size + removed.value.size)
+const changes = computed(() => pending.value.size + removed.value.size + added.value.length)
 const val = (r: number, c: number, v: Value): Value => (pending.value.has(ck(r, c)) ? pending.value.get(ck(r, c))! : done.value.has(ck(r, c)) ? done.value.get(ck(r, c))! : v)
 const rowGone = (r: number) => removed.value.has(r) || gone.value.has(r)
 
@@ -241,8 +243,10 @@ function resetEdits() {
   removed.value = s?.removed ?? new Set()
   done.value = (s?.done as Map<string, Value>) ?? new Map()
   gone.value = s?.gone ?? new Set()
+  added.value = (s?.added as Value[][]) ?? []
+  inserted.value = (s?.inserted as Value[][]) ?? []
 }
-watch([pending, removed, done, gone, editing], () => editStore.set(toRaw(props.rs), { pending: pending.value, removed: removed.value, done: done.value, gone: gone.value, editing: editing.value }))
+watch([pending, removed, done, gone, editing, added, inserted], () => editStore.set(toRaw(props.rs), { pending: pending.value, removed: removed.value, done: done.value, gone: gone.value, editing: editing.value, added: added.value, inserted: inserted.value }), { deep: true })
 
 const READ_ONLY_SQL = /\b(join|union|except|intersect|distinct|group\s+by|pivot|unpivot|apply|into|over\s*\()/i
 
@@ -274,6 +278,9 @@ async function analyze() {
       keys: keyIdx.map(i => ({ name: props.rs.columns[i], type: props.rs.types[i] })),
       keyIdx,
       canEdit,
+      // una fila nueva puede llevar también la llave (salvo IDENTITY, que pone el servidor)
+      canInsert: props.rs.columns.map((name, i) => { const col = t.cols.find(c => eq(c.name, name)); return !!col && !col.identity && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type) }),
+      auto: props.rs.columns.map(name => !!t.cols.find(c => eq(c.name, name))?.identity),
       nullable: props.rs.columns.map(name => t.cols.find(c => eq(c.name, name))?.nullable ?? true),
       label: `${t.schema}.${t.name}`,
     }
@@ -307,6 +314,35 @@ function startEdit(r: number, c: number, initial?: string) {
   })
 }
 
+function startNew(k: number, c: number, initial?: string) {
+  const p = plan.value
+  if (!editing.value || !p || !p.canInsert[c]) return
+  const v = added.value[k][c]
+  editor.value = { r: -1 - k, c, text: initial ?? (v === undefined || v === null ? '' : String(v)) }
+  void nextTick(() => {
+    const el = Array.isArray(editorInput.value) ? editorInput.value[0] : editorInput.value
+    el?.focus()
+    if (initial === undefined) el?.select()
+  })
+}
+function setNew(k: number, c: number, value: Value | undefined) {
+  const next = added.value.map(r => r.slice())
+  next[k][c] = value as Value
+  added.value = next
+}
+function addRow() {
+  const p = plan.value
+  if (!p) return
+  added.value = [...added.value, Array.from({ length: nC.value }, () => undefined as unknown as Value)]
+  const k = added.value.length - 1
+  void nextTick(() => {
+    if (box.value) box.value.scrollTop = box.value.scrollHeight
+    const c = p.canInsert.findIndex(Boolean)
+    if (c >= 0) startNew(k, c)
+  })
+}
+const removeNew = (k: number) => { added.value = added.value.filter((_, i) => i !== k); editor.value = null }
+
 function setCell(r: number, c: number, value: Value) {
   const orig = props.rs.rows.get(r, c)
   const next = new Map(pending.value)
@@ -324,13 +360,21 @@ function commit(dr = 0, dc = 0): boolean {
   if (!parsed.ok) { notify(`${props.rs.columns[e.c]}: ${parsed.error}`); return false }
   if (parsed.value === null && !p.nullable[e.c]) { notify(`${props.rs.columns[e.c]} no admite NULL.`); return false }
   editor.value = null
+  if (e.r < 0) { // fila nueva: Tab pasa a la siguiente columna editable de la misma fila
+    const k = -1 - e.r
+    setNew(k, e.c, parsed.value)
+    if (dc) { let c = e.c + dc; while (c >= 0 && c < nC.value && !p.canInsert[c]) c += dc; if (c >= 0 && c < nC.value) { skipBlur = true; startNew(k, c); setTimeout(() => (skipBlur = false), 60) } }
+    else box.value?.focus()
+    return true
+  }
   setCell(e.r, e.c, parsed.value)
   if (dr || dc) selectCell(Math.min(props.rs.n - 1, Math.max(0, e.r + dr)), Math.min(nC.value - 1, Math.max(0, e.c + dc)))
   box.value?.focus()
   return true
 }
 function cancelEdit() { editor.value = null; box.value?.focus() }
-function onBlur() { if (editor.value && !commit()) cancelEdit() } // al salir con el mouse: se confirma, o se descarta si no es válido
+let skipBlur = false // al pasar de una celda a la siguiente, el input anterior se desmonta y dispara un blur que no debe confirmar la celda nueva
+function onBlur() { if (!skipBlur && editor.value && !commit()) cancelEdit() } // al salir con el mouse: se confirma, o se descarta si no es válido
 
 function setNull(r: number, c: number) {
   if (!plan.value?.canEdit[c] || !plan.value.nullable[c]) return notify('Esta columna no admite NULL.')
@@ -342,7 +386,7 @@ function markRemoved(R: number[], on: boolean) {
   for (const r of R) { if (on && !gone.value.has(r)) n.add(r); else n.delete(r) }
   removed.value = n
 }
-function discard() { pending.value = new Map(); removed.value = new Set(); editor.value = null }
+function discard() { pending.value = new Map(); removed.value = new Set(); added.value = []; editor.value = null }
 
 function openReview() {
   const p = plan.value
@@ -357,7 +401,8 @@ function openReview() {
   const keyOf = (r: number) => p.keyIdx.map(i => props.rs.rows.get(r, i))
   const updates = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([r, sets]) => ({ key: keyOf(r), set: sets.sort((a, b) => a.c - b.c).map(s => ({ col: s.col, value: s.value })) }))
   const deletes = [...removed.value].sort((a, b) => a - b).map(keyOf)
-  review.value = { script: buildScript(p.tableRef, p.keys, updates, deletes), updates: updates.length, deletes: deletes.length, error: '', busy: false }
+  const inserts = added.value.map(row => ({ cols: row.map((v, c) => ({ col: { name: props.rs.columns[c], type: props.rs.types[c] }, value: v, c })).filter(x => x.value !== undefined).map(x => ({ col: x.col, value: x.value })) }))
+  review.value = { script: buildScript(p.tableRef, p.keys, updates, deletes, inserts), updates: updates.length, deletes: deletes.length, inserts: inserts.length, error: '', busy: false }
 }
 
 async function applyReview() {
@@ -376,10 +421,18 @@ async function applyReview() {
   for (const [k, v] of pending.value) { const r = Number(k.split(':')[0]); if (!removed.value.has(r)) d.set(k, v) }
   done.value = d
   gone.value = new Set([...gone.value, ...removed.value])
-  const u = rv.updates, x = rv.deletes
-  pending.value = new Map(); removed.value = new Set(); review.value = null
-  notify(`Cambios aplicados: ${u} ${u === 1 ? 'fila actualizada' : 'filas actualizadas'}${x ? `, ${x} ${x === 1 ? 'eliminada' : 'eliminadas'}` : ''}.`)
+  inserted.value = [...inserted.value, ...added.value]
+  const u = rv.updates, x = rv.deletes, n = rv.inserts
+  pending.value = new Map(); removed.value = new Set(); added.value = []; review.value = null
+  const parts = [n ? `${n} ${n === 1 ? 'fila nueva' : 'filas nuevas'}` : '', u ? `${u} ${u === 1 ? 'fila actualizada' : 'filas actualizadas'}` : '', x ? `${x} ${x === 1 ? 'eliminada' : 'eliminadas'}` : ''].filter(Boolean)
+  notify(`Cambios aplicados: ${parts.join(', ')}.`)
 }
+
+function ctxNew(e: MouseEvent, k: number, c: number) {
+  box.value?.focus()
+  menu.value = { x: e.clientX, y: e.clientY, row: -1 - k, col: c, mode: 'cell' }
+}
+const ph = (c: number) => (plan.value?.auto[c] ? '(automático)' : '(por defecto)')
 
 function toggleEdit() { editing.value = !editing.value; editor.value = null; box.value?.focus() }
 
@@ -502,6 +555,16 @@ onUnmounted(() => window.removeEventListener('mousedown', closeMenu))
 const items = computed<MenuItem[]>(() => {
   const m = menu.value
   if (!m) return []
+  if (m.row < 0) { // celda de una fila nueva
+    const k = -1 - m.row
+    return [
+      { label: 'Editar celda', disabled: !plan.value?.canInsert[m.col], action: () => startNew(k, m.col) },
+      { label: 'Usar el valor por defecto', disabled: !plan.value?.canInsert[m.col], action: () => setNew(k, m.col, undefined) },
+      { label: 'Poner NULL', disabled: !plan.value?.canInsert[m.col] || !plan.value.nullable[m.col], action: () => setNew(k, m.col, null) },
+      { sep: true },
+      { label: 'Quitar la fila nueva', action: () => removeNew(k) },
+    ]
+  }
   const has = ranges.value.length > 0
   const oneRow = selRC().R.length === 1
   const out: MenuItem[] = []
@@ -711,6 +774,38 @@ function fit(i: number) {
         </div>
       </div>
     </div>
+    <div v-if="added.length || inserted.length" class="newrows" :style="{ width }">
+      <div v-for="(row, i) in inserted" :key="'i' + i" class="nr done">
+        <div class="rn" :style="{ width: RN + 'px' }" title="Fila insertada">✓</div>
+        <div v-for="(v, j) in row" :key="j" :style="{ width: ws[j] + 'px' }" :class="{ null: v === null || v === undefined }">{{ v === undefined ? ph(j) : show(v, j) }}</div>
+      </div>
+      <div v-for="(row, k) in added" :key="'n' + k" class="nr">
+        <div class="rn" :style="{ width: RN + 'px' }" title="Fila nueva sin aplicar">＋</div>
+        <div
+          v-for="(v, j) in row"
+          :key="j"
+          :class="{ ph: v === undefined, chg: v !== undefined, ed: plan?.canInsert[j], ro: !plan?.canInsert[j], null: v === null }"
+          :style="{ width: ws[j] + 'px' }"
+          @mousedown.prevent
+          @click="startNew(k, j)"
+          @contextmenu.prevent="ctxNew($event, k, j)"
+        >
+          <input
+            v-if="editor && editor.r === -1 - k && editor.c === j"
+            ref="editorInput"
+            v-model="editor.text"
+            class="cellinput"
+            @mousedown.stop
+            @keydown.enter.prevent.stop="commit(0, 0)"
+            @keydown.tab.prevent.stop="commit(0, $event.shiftKey ? -1 : 1)"
+            @keydown.esc.prevent.stop="cancelEdit"
+            @keydown.stop
+            @blur="onBlur"
+          />
+          <template v-else>{{ v === undefined ? ph(j) : show(v, j) }}</template>
+        </div>
+      </div>
+    </div>
   </div>
   <div v-if="stats || plan || why" class="stats">
     <span v-if="stats" class="st">
@@ -725,11 +820,12 @@ function fit(i: number) {
         <button class="sm primary" @click="openReview">Revisar y aplicar…</button>
         <button class="sm" @click="discard">Descartar</button>
       </template>
+      <button v-if="editing && plan.canInsert.some(Boolean)" class="sm" title="Agrega una fila nueva al final: las columnas que dejes sin llenar usan su valor por defecto o IDENTITY" @click="addRow">＋ Nueva fila</button>
       <button :class="['sm', { on: editing }]" :disabled="editing && changes > 0" :title="editing ? (changes ? 'Aplica o descarta los cambios pendientes primero' : 'Volver a solo lectura') : `Editar celdas de ${plan.label}: doble clic o F2; los cambios se aplican juntos al final`" @click="toggleEdit">✎ {{ editing ? 'Terminar edición' : 'Editar datos' }}</button>
     </template>
     <span v-else-if="why" class="ro" :title="why">🔒 Solo lectura</span>
   </div>
-  <EditReview v-if="review" :script="review.script" :updates="review.updates" :deletes="review.deletes" :error="review.error" :busy="review.busy" :where="plan?.label ?? ''" @apply="applyReview" @cancel="review = null" />
+  <EditReview v-if="review" :script="review.script" :updates="review.updates" :deletes="review.deletes" :inserts="review.inserts" :error="review.error" :busy="review.busy" :where="plan?.label ?? ''" @apply="applyReview" @cancel="review = null" />
   <ValueViewer v-if="viewer" :title="viewer.title" :value="viewer.value" :kind="viewer.kind" @close="viewer = null" @notify="notify" />
   </div>
 </template>
@@ -746,6 +842,14 @@ function fit(i: number) {
 .ro { cursor: help; }
 .ed { cursor: cell; }
 .chg { background: #5c4a14 !important; color: #fff; }
+.newrows { position: relative; }
+.nr { display: flex; height: 24px; }
+.nr > div { padding: 0 8px; box-sizing: border-box; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.nr > .rn { color: #7ee2a8; text-align: center; }
+.nr.done > div:not(.rn) { color: var(--muted); }
+.nr .ph { color: var(--muted); font-style: italic; }
+.nr .ro { background: #ffffff08; cursor: not-allowed; }
+.nr .chg { font-style: normal; }
 .del > div:not(.rn) { text-decoration: line-through; opacity: 0.45; }
 .cellinput { width: 100%; height: 22px; margin: 0; padding: 0 4px; box-sizing: border-box; font: inherit; border: 1px solid var(--accent); border-radius: 3px; background: var(--bg); color: var(--text); user-select: text; }
 .head { display: flex; position: sticky; top: 0; z-index: 3; background: var(--panel2); font-weight: 600; }

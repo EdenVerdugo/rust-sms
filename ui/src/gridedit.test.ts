@@ -55,4 +55,17 @@ const compuesta = buildScript('[t]', [{ name: 'A', type: 'int' }, { name: 'B', t
 assert.match(compuesta, /WHERE \[A\] = 1 AND \[B\] = N'50% off'/)
 assert.match(compuesta, /\(A = 1, B = 50%% off\)/) // % escapado dentro del RAISERROR
 
+// filas nuevas: solo las columnas con valor; sin ninguna, DEFAULT VALUES; van después de los UPDATE y los DELETE
+const ins = buildScript('[dbo].[T]', keys, [{ key: [1], set: [{ col: name, value: 'x' }] }], [[2]], [
+  { cols: [{ col: name, value: "O'Hara" }, { col: activo, value: false }] },
+  { cols: [] },
+])
+assert.match(ins, /INSERT INTO \[dbo\]\.\[T\] \(\[Nombre\], \[Activo\]\) VALUES \(N'O''Hara', 0\); SET @n = @@ROWCOUNT;/)
+assert.match(ins, /INSERT INTO \[dbo\]\.\[T\] DEFAULT VALUES; SET @n = @@ROWCOUNT;/)
+assert.ok(ins.indexOf('UPDATE ') < ins.indexOf('DELETE FROM') && ins.indexOf('DELETE FROM') < ins.indexOf('INSERT INTO'))
+assert.equal(ins.match(/IF @n <> 1 BEGIN ROLLBACK TRAN;/g)!.length, 4) // DELETE, UPDATE y dos INSERT
+assert.match(ins, /RAISERROR\(N'El INSERT afectó %d filas en vez de 1/)
+// sin inserts el script es el de siempre
+assert.ok(!buildScript('[t]', keys, [], [[1]]).includes('INSERT'))
+
 console.log('gridedit: ok')

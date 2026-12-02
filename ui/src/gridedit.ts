@@ -67,6 +67,8 @@ export function literal(v: Value, category: string): string {
 
 export interface Col { name: string; type: string } // type = categoría
 export interface RowUpdate { key: Value[]; set: { col: Col; value: Value }[] }
+/** Fila nueva: solo las columnas con valor; sin ninguna va con DEFAULT VALUES (el servidor pone los valores por defecto). */
+export interface RowInsert { cols: { col: Col; value: Value }[] }
 
 const where = (keys: Col[], key: Value[]) => keys.map((k, i) => `${q(k.name)} = ${literal(key[i], k.type)}`).join(' AND ')
 const keyText = (keys: Col[], key: Value[]) => keys.map((k, i) => `${k.name} = ${key[i]}`).join(', ')
@@ -76,7 +78,7 @@ const esc = (t: string) => t.replace(/'/g, "''").replace(/%/g, '%%') // dentro d
  * Script que aplica los cambios en una sola transacción: cada UPDATE o DELETE debe afectar exactamente una fila; si no,
  * ROLLBACK y error, sin dejar nada a medias. Cada sentencia lleva su propia llave en el WHERE.
  */
-export function buildScript(table: string, keys: Col[], updates: RowUpdate[], deletes: Value[][]): string {
+export function buildScript(table: string, keys: Col[], updates: RowUpdate[], deletes: Value[][], inserts: RowInsert[] = []): string {
   const out: string[] = ['SET XACT_ABORT ON;', 'DECLARE @n int;', 'BEGIN TRAN;']
   // RAISERROR (y no THROW) para que funcione también en SQL Server 2008; %d recibe las filas afectadas
   const check = (what: string, key: Value[]) =>
@@ -88,6 +90,12 @@ export function buildScript(table: string, keys: Col[], updates: RowUpdate[], de
   for (const k of deletes) {
     out.push(`DELETE FROM ${table} WHERE ${where(keys, k)}; SET @n = @@ROWCOUNT;`)
     out.push(check('El DELETE', k))
+  }
+  for (const ins of inserts) {
+    out.push(ins.cols.length
+      ? `INSERT INTO ${table} (${ins.cols.map(c => q(c.col.name)).join(', ')}) VALUES (${ins.cols.map(c => literal(c.value, c.col.type)).join(', ')}); SET @n = @@ROWCOUNT;`
+      : `INSERT INTO ${table} DEFAULT VALUES; SET @n = @@ROWCOUNT;`)
+    out.push(`IF @n <> 1 BEGIN ROLLBACK TRAN; RAISERROR(N'El INSERT afectó %d filas en vez de 1: se revirtió todo.', 16, 1, @n); RETURN; END`)
   }
   out.push('COMMIT TRAN;')
   return out.join('\n')

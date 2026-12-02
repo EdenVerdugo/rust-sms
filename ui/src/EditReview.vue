@@ -2,7 +2,7 @@
 // Revisión de los cambios editados en la grilla: el script que se va a ejecutar, en una transacción, antes de aplicarlo.
 import { onMounted, onUnmounted } from 'vue'
 
-const props = defineProps<{ script: string; updates: number; deletes: number; error: string; busy: boolean; where: string }>()
+const props = defineProps<{ script: string; updates: number; deletes: number; inserts: number; error: string; busy: boolean; where: string }>()
 const emit = defineEmits<{ apply: []; cancel: [] }>()
 
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && !props.busy && emit('cancel')
@@ -15,6 +15,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
     <div class="dlg" role="dialog" aria-label="Aplicar cambios">
       <h2>Aplicar cambios</h2>
       <p class="sum">
+        <b v-if="inserts" class="ins">{{ inserts }} {{ inserts === 1 ? 'fila nueva' : 'filas nuevas' }}</b>
         <b v-if="updates">{{ updates }} {{ updates === 1 ? 'fila actualizada' : 'filas actualizadas' }}</b>
         <b v-if="deletes" class="del">{{ deletes }} {{ deletes === 1 ? 'fila eliminada' : 'filas eliminadas' }}</b>
         · en {{ where }}
@@ -37,6 +38,7 @@ h2 { margin: 0 0 8px; font-size: 16px; }
 .sum { margin: 0 0 4px; }
 .sum b { margin-right: 10px; }
 .sum .del { color: var(--danger); }
+.sum .ins { color: #7ee2a8; }
 .note { margin: 0 0 10px; color: var(--muted); line-height: 1.45; }
 pre { flex: 1; min-height: 80px; margin: 0; padding: 10px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font: 12px/1.5 Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
 .err { margin-top: 10px; padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
