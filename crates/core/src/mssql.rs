@@ -1,7 +1,7 @@
 use crate::{ConnConfig, Driver, Error, Event, Outcome, Result, Value};
 use futures_util::TryStreamExt;
 use std::time::{Duration, Instant};
-use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem};
+use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem, SqlBrowser};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
@@ -10,8 +10,13 @@ pub struct Mssql(Client<Compat<TcpStream>>);
 impl Driver for Mssql {
     async fn connect(cfg: &ConnConfig) -> Result<Self> {
         let mut c = Config::new();
-        c.host(&cfg.host);
-        c.port(cfg.port);
+        // "servidor\instancia": instancia con nombre; el puerto lo da el servicio SQL Browser (UDP 1434) y el configurado se ignora
+        let (host, instance) = split_instance(&cfg.host);
+        c.host(host);
+        match instance {
+            Some(i) => c.instance_name(i),
+            None => c.port(cfg.port),
+        }
         c.authentication(AuthMethod::sql_server(&cfg.user, &cfg.password));
         if let Some(db) = &cfg.database {
             c.database(db);
@@ -24,7 +29,19 @@ impl Driver for Mssql {
             c.encryption(tiberius::EncryptionLevel::NotSupported);
         }
         // sin timeout, un host inalcanzable bloquea ~20 s en Windows
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(c.get_addr()))
+        let connect = async {
+            match instance {
+                Some(i) => TcpStream::connect_named(&c).await.map_err(|e| {
+                    let why = match e {
+                        tiberius::error::Error::Io { message, .. } => message,
+                        other => other.to_string(),
+                    };
+                    std::io::Error::other(format!("No se pudo resolver la instancia «{i}» en «{host}» con SQL Browser (UDP 1434): {why}. Revisa que el servicio SQL Server Browser esté en ejecución y que el nombre de la instancia sea correcto; si no, usa servidor y puerto."))
+                }),
+                None => TcpStream::connect(c.get_addr()).await,
+            }
+        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "tiempo de conexión agotado"))??;
         tcp.set_nodelay(true)?;
@@ -160,5 +177,29 @@ fn kind(t: tiberius::ColumnType) -> &'static str {
         BigVarBin | BigBinary | Image | Udt => "binary",
         Xml => "xml",
         _ => "string",
+    }
+}
+
+/// "localhost\SQLEXPRESS" → ("localhost", Some("SQLEXPRESS")); "." y "(local)" son el equipo local, como en SSMS.
+pub fn split_instance(server: &str) -> (&str, Option<&str>) {
+    let (host, inst) = match server.split_once('\\') {
+        Some((h, i)) if !i.trim().is_empty() => (h.trim(), Some(i.trim())),
+        _ => (server.trim(), None),
+    };
+    let host = if host == "." || host.eq_ignore_ascii_case("(local)") { "localhost" } else { host };
+    (host, inst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_instance;
+
+    #[test]
+    fn instancia_con_nombre() {
+        assert_eq!(split_instance("localhost\\SQLEXPRESS"), ("localhost", Some("SQLEXPRESS")));
+        assert_eq!(split_instance(".\\SQL2022"), ("localhost", Some("SQL2022")));
+        assert_eq!(split_instance("(local)\\X"), ("localhost", Some("X")));
+        assert_eq!(split_instance("10.0.0.5"), ("10.0.0.5", None));
+        assert_eq!(split_instance("srv\\"), ("srv\\", None)); // sin nombre de instancia: se deja tal cual
     }
 }

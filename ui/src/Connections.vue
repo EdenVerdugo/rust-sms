@@ -8,6 +8,7 @@ const profiles = ref<Profile[]>([])
 const last = ref<string | null>(null)
 const sel = ref<string | null>(null) // id seleccionado; null = perfil nuevo
 const form = ref<Profile>(blank())
+const named = computed(() => form.value.host.includes('\\')) // servidor\instancia: el puerto lo resuelve SQL Browser
 const password = ref('')
 const busy = ref(false)
 const err = ref('')
@@ -113,8 +114,8 @@ onMounted(() => refresh())
         <h2>{{ isNew ? 'Nueva conexión' : 'Editar conexión' }}</h2>
         <label>Nombre <input v-model="form.name" placeholder="Ej. Local Docker" /></label>
         <div class="row">
-          <label class="grow">Servidor <input v-model="form.host" /></label>
-          <label class="port">Puerto <input v-model.number="form.port" type="number" /></label>
+          <label class="grow">Servidor <input v-model="form.host" placeholder="servidor  ·  servidor\instancia" title="Para una instancia con nombre escribe servidor\instancia (por ejemplo localhost\SQLEXPRESS): el puerto lo resuelve el servicio SQL Browser" /></label>
+          <label class="port">Puerto <input v-model.number="form.port" type="number" :disabled="named" :placeholder="named ? 'auto' : ''" :title="named ? 'Con una instancia con nombre el puerto lo da SQL Browser' : ''" /></label>
         </div>
         <div class="row">
           <label class="grow">Usuario <input v-model="form.user" autocomplete="off" /></label>

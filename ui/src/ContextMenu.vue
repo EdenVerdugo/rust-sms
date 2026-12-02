@@ -12,6 +12,7 @@ const open = ref(-1)
 const flip = ref(false)
 const shift = ref({ left: props.x ?? 0, top: props.y ?? 0 })
 const root = props.x !== undefined
+const subTop = ref(-5) // desplazamiento vertical de un submenú para que no se salga por abajo ni por arriba
 
 onMounted(async () => {
   await nextTick()
@@ -22,7 +23,10 @@ onMounted(async () => {
       left: Math.max(4, Math.min(props.x!, window.innerWidth - r.width - 4)),
       top: Math.max(4, Math.min(props.y!, window.innerHeight - r.height - 4)),
     }
-  } else if (r.right > window.innerWidth - 4) flip.value = true
+  } else {
+    if (r.right > window.innerWidth - 4) flip.value = true
+    if (r.bottom > window.innerHeight - 4) subTop.value = Math.max(-5 - r.top + 4, -5 + window.innerHeight - 4 - r.bottom) // sube lo necesario, sin pasarse del borde superior
+  }
 })
 
 function pick(it: MenuItem) {
@@ -36,7 +40,7 @@ function pick(it: MenuItem) {
   <div
     ref="el"
     :class="['menu', { sub: !root, flip }]"
-    :style="root ? { left: shift.left + 'px', top: shift.top + 'px' } : undefined"
+    :style="root ? { left: shift.left + 'px', top: shift.top + 'px' } : { top: subTop + 'px' }"
     @mousedown.stop
     @contextmenu.prevent.stop
   >

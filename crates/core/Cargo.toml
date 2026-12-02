@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "winauth", "rust_decimal", "chrono"] }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "native-tls", "winauth", "rust_decimal", "chrono", "sql-browser-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 thiserror = "2"

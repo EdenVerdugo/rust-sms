@@ -9,6 +9,7 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 ### Conexión
 
 - **Perfiles guardados:** el último usado queda preseleccionado y la contraseña es opcional y se guarda en el almacén seguro del sistema (Credential Manager en Windows), nunca en un archivo.
+- **Instancias con nombre:** en **Servidor** se puede escribir `servidor\instancia` (por ejemplo `localhost\SQLEXPRESS` o `.\SQL2022`); el puerto lo resuelve el servicio SQL Server Browser (UDP 1434), como hace SSMS, y el campo Puerto se ignora. Si la instancia no usa el puerto 1433 y no hay Browser, escribe el puerto real (se ve en el ERRORLOG: `xp_readerrorlog 0, 1, N'listening on'`).
 - **TLS y servidores antiguos:** autenticación SQL con TLS. SQL Server 2008 y anteriores solo hablan TLS 1.0, que Windows moderno rechaza; para ellos, el perfil tiene la casilla **Cifrar la conexión (TLS)**, que al desmarcarla conecta sin cifrado (la contraseña viaja casi sin protección: solo en redes de confianza).
 - **Resiliencia:** keepalive, tiempo de espera al conectar y un reintento automático, en la misma base, si una conexión inactiva fue cortada por la red.
 
