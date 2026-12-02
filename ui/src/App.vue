@@ -71,6 +71,7 @@ async function clearHistory() {
 
 // actualizaciones: al arrancar se consulta GitHub Releases; si hay versión nueva aparece un botón en la barra superior
 const updating = ref(false)
+const updText = ref('')
 async function installUpdate() {
   const u = update.value
   if (!u || updating.value) return
@@ -82,12 +83,18 @@ Se descargará, se cerrará la app para instalarla y se volverá a abrir. Las pe
   ])
   if (r !== 'si') return
   updating.value = true
+  updText.value = 'Descargando…'
   try {
     await flushSession()
-    await u.downloadAndInstall() // en Windows cierra la app y el instalador la reabre
+    let total = 0, got = 0
+    await u.downloadAndInstall(ev => {
+      if (ev.event === 'Started') total = ev.data.contentLength ?? 0
+      else if (ev.event === 'Progress') { got += ev.data.chunkLength; updText.value = total ? `Descargando… ${Math.round((got / total) * 100)} %` : `Descargando… ${(got / 1048576).toFixed(1)} MB` }
+      else if (ev.event === 'Finished') updText.value = 'Instalando… la app se cerrará'
+    }) // en Windows el instalador cierra la app y la vuelve a abrir
   } catch (e) {
     updating.value = false
-    flash(`No se pudo actualizar: ${e}`)
+    await ask('No se pudo actualizar', String(e), [{ label: 'Cerrar', value: 'ok', primary: true }])
   }
 }
 
@@ -723,7 +730,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <MenuBar :menus="menus" />
       <div v-if="profile" class="pill"><i class="dot" />{{ profile.name }} <small>{{ profile.host }},{{ profile.port }}</small></div>
       <span class="sp" />
-      <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? 'Actualizando…' : `⬆ Actualizar a ${update.version}` }}</button>
+      <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? updText : `⬆ Actualizar a ${update.version}` }}</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
