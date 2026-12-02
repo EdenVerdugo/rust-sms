@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from 'vue'
 import { fileAssociation } from './files'
+import { getVersion } from '@tauri-apps/api/app'
 import { resetSettings, settings } from './settings'
+import { checkNow } from './updates'
 
 const emit = defineEmits<{ close: [] }>()
 
@@ -22,8 +24,22 @@ async function assoc(action: 'register' | 'remove') {
   try { registered.value = await fileAssociation(action) } catch (e) { assocMsg.value = String(e) }
 }
 
+// actualizaciones: si hay una versión nueva, aparece el botón de actualizar en la barra superior
+const version = ref('')
+const upMsg = ref('')
+const upBusy = ref(false)
+async function searchUpdate() {
+  upBusy.value = true
+  upMsg.value = ''
+  try {
+    const u = await checkNow()
+    upMsg.value = u ? `Hay una versión nueva (${u.version}). Usa el botón «Actualizar» de la barra superior.` : `Estás en la última versión (${version.value}).`
+  } catch (e) { upMsg.value = `No se pudo buscar: ${e}` } finally { upBusy.value = false }
+}
+
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
 onMounted(() => {
+  getVersion().then(v => (version.value = v)).catch(() => { /* fuera de Tauri */ })
   fileAssociation('status').then(v => (registered.value = v)).catch(() => (assocAvailable.value = false))
   window.addEventListener('keydown', esc)
 })
@@ -67,6 +83,16 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
           haz clic derecho en un .sql → Abrir con → Elegir otra aplicación → rust-sms → Siempre. Si mueves el ejecutable, vuelve a registrar.
         </small>
         <small v-if="assocMsg" class="bad">{{ assocMsg }}</small>
+      </section>
+
+      <section>
+        <h3>Actualizaciones</h3>
+        <div class="row">
+          <span>Versión {{ version || '—' }}</span>
+          <button :disabled="upBusy" @click="searchUpdate">{{ upBusy ? 'Buscando…' : 'Buscar actualizaciones' }}</button>
+        </div>
+        <small v-if="upMsg">{{ upMsg }}</small>
+        <small>Al abrir la app se busca sola una vez.</small>
       </section>
 
       <footer>

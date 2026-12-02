@@ -141,4 +141,6 @@ Un tag `v*` dispara `.github/workflows/release.yml`: compila el instalador NSIS,
 
 Una sola vez: `npx tauri signer generate -w ~/.tauri/rust-sms.key`, poner la clave pública en `plugins.updater.pubkey` de `src-tauri/tauri.conf.json` y la privada y su contraseña en los secrets del repo `TAURI_SIGNING_PRIVATE_KEY` y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-Cada versión: subir `version` en `src-tauri/tauri.conf.json` y `src-tauri/Cargo.toml`, commit, `git tag v0.2.0` y `git push --tags`.
+Cada versión: subir `version` en `src-tauri/tauri.conf.json` y `src-tauri/Cargo.toml`, commit, `git tag v<versión>` y `git push --tags`. Las versiones siguen **AAAA.MMDD.N** (año, mes y día sin cero inicial, y N = publicación del día): `2026.1202.1` es la primera del 2 de diciembre de 2026 y `2026.105.2` la segunda del 5 de enero de 2027. Es semver válido (el actualizador lo exige) y ordena bien.
+
+En **Opciones → Actualizaciones** hay un botón para buscar a mano; además se busca sola al abrir la app.

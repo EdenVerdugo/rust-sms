@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
-import { check, type Update } from '@tauri-apps/plugin-updater'
+import { checkNow, update } from './updates'
 import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
@@ -44,7 +44,6 @@ const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const showOptions = ref(false)
 
 // actualizaciones: al arrancar se consulta GitHub Releases; si hay versión nueva aparece un botón en la barra superior
-const update = ref<Update | null>(null)
 const updating = ref(false)
 async function installUpdate() {
   const u = update.value
@@ -530,7 +529,7 @@ onMounted(() => {
   restoreSession().then(async () => {
     try { for (const f of await startupFiles()) await openPath(f) } catch { /* sin archivos */ }
     appReady().catch(() => { /* fuera de Tauri */ })
-    check().then(u => { update.value = u }).catch(() => { /* sin red, sin releases o fuera de Tauri */ })
+    checkNow().catch(() => { /* sin red, sin releases o fuera de Tauri */ })
   })
 })
 onUnmounted(() => {

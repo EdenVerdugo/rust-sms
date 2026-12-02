@@ -322,7 +322,7 @@ watch(() => props.connected, c => c && load(), { immediate: true })
     </div>
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->
-    <div v-if="drag" class="ghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>
+    <div v-if="drag" class="dragghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>
   </div>
 </template>
 
@@ -335,7 +335,7 @@ watch(() => props.connected, c => c && load(), { immediate: true })
 .search { flex: none; padding: 8px; border-bottom: 1px solid var(--border); }
 .filter { display: block; width: 100%; }
 .list { flex: 1; min-height: 0; overflow: auto; user-select: none; }
-.ghost { position: fixed; z-index: 90; max-width: 360px; padding: 2px 8px; overflow: hidden; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent-bg); font: 12px Consolas, monospace; white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
+.dragghost { position: fixed; z-index: 90; max-width: 360px; padding: 2px 8px; overflow: hidden; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent-bg); font: 12px Consolas, monospace; white-space: nowrap; text-overflow: ellipsis; pointer-events: none; }
 .spacer { position: relative; min-width: 100%; }
 .node { position: absolute; left: 0; right: 0; height: 22px; line-height: 22px; cursor: pointer; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .node:hover { background: var(--hover); }
