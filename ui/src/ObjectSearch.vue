@@ -26,20 +26,26 @@ const sel = ref<Hit | null>(null)
 const input = ref<HTMLInputElement>()
 const box = ref<HTMLElement>()
 
-const toggle = (k: Kind) => { kinds.value = kinds.value.includes(k) ? kinds.value.filter(x => x !== k) : [...kinds.value, k] }
+// cambiar los tipos o la base vuelve a buscar sola si ya hay texto
+const toggle = (k: Kind) => { kinds.value = kinds.value.includes(k) ? kinds.value.filter(x => x !== k) : [...kinds.value, k]; if (text.value.trim()) void search() }
 const truncated = computed(() => hits.value.length >= LIMIT)
 
+let searchSeq = 0 // si se cambia un filtro mientras busca, solo vale la última búsqueda
 async function search() {
+  const my = ++searchSeq
   const sql = searchSql(sdb.value, text.value, kinds.value)
   if (!sql) return
   busy.value = true; err.value = ''; sel.value = null
   try {
     const [rs] = await execute(TAB, sql)
+    if (my !== searchSeq) return
     hits.value = (rs?.rows ?? []).map(toHit)
     searched.value = text.value.trim()
     sel.value = hits.value[0] ?? null
-  } catch (e) { err.value = String(e); hits.value = [] } finally { busy.value = false }
+  } catch (e) { if (my === searchSeq) { err.value = String(e); hits.value = [] } } finally { if (my === searchSeq) busy.value = false }
 }
+
+watch(sdb, () => { if (text.value.trim()) void search() })
 
 const shownName = (h: Hit) => (h.match === 'Column' ? h.detail ?? h.name : h.name)
 const owner = (h: Hit) => (h.match === 'Column' ? `${h.schema}.${h.name}` : h.schema)

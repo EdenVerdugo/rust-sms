@@ -6,13 +6,13 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { checkNow, update } from './updates'
 import History from './History.vue'
+import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import { isPlanXml } from './plan'
 import { addEntry, type Entry } from './history'
 import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
-import ContextMenu from './ContextMenu.vue'
 import Explorer from './Explorer.vue'
 import ExportQuery from './ExportQuery.vue'
 import Grid from './Grid.vue'
@@ -591,7 +591,6 @@ onMounted(() => {
   // al cerrar la ventana se guarda la sesión antes de salir
   getCurrentWindow().onCloseRequested(() => flushSession()).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
   window.addEventListener('focus', onFocus)
-  window.addEventListener('mousedown', closeRecent)
   // archivos de Windows soltados sobre la ventana
   getCurrentWebview().onDragDropEvent(e => {
     const p = e.payload
@@ -614,7 +613,6 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('focus', onFocus)
-  window.removeEventListener('mousedown', closeRecent)
 })
 
 const onFocus = () => { void checkFiles() } // al volver a la app se revisa si algún archivo abierto cambió en disco
@@ -622,12 +620,6 @@ const isTextPath = (p: string) => /.(sql|txt)$/i.test(p)
 
 // ---------- menú Recientes, soltar archivos y arrastrar desde el explorador ----------
 
-const recentMenu = ref<{ x: number; y: number } | null>(null)
-const closeRecent = () => (recentMenu.value = null)
-function toggleRecent(e: MouseEvent) {
-  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  recentMenu.value = { x: r.left, y: r.bottom + 2 }
-}
 const recentItems = computed<MenuItem[]>(() =>
   recent.value.length
     ? [
@@ -637,6 +629,52 @@ const recentItems = computed<MenuItem[]>(() =>
       ]
     : [{ label: 'No hay archivos recientes', disabled: true }],
 )
+
+// barra de menú general: lo que tiene que ver con archivos y con la aplicación; la barra de la pestaña queda para lo que se hace con la consulta
+const menus = computed(() => {
+  const t = cur.value
+  const sqlOk = !!t && t.lang === 'sql' && connected.value
+  const idle = sqlOk && !t.running
+  return [
+    {
+      label: 'Archivo',
+      items: [
+        { label: 'Nueva consulta', hint: 'Ctrl+N', action: () => openTab() },
+        { label: 'Abrir…', hint: 'Ctrl+O', action: openFiles },
+        { label: 'Recientes', children: recentItems.value },
+        { sep: true },
+        { label: 'Guardar', hint: 'Ctrl+S', disabled: !t, action: () => t && saveTab(t) },
+        { label: 'Guardar como…', hint: 'Ctrl+Shift+S', disabled: !t, action: () => t && saveTab(t, true) },
+        { label: 'Cerrar pestaña', hint: 'Ctrl+W', disabled: !t, action: () => t && requestClose(t.id) },
+        { sep: true },
+        { label: 'Exportar consulta a archivo…', disabled: !idle, action: openExportQuery },
+        { sep: true },
+        { label: 'Cambiar conexión', action: switchConn },
+      ],
+    },
+    {
+      label: 'Consulta',
+      items: [
+        { label: 'Ejecutar', hint: 'F5', disabled: !idle, action: run },
+        { label: 'Cancelar', disabled: !t?.running, action: () => t && cancel(t.id) },
+        { sep: true },
+        { label: 'Plan de ejecución estimado', hint: 'Ctrl+L', disabled: !idle, action: showEstimated },
+        { label: (actualPlan.value ? '✓ ' : '') + 'Incluir plan de ejecución real', hint: 'Ctrl+M', action: () => (actualPlan.value = !actualPlan.value) },
+        { sep: true },
+        { label: 'Historial de consultas…', action: () => (showHistory.value = true) },
+      ],
+    },
+    {
+      label: 'Ver',
+      items: [
+        { label: collapsed.value ? 'Mostrar el explorador de objetos' : 'Ocultar el explorador de objetos', action: () => setCollapsed(!collapsed.value) },
+        { label: resCollapsed.value ? 'Mostrar el panel de resultados' : 'Ocultar el panel de resultados', action: () => setResCollapsed(!resCollapsed.value) },
+        { sep: true },
+        { label: 'Opciones…', action: () => (showOptions.value = true) },
+      ],
+    },
+  ] as { label: string; items: MenuItem[] }[]
+})
 
 const dropHint = ref(false)
 
@@ -660,7 +698,6 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape' && recentMenu.value) { recentMenu.value = null; return }
   if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
@@ -683,6 +720,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <header class="top">
       <span class="logo">SQL</span><b>rust-sms</b>
+      <MenuBar :menus="menus" />
       <div v-if="profile" class="pill"><i class="dot" />{{ profile.name }} <small>{{ profile.host }},{{ profile.port }}</small></div>
       <span class="sp" />
       <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? 'Actualizando…' : `⬆ Actualizar a ${update.version}` }}</button>
@@ -692,7 +730,6 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
     <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />
-    <ContextMenu v-if="recentMenu" :x="recentMenu.x" :y="recentMenu.y" :items="recentItems" @close="closeRecent" />
     <div v-if="dropHint" class="drop"><span>Suelta aquí para abrir el archivo</span></div>
     <ConfirmDialog
       v-if="confirmState"
@@ -707,7 +744,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
         <Explorer :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @dragmove="onDragMove" @dragdrop="onDragDrop" />
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
-      <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)">»</button>
+      <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6" /><path d="M11 6l6 6-6 6" /></svg></button>
 
       <section>
         <div class="tabs">
@@ -727,12 +764,6 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
           <button :class="['ghost', { on: actualPlan }]" title="Al ejecutar, incluye el plan de ejecución real (Ctrl+M)" @click="actualPlan = !actualPlan">Plan real {{ actualPlan ? '✓' : '' }}</button>
-          <button class="ghost" title="Consultas ejecutadas anteriormente" @click="showHistory = true">Historial</button>
-          <span class="vsep" />
-          <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
-          <button class="ghost" title="Archivos recientes" @click.stop="toggleRecent">Recientes ▾</button>
-          <button class="ghost" :disabled="!cur" title="Guardar (Ctrl+S)" @click="cur && saveTab(cur)">Guardar</button>
-          <button class="ghost" :disabled="!cur" title="Guardar como… (Ctrl+Shift+S)" @click="cur && saveTab(cur, true)">Guardar como…</button>
           <span class="hint">F5 o Ctrl+Enter · ejecuta la selección, o todo si no hay</span>
         </div>
 
@@ -806,7 +837,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 aside { flex: none; overflow: hidden; background: var(--panel); }
 .split { flex: none; width: 4px; cursor: col-resize; background: var(--border); }
 .split:hover { background: var(--accent); }
-.expand { flex: none; width: 24px; padding: 0; border: 0; border-right: 1px solid var(--border); border-radius: 0; background: var(--panel); }
+.expand svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.expand { flex: none; width: 28px; padding: 0; border: 0; border-right: 1px solid var(--border); border-radius: 0; background: var(--panel); }
 section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 
 .tabs { display: flex; align-items: flex-end; gap: 2px; padding: 6px 8px 0; background: var(--panel); border-bottom: 1px solid var(--border); }

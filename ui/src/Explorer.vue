@@ -403,9 +403,15 @@ watch(() => props.connected, c => c && load(), { immediate: true })
   <div class="tree">
     <div class="bar">
       <span class="title">Explorador de objetos</span>
-      <button class="ghost" title="Buscar en objetos: nombre, columnas o dentro de las definiciones" :disabled="!roots.length" @click="searching = { db: roots.find(d => d.open)?.db ?? roots[0].db }">⌕</button>
-      <button class="ghost" title="Actualizar" @click="load">⟳</button>
-      <button class="ghost" title="Contraer panel" @click="emit('collapse')">«</button>
+      <button class="ghost ico" title="Buscar en objetos: nombre, columnas o dentro de las definiciones" aria-label="Buscar en objetos" :disabled="!roots.length" @click="searching = { db: roots.find(d => d.open)?.db ?? roots[0].db }">
+        <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5 21 21" /></svg>
+      </button>
+      <button class="ghost ico" title="Actualizar" aria-label="Actualizar" @click="load">
+        <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9" /><path d="M20 4v5h-5" /></svg>
+      </button>
+      <button class="ghost ico" title="Ocultar el explorador" aria-label="Ocultar el explorador" @click="emit('collapse')">
+        <svg viewBox="0 0 24 24"><path d="M13 6l-6 6 6 6" /><path d="M20 6l-6 6 6 6" /></svg>
+      </button>
     </div>
     <div class="search">
       <input v-model="filter" class="filter" placeholder="Filtrar (bases abiertas)…" @keydown.esc="filter = ''" />
@@ -445,6 +451,8 @@ watch(() => props.connected, c => c && load(), { immediate: true })
 .bar { flex: none; display: flex; align-items: center; gap: 2px; height: 34px; padding: 0 6px 0 10px; background: var(--panel2); border-bottom: 1px solid var(--border); }
 .title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; }
 .bar button { flex: none; padding: 2px 8px; }
+.ico { display: grid; place-items: center; width: 30px; height: 28px; padding: 0 !important; }
+.ico svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
 .search { flex: none; padding: 8px; border-bottom: 1px solid var(--border); }
 .filter { display: block; width: 100%; }
 .list { flex: 1; min-height: 0; overflow: auto; user-select: none; }
