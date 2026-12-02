@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, markRaw, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, markRaw, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -684,6 +684,7 @@ function cancelCur() {
 }
 
 // exportar la consulta (la selección o todo el editor) directo a un archivo, sin el tope de filas
+const explorer = ref<InstanceType<typeof Explorer>>()
 const exportJob = ref<{ sql: string; db: string; name: string } | null>(null)
 async function openExportQuery() {
   const t = cur.value
@@ -849,7 +850,7 @@ const menus = computed(() => {
         { label: (statsOn.value ? '✓ ' : '') + 'Incluir estadísticas de E/S y tiempo', action: () => (statsOn.value = !statsOn.value) },
         { sep: true },
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
-        { label: 'Historial de consultas…', action: () => (showHistory.value = true) },
+        { label: 'Historial de consultas…', hint: 'Ctrl+Shift+H', action: () => (showHistory.value = true) },
       ],
     },
     {
@@ -901,7 +902,11 @@ function onKey(e: KeyboardEvent) {
   else if (k === 'o' && !e.shiftKey) openFiles()
   else if (k === 'n' && !e.shiftKey) openTab()
   else if (k === 'w' && !e.shiftKey && t) requestClose(t.id)
-  else return
+  else if (k === 'h' && e.shiftKey) showHistory.value = true
+  else if (k === 'f' && e.shiftKey) {
+    if (collapsed.value) setCollapsed(false)
+    nextTick(() => explorer.value?.openSearch())
+  } else return
   e.preventDefault()
   e.stopPropagation()
 }
@@ -942,7 +947,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <Explorer :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: profile ? { profileId: profile.id, db } : null })" @compare-data="(db, table) => (dataCmp = { source: profile ? { profileId: profile.id, db } : null, table })" @dragmove="onDragMove" @dragdrop="onDragDrop" />
+        <Explorer ref="explorer" :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @export-table="(sql, db, name) => (exportJob = { sql, db, name })" @dbs="dbs = $event" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: profile ? { profileId: profile.id, db } : null })" @compare-data="(db, table) => (dataCmp = { source: profile ? { profileId: profile.id, db } : null, table })" @dragmove="onDragMove" @dragdrop="onDragDrop" />
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
       <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6" /><path d="M11 6l6 6-6 6" /></svg></button>

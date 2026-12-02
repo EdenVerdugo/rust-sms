@@ -16,6 +16,7 @@ interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string
 const props = defineProps<{ connected: boolean; connKey: string }>()
 const emit = defineEmits<{
   open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; compareData: [db: string, table: string]
+  exportTable: [sql: string, db: string, name: string]
   dragmove: [x: number, y: number] // mientras se arrastra un nombre: el editor mueve el cursor para mostrar dónde caerá
   dragdrop: [text: string, x: number, y: number]
 }>()
@@ -279,6 +280,7 @@ function menuFor(n: N): MenuItem[] {
       },
       rename,
       { label: 'Comparar datos con…', action: () => emit('compareData', n.db, `${n.schema}.${n.name}`) },
+      { label: 'Exportar a archivo…', action: () => emit('exportTable', `SELECT * FROM ${name}`, n.db, n.name!) },
       copy,
     ]
   }
@@ -417,13 +419,14 @@ onMounted(() => { sync(); ro = new ResizeObserver(sync); list.value && ro.observ
 onUnmounted(() => ro?.disconnect())
 
 watch(() => props.connected, c => c && load(), { immediate: true })
+defineExpose({ openSearch: () => roots.value.length && (searching.value = { db: roots.value.find(d => d.open)?.db ?? roots.value[0].db }) })
 </script>
 
 <template>
   <div class="tree">
     <div class="bar">
       <span class="title">Explorador de objetos</span>
-      <button class="ghost ico" title="Buscar en objetos: nombre, columnas o dentro de las definiciones" aria-label="Buscar en objetos" :disabled="!roots.length" @click="searching = { db: roots.find(d => d.open)?.db ?? roots[0].db }">
+      <button class="ghost ico" title="Buscar en objetos: nombre, columnas o dentro de las definiciones (Ctrl+Shift+F)" aria-label="Buscar en objetos" :disabled="!roots.length" @click="searching = { db: roots.find(d => d.open)?.db ?? roots[0].db }">
         <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5 21 21" /></svg>
       </button>
       <button class="ghost ico" title="Actualizar" aria-label="Actualizar" @click="load">
