@@ -386,29 +386,49 @@ async fn write_text_file(path: String, text: String, encoding: String) -> Result
     Ok(Written { encoding: used.into(), stamp: stamp(&path).ok_or("no se pudo leer la fecha del archivo")? })
 }
 
-fn session_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn data_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(s)?;
     std::fs::create_dir_all(&dir).map_err(s)?;
-    Ok(dir.join("session.json"))
+    Ok(dir.join(name))
 }
 
-/// Pestañas de la sesión anterior (JSON que arma la UI); None si todavía no hay.
-#[tauri::command]
-async fn session_load(app: AppHandle) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(session_path(&app)?) {
+/// Lee un JSON de la carpeta de datos de la app; None si todavía no existe.
+fn load_json(app: &AppHandle, name: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(data_path(app, name)?) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(s(e)),
     }
 }
 
-/// Escribe a un temporal y renombra: un corte a mitad de escritura no deja la sesión truncada.
-#[tauri::command]
-async fn session_save(app: AppHandle, json: String) -> Result<(), String> {
-    let path = session_path(&app)?;
+/// Escribe a un temporal y renombra: un corte a mitad de escritura no deja el archivo truncado.
+fn save_json(app: &AppHandle, name: &str, json: String) -> Result<(), String> {
+    let path = data_path(app, name)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(s)?;
     std::fs::rename(&tmp, &path).map_err(s)
+}
+
+/// Pestañas de la sesión anterior (JSON que arma la UI); None si todavía no hay.
+#[tauri::command]
+async fn session_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "session.json")
+}
+
+#[tauri::command]
+async fn session_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "session.json", json)
+}
+
+/// Historial de consultas (JSON que arma la UI).
+#[tauri::command]
+async fn history_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "history.json")
+}
+
+#[tauri::command]
+async fn history_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "history.json", json)
 }
 
 // ---------- abrir .sql desde el sistema ----------
@@ -519,7 +539,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, startup_files, file_association, export_to_file, app_ready
+            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

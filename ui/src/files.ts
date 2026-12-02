@@ -1,6 +1,7 @@
 // Archivos .sql y sesión (pestañas abiertas) vía los comandos de Tauri.
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { parseHistory, serializeHistory, type Entry } from './history'
 
 /** Codificaciones que maneja el backend; las de archivos existentes se conservan al guardar. */
 export type Encoding = 'utf-8' | 'utf-8-bom' | 'utf-16le' | 'utf-16be' | 'windows-1252'
@@ -61,3 +62,6 @@ export async function loadSession(): Promise<Session | null> {
   }
 }
 export const saveSession = (s: Session) => invoke<void>('session_save', { json: JSON.stringify(s) })
+
+export const loadHistory = () => invoke<string | null>('history_load').then(parseHistory).catch(() => [] as Entry[])
+export const saveHistory = (e: Entry[]) => invoke<void>('history_save', { json: serializeHistory(e) })

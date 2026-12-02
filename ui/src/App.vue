@@ -5,6 +5,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { checkNow, update } from './updates'
+import History from './History.vue'
+import { addEntry, type Entry } from './history'
 import { appReady, cancel, closeTab, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
@@ -15,7 +17,7 @@ import Grid from './Grid.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, fileStamps, loadSession, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
@@ -42,6 +44,27 @@ interface Tab {
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 
 const showOptions = ref(false)
+
+// historial de consultas ejecutadas
+const history = ref<Entry[]>([])
+const showHistory = ref(false)
+const persistHistory = () => { saveHistory(history.value).catch(() => { /* sin disco: el historial sigue en memoria */ }) }
+function openFromHistory(e: Entry) {
+  showHistory.value = false
+  openTab(e.sql, e.db || cur.value?.db || '')
+}
+function insertFromHistory(e: Entry) {
+  showHistory.value = false
+  const sel = editor.getSelection()
+  if (sel) editor.executeEdits('history', [{ range: sel, text: e.sql, forceMoveMarkers: true }])
+  editor.focus()
+}
+function removeFromHistory(e: Entry) { history.value = history.value.filter(x => x !== e); persistHistory() }
+async function clearHistory() {
+  if (await ask('Borrar el historial', 'Se borran todas las consultas guardadas. No se puede deshacer.', [{ label: 'Cancelar', value: 'no' }, { label: 'Borrar', value: 'si', danger: true }]) !== 'si') return
+  history.value = []
+  persistHistory()
+}
 
 // actualizaciones: al arrancar se consulta GitHub Releases; si hay versión nueva aparece un botón en la barra superior
 const updating = ref(false)
@@ -416,6 +439,10 @@ async function run() {
     t.running = false
     t.sets.forEach(s => s.rows.finish?.()) // libera la capacidad sobrante de los arreglos
   }
+  if (t.msg !== 'cancelado') {
+    history.value = addEntry(history.value, { sql, at: Date.now(), server: profile.value?.name ?? '', db: t.db, ms: Math.round(performance.now() - t0), rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
+    persistHistory()
+  }
   if (dropped) t.msgs.push({ text: `… ${dropped} mensajes más omitidos (límite ${MAX_MSGS}).`, warn: true })
   if (!t.sets.length && !t.err) t.view = 'msgs' // sin filas (UPDATE, PRINT…): lo útil son los mensajes
   if (truncated) t.msg += ' · truncado'
@@ -490,6 +517,7 @@ async function switchConn() {
 }
 
 onMounted(() => {
+  loadHistory().then(h => { history.value = h })
   monaco.editor.defineTheme('sms-dark', {
     base: 'vs-dark', inherit: true, rules: [],
     colors: { 'editor.background': '#1a1c20', 'editorGutter.background': '#1a1c20', 'editor.lineHighlightBackground': '#21252b' },
@@ -582,7 +610,7 @@ function onDragDrop(text: string, x: number, y: number) {
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape' && recentMenu.value) { recentMenu.value = null; return }
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || confirmState.value) return
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
   if (k === 's' && t) saveTab(t, e.shiftKey)
@@ -610,6 +638,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
+    <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
     <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />
     <ContextMenu v-if="recentMenu" :x="recentMenu.x" :y="recentMenu.y" :items="recentItems" @close="closeRecent" />
@@ -645,6 +674,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
           </select>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
+          <button class="ghost" title="Consultas ejecutadas anteriormente" @click="showHistory = true">Historial</button>
           <span class="vsep" />
           <button class="ghost" title="Abrir archivo .sql (Ctrl+O)" @click="openFiles">Abrir…</button>
           <button class="ghost" title="Archivos recientes" @click.stop="toggleRecent">Recientes ▾</button>
