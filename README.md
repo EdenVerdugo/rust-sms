@@ -14,7 +14,7 @@ Cliente de escritorio ligero para administrar y consultar **SQL Server**, hecho 
 
 ### Explorador y editor
 
-- **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas. Lista virtualizada (aguanta miles de objetos), filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y panel colapsable.
+- **Explorador de objetos:** bases, tablas, vistas, procedimientos y funciones con sus columnas, y bajo cada tabla o vista sus **índices** (con PK, único y columnas), **restricciones** (FK y CHECK) y **triggers** (doble clic abre el código del trigger). Cada carpeta muestra su conteo y se puede **filtrar por nombre** con clic derecho → Filtrar… (`6 / 144`); los filtros y lo que tienes abierto se recuerdan por conexión. El botón ⌕ (o clic derecho en una base → Buscar en objetos…) **busca por nombre, por columna o dentro del código** de vistas, procedimientos y funciones, con filtro por tipo y vista previa de la definición con las coincidencias resaltadas. Lista virtualizada (aguanta miles de objetos), filtro, arrastrar nombres al editor y abrir el código de una rutina. Ancho ajustable y panel colapsable.
 - **Script como… (clic derecho en un objeto):** en una pestaña nueva de esa base.
   - **Tablas:** `SELECT`, `INSERT`, `UPDATE` y `DELETE` con marcadores `<columna, tipo,>` como los de SSMS, y un `CREATE TABLE` completo con `IDENTITY`, valores por defecto, columnas calculadas, llave primaria, restricciones únicas, índices (con `INCLUDE` y filtro), claves foráneas y `CHECK`.
   - **Vistas, procedimientos y funciones:** `CREATE` (su definición), `ALTER`, `EXEC` o la llamada, y `DROP`. El `DROP` usa `IF OBJECT_ID(…)`, que funciona también en SQL Server 2008.

@@ -653,7 +653,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <Explorer :connected="connected" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @dragmove="onDragMove" @dragdrop="onDragDrop" />
+        <Explorer :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @dbs="dbs = $event" @collapse="setCollapsed(true)" @dragmove="onDragMove" @dragdrop="onDragDrop" />
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
       <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)">»</button>

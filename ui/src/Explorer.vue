@@ -3,14 +3,17 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { execute } from './api'
 import { getCatalog, invalidate } from './catalog'
 import ContextMenu from './ContextMenu.vue'
-import { loadTableDdl } from './ddl'
+import { loadDefinition, loadTableDdl } from './ddl'
+import ObjectSearch from './ObjectSearch.vue'
+import PromptDialog from './PromptDialog.vue'
 import type { MenuItem } from './menu'
 import { alterFromCreate, fullName, scriptCreateTable, scriptDelete, scriptDrop, scriptExec, scriptFunctionCall, scriptInsert, scriptSelect, scriptUpdate } from './scriptgen'
 
-type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col'
-interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[] }
+// sec = sección de una tabla (Índices, Restricciones, Triggers); meta = un elemento de esa sección
+type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col' | 'sec' | 'meta'
+interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[]; filter?: string; trigger?: boolean }
 
-const props = defineProps<{ connected: boolean }>()
+const props = defineProps<{ connected: boolean; connKey: string }>()
 const emit = defineEmits<{
   open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []
   dragmove: [x: number, y: number] // mientras se arrastra un nombre: el editor mueve el cursor para mostrar dónde caerá
@@ -32,13 +35,43 @@ const SRC: Record<string, [string, string]> = {
   func: ['sys.objects o', "WHERE o.type IN ('FN','IF','TF')"],
 }
 const FOLDERS: [string, Kind][] = [['Tablas', 'table'], ['Vistas', 'view'], ['Procedimientos', 'proc'], ['Funciones', 'func']]
-const TAG: Record<Kind, string> = { db: 'DB', folder: '', table: 'T', view: 'V', proc: 'P', func: 'ƒ', col: '·' }
+const TAG: Record<Kind, string> = { db: 'DB', folder: '', table: 'T', view: 'V', proc: 'P', func: 'ƒ', col: '·', sec: '', meta: '·' }
 
 const node = (p: Partial<N> & Pick<N, 'label' | 'kind' | 'db'>): N => ({ open: false, loaded: false, children: [], ...p })
 
+const str = (rs: { rows: unknown[][] } | undefined) => (rs?.rows ?? []).map(r => r.map(String))
 async function rows(sql: string) {
   const [rs] = await execute(TAB, sql)
-  return rs.rows.map(r => r.map(String))
+  return str(rs)
+}
+
+// ---------- estado del árbol por conexión: qué está abierto y los filtros de cada carpeta ----------
+// claves: "base" para una base y "base|sub" para una carpeta (sub = table, view, proc, func)
+interface Saved { open: string[]; filters: Record<string, string> }
+const stateKey = () => 'explorer:' + props.connKey
+let saved: Saved = { open: [], filters: {} }
+function readSaved(): Saved {
+  try {
+    const v = JSON.parse(localStorage.getItem(stateKey()) ?? 'null')
+    return v && Array.isArray(v.open) && v.filters ? v : { open: [], filters: {} }
+  } catch { return { open: [], filters: {} } }
+}
+const nodeKey = (n: N) => (n.kind === 'db' ? n.db : `${n.db}|${n.sub}`)
+function persist() {
+  const open: string[] = [], filters: Record<string, string> = {}
+  for (const d of roots.value) {
+    if (d.open) open.push(nodeKey(d))
+    for (const fo of d.children) {
+      if (fo.open) open.push(nodeKey(fo))
+      if (fo.filter) filters[nodeKey(fo)] = fo.filter
+    }
+  }
+  // lo guardado de bases que no se han recargado (cerradas en esta sesión) se conserva
+  const live = new Set(roots.value.map(d => d.db))
+  for (const k of saved.open) if (!live.has(k.split('|')[0])) open.push(k)
+  for (const [k, v] of Object.entries(saved.filters)) if (!live.has(k.split('|')[0])) filters[k] = v
+  saved = { open, filters }
+  try { localStorage.setItem(stateKey(), JSON.stringify(saved)) } catch { /* sin almacenamiento: no es grave */ }
 }
 
 async function load() {
@@ -48,30 +81,98 @@ async function load() {
     const names = (await rows('SELECT name FROM sys.databases ORDER BY name')).map(r => r[0])
     roots.value = names.map(name => node({ label: name, kind: 'db', db: name }))
     emit('dbs', names)
+    saved = readSaved()
+    await restore()
   } catch (e) { err.value = String(e) }
+}
+
+/** Vuelve a abrir las bases y carpetas que estaban abiertas la última vez en esta conexión. */
+async function restore() {
+  const open = new Set(saved.open)
+  for (const d of roots.value) {
+    if (!open.has(d.db)) continue
+    try {
+      await expand(d)
+      d.open = true
+      for (const fo of d.children) {
+        if (!open.has(nodeKey(fo))) continue
+        await expand(fo)
+        fo.open = true
+      }
+    } catch { /* una base que ya no se puede leer se queda cerrada */ }
+  }
+}
+
+// ---------- filtro por carpeta (clic derecho en Tablas, Vistas…) ----------
+const kids = (n: N) => {
+  const f = n.kind === 'folder' && n.filter ? n.filter.toLowerCase() : ''
+  return f ? n.children.filter(c => c.label.toLowerCase().includes(f)) : n.children
+}
+const shown = (n: N) => (n.kind === 'folder' && n.loaded ? ` (${n.filter ? kids(n).length + ' / ' : ''}${n.children.length})` : n.kind === 'sec' ? ` (${n.children.length})` : '')
+const prompt = ref<{ n: N } | null>(null)
+async function openFilter(n: N) {
+  if (!n.loaded) { try { await expand(n) } catch (e) { err.value = String(e); return } }
+  prompt.value = { n }
+}
+function setFilter(n: N, v: string) {
+  n.filter = v || undefined
+  if (v) n.open = true
+  prompt.value = null
+  persist()
+}
+
+// ---------- búsqueda en objetos ----------
+const searching = ref<{ db: string } | null>(null)
+const dbNames = computed(() => roots.value.map(d => d.db))
+
+/** Elementos de una tabla o vista: columnas, y las secciones Índices, Restricciones y Triggers cuando las tiene. Una sola ronda. */
+async function tableChildren(n: N): Promise<N[]> {
+  const { db } = n
+  const full = `${q(db)}.${q(n.schema!)}.${q(n.name!)}`
+  const oid = `OBJECT_ID(N'${lit(full)}')`
+  const sql = `
+SELECT c.name, ty.name, c.max_length, c.is_nullable FROM ${q(db)}.sys.columns c JOIN ${q(db)}.sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = ${oid} ORDER BY c.column_id;
+SELECT i.name, i.type_desc, i.is_unique, i.is_primary_key, i.is_unique_constraint,
+  STUFF((SELECT ', ' + c.name + CASE WHEN ic.is_descending_key = 1 THEN ' DESC' ELSE '' END FROM ${q(db)}.sys.index_columns ic JOIN ${q(db)}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 ORDER BY ic.key_ordinal FOR XML PATH('')), 1, 2, '')
+FROM ${q(db)}.sys.indexes i WHERE i.object_id = ${oid} AND i.type > 0 ORDER BY i.index_id;
+SELECT fk.name, rs.name + '.' + ro.name,
+  STUFF((SELECT ', ' + c.name FROM ${q(db)}.sys.foreign_key_columns fc JOIN ${q(db)}.sys.columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id WHERE fc.constraint_object_id = fk.object_id ORDER BY fc.constraint_column_id FOR XML PATH('')), 1, 2, '')
+FROM ${q(db)}.sys.foreign_keys fk JOIN ${q(db)}.sys.objects ro ON ro.object_id = fk.referenced_object_id JOIN ${q(db)}.sys.schemas rs ON rs.schema_id = ro.schema_id WHERE fk.parent_object_id = ${oid} ORDER BY fk.name;
+SELECT name, definition FROM ${q(db)}.sys.check_constraints WHERE parent_object_id = ${oid} ORDER BY name;
+SELECT name, is_disabled FROM ${q(db)}.sys.triggers WHERE parent_id = ${oid} ORDER BY name`
+  const [cols, idx, fks, chk, trg] = (await execute(TAB, sql)).map(str)
+  const out = cols.map(([c, t, len, nul]) =>
+    node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true }),
+  )
+  const meta = (label: string, name: string, extra: Partial<N> = {}) => node({ label, kind: 'meta', db, name, loaded: true, ...extra })
+  const sec = (label: string, children: N[]) => { if (children.length) out.push(node({ label, kind: 'sec', db, loaded: true, children })) }
+  const flag = (v: string) => v === 'true' || v === '1'
+  sec('Índices', idx.map(([name, type, uniq, pk, uq, colsTxt]) =>
+    meta(`${name} · ${type.toLowerCase()}${flag(pk) ? ' · PK' : flag(uq) ? ' · UQ' : flag(uniq) ? ' · único' : ''} · (${colsTxt})`, name)))
+  sec('Restricciones', [
+    ...fks.map(([name, ref, colsTxt]) => meta(`${name} · FK (${colsTxt}) → ${ref}`, name)),
+    ...chk.map(([name, def]) => meta(`${name} · CHECK ${def}`, name)),
+  ])
+  sec('Triggers', trg.map(([name, off]) => meta(`${name}${flag(off) ? ' (deshabilitado)' : ''}`, name, { schema: n.schema, trigger: true })))
+  return out
 }
 
 async function expand(n: N) {
   const { db } = n
   if (n.kind === 'db') {
-    n.children = FOLDERS.map(([label, sub]) => node({ label, kind: 'folder', sub, db }))
+    n.children = FOLDERS.map(([label, sub]) => node({ label, kind: 'folder', sub, db, filter: saved.filters[`${db}|${sub}`] }))
   } else if (n.kind === 'folder') {
     const [from, where] = SRC[n.sub!]
     const r = await rows(`SELECT s.name, o.name FROM ${q(db)}.${from} JOIN ${q(db)}.sys.schemas s ON s.schema_id = o.schema_id ${where} ORDER BY 1, 2`)
     n.children = r.map(([s, o]) => node({ label: `${s}.${o}`, kind: n.sub!, db, schema: s, name: o, loaded: n.sub === 'proc' || n.sub === 'func' }))
   } else if (n.kind === 'table' || n.kind === 'view') {
-    const full = `${q(db)}.${q(n.schema!)}.${q(n.name!)}`
-    const r = await rows(
-      `SELECT c.name, ty.name, c.max_length, c.is_nullable FROM ${q(db)}.sys.columns c JOIN ${q(db)}.sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id = OBJECT_ID(N'${lit(full)}') ORDER BY c.column_id`,
-    )
-    n.children = r.map(([c, t, len, nul]) =>
-      node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true }),
-    )
+    n.children = await tableChildren(n)
   }
   n.loaded = true
 }
 
-const leaf = (n: N) => n.kind === 'col' || n.kind === 'proc' || n.kind === 'func'
+const leaf = (n: N) => n.kind === 'col' || n.kind === 'meta' || n.kind === 'proc' || n.kind === 'func'
 
 async function toggle(n: N) {
   if (leaf(n)) return
@@ -79,13 +180,14 @@ async function toggle(n: N) {
   if (n.open && !n.loaded) {
     try { await expand(n) } catch (e) { err.value = String(e); n.open = false }
   }
+  if (n.kind === 'db' || n.kind === 'folder') persist()
 }
 
 async function activate(n: N) {
   const full = () => `${q(n.db)}.${q(n.schema!)}.${q(n.name!)}`
   try {
     if (n.kind === 'table' || n.kind === 'view') emit('open', `SELECT TOP 100 * FROM ${full()}`, n.db)
-    else if (n.kind === 'proc' || n.kind === 'func') emit('open', await definition(n), n.db)
+    else if (n.kind === 'proc' || n.kind === 'func' || (n.kind === 'meta' && n.trigger)) emit('open', await definition(n), n.db)
   } catch (e) { err.value = String(e) }
 }
 
@@ -94,13 +196,7 @@ async function activate(n: N) {
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
 /** Definición (CREATE…) de una vista, procedimiento o función, tal como la guarda SQL Server. */
-async function definition(n: N): Promise<string> {
-  const id = `${q(n.db)}.${q(n.schema!)}.${q(n.name!)}`
-  const [rs] = await execute(TAB, `SELECT definition FROM ${q(n.db)}.sys.sql_modules WHERE object_id = OBJECT_ID(N'${lit(id)}')`)
-  const def = rs?.rows[0]?.[0]
-  if (def === null || def === undefined) throw new Error(`${n.schema}.${n.name} no tiene definición visible (objeto cifrado o sin permisos)`)
-  return String(def)
-}
+const definition = (n: N) => loadDefinition(n.db, n.schema!, n.name!, TAB)
 
 async function catalogTable(n: N) {
   const t = (await getCatalog(n.db)).tables.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
@@ -127,11 +223,21 @@ const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
 const SEP: MenuItem = { sep: true }
 
 function menuFor(n: N): MenuItem[] {
-  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Actualizar', action: load }]
-  if (n.kind === 'col') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
-  if (n.kind === 'folder') return []
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'meta' && n.trigger) return [{ label: 'Ver definición', action: () => void activate(n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
+  if (n.kind === 'col' || n.kind === 'meta') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
+  if (n.kind === 'sec') return []
+  if (n.kind === 'folder') {
+    return [
+      { label: 'Filtrar…', action: () => void openFilter(n) },
+      ...(n.filter ? [{ label: 'Quitar filtro', action: () => setFilter(n, '') }] : []),
+    ]
+  }
 
   const name = fullName(n.schema!, n.name!)
+  // abre en una pestaña el código de la rutina o vista, o el CREATE TABLE reconstruido
+  const view: MenuItem = { label: 'Ver definición', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
+  const top: MenuItem = { label: 'Seleccionar primeras 100 filas', action: () => void activate(n) }
   const copy: MenuItem = { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(name) }
   const create = { label: 'CREATE', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
   const alter = { label: 'ALTER', action: scriptTo(n, async () => alterFromCreate(await definition(n))) }
@@ -139,6 +245,8 @@ function menuFor(n: N): MenuItem[] {
 
   if (n.kind === 'table') {
     return [
+      view,
+      top,
       {
         label: 'Script como',
         children: [
@@ -157,6 +265,8 @@ function menuFor(n: N): MenuItem[] {
   }
   if (n.kind === 'view') {
     return [
+      view,
+      top,
       {
         label: 'Script como',
         children: [
@@ -174,7 +284,7 @@ function menuFor(n: N): MenuItem[] {
   const call = n.kind === 'proc'
     ? { label: 'EXEC', action: scriptTo(n, async () => scriptExec(await catalogRoutine(n))) }
     : { label: 'SELECT (llamada)', action: scriptTo(n, async () => scriptFunctionCall(await catalogRoutine(n))) }
-  return [{ label: 'Script como', children: [call, SEP, create, alter, drop] }, copy]
+  return [view, { label: 'Script como', children: [call, SEP, create, alter, drop] }, copy]
 }
 
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null)
@@ -237,7 +347,7 @@ const hit = (n: N) => {
   if (s === undefined) lc.set(n, (s = n.label.toLowerCase()))
   return s.includes(f.value)
 }
-const vis = (n: N): boolean => hit(n) || n.children.some(vis)
+const vis = (n: N): boolean => hit(n) || kids(n).some(vis)
 
 const flat = computed(() => {
   const out: { n: N; d: number }[] = []
@@ -245,8 +355,8 @@ const flat = computed(() => {
     l.forEach(n => {
       if (f.value && !parentHit && !vis(n)) return
       out.push({ n, d })
-      const auto = !!f.value && !hit(n) && n.children.some(vis) // abre solo los ancestros de coincidencias
-      if (n.open || auto) walk(n.children, d + 1, !!f.value && hit(n))
+      const auto = !!f.value && !hit(n) && kids(n).some(vis) // abre solo los ancestros de coincidencias
+      if (n.open || auto) walk(kids(n), d + 1, !!f.value && hit(n))
     })
   walk(roots.value, 0, !f.value)
   return out
@@ -293,6 +403,7 @@ watch(() => props.connected, c => c && load(), { immediate: true })
   <div class="tree">
     <div class="bar">
       <span class="title">Explorador de objetos</span>
+      <button class="ghost" title="Buscar en objetos: nombre, columnas o dentro de las definiciones" :disabled="!roots.length" @click="searching = { db: roots.find(d => d.open)?.db ?? roots[0].db }">⌕</button>
       <button class="ghost" title="Actualizar" @click="load">⟳</button>
       <button class="ghost" title="Contraer panel" @click="emit('collapse')">«</button>
     </div>
@@ -315,11 +426,13 @@ watch(() => props.connected, c => c && load(), { immediate: true })
           @dblclick="onNodeDblClick(r.n)"
           @contextmenu.prevent="onCtx($event, r.n)"
         >
-          <span class="arrow">{{ leaf(r.n) ? '' : r.n.open || (f && r.n.children.some(vis) && !hit(r.n)) ? '▾' : '▸' }}</span>
-          <span v-if="TAG[r.n.kind]" :class="['tag', r.n.kind]">{{ TAG[r.n.kind] }}</span>{{ r.n.label }}
+          <span class="arrow">{{ leaf(r.n) ? '' : r.n.open || (f && kids(r.n).some(vis) && !hit(r.n)) ? '▾' : '▸' }}</span>
+          <span v-if="TAG[r.n.kind]" :class="['tag', r.n.kind]">{{ TAG[r.n.kind] }}</span>{{ r.n.label }}<span v-if="shown(r.n)" class="cnt">{{ shown(r.n) }}</span><span v-if="r.n.filter" class="fil" title="Carpeta filtrada">filtro: {{ r.n.filter }}</span>
         </div>
       </div>
     </div>
+    <PromptDialog v-if="prompt" :title="`Filtrar «${prompt.n.label}»`" label="El nombre contiene (vacío quita el filtro)" :value="prompt.n.filter ?? ''" @submit="v => setFilter(prompt!.n, v)" @cancel="prompt = null" />
+    <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->
     <div v-if="drag" class="dragghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>
@@ -343,6 +456,9 @@ watch(() => props.connected, c => c && load(), { immediate: true })
 .tag { display: inline-block; min-width: 16px; margin-right: 4px; font-size: 10px; text-align: center; color: #9cdcfe; }
 .tag.proc, .tag.func { color: #dcdcaa; }
 .tag.view { color: #c586c0; }
+.cnt { margin-left: 6px; color: var(--muted); }
+.fil { margin-left: 8px; padding: 0 6px; border-radius: 8px; background: var(--accent-bg); color: var(--accent); font-size: 11px; }
+.tag.sec { display: none; }
 .err { color: var(--danger); padding: 8px; }
 .empty { color: var(--muted); padding: 8px; }
 </style>

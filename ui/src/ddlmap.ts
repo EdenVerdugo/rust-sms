@@ -15,7 +15,7 @@ export function ddlSql(db: string, schema: string, name: string): string {
   return `
 SELECT c.name, ty.name, c.max_length, c.precision, c.scale, c.is_nullable,
        CAST(ic.seed_value AS varchar(40)), CAST(ic.increment_value AS varchar(40)), cc.definition, dc.name, dc.definition,
-       CASE WHEN c.collation_name <> d.collation_name THEN c.collation_name END
+       CASE WHEN c.collation_name COLLATE DATABASE_DEFAULT <> d.collation_name COLLATE DATABASE_DEFAULT THEN c.collation_name END
 FROM ${D}.sys.columns c
 JOIN ${D}.sys.types ty ON ty.user_type_id = c.user_type_id
 LEFT JOIN ${D}.sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id
