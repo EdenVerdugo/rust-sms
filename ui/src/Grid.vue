@@ -14,6 +14,8 @@ import ColumnFormatDialog from './ColumnFormat.vue'
 import { extractTableName, parseExecCall, parseTableRef, toCSharp, toDelete, toEndpoint, toInsert, toTypeScript, toUpdate, toZod, type Data } from './codegen'
 import ContextMenu from './ContextMenu.vue'
 import EditReview from './EditReview.vue'
+import { loadKeys, pickKeys, saveKeys, type KeyKind } from './gridkeys'
+import KeyPicker from './KeyPicker.vue'
 import { buildScript, isEditableType, parseInput, sameValue, type Col as ECol } from './gridedit'
 import { headBytes, isHex, numericStats, sniff } from './binary'
 import { exportSet, saveBinary } from './export'
@@ -194,7 +196,10 @@ async function download(fmt: 'csv' | 'json', scope: 'sel' | 'all') {
 
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
-/** Tabla de origen y su llave (primaria o, si no hay, columnas IDENTITY), leída del catálogo. Devuelve un mensaje si algo falta. */
+/** Lo elegido por el usuario solo vale si todas esas columnas siguen existiendo en la tabla (pudo cambiar su estructura). */
+const validKeys = (t: { cols: { name: string }[] }, names: string[]) => (names.every(n => t.cols.some(c => eq(c.name, n))) ? names : [])
+
+/** Tabla de origen y su llave (primaria, la elegida por el usuario o, si no hay, columnas IDENTITY), leída del catálogo. Devuelve un mensaje si algo falta. */
 async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | string> {
   const raw = extractTableName(props.sql ?? '')
   const ref = raw ? parseTableRef(raw) : null
@@ -205,9 +210,9 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
     const cat = await getCatalog(db, props.server)
     const t = cat.tables.find(x => eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => eq(x.name, ref.table))
     if (!t) return `No se encontró ${ref.table} en ${db}.`
-    const pk = t.cols.filter(c => c.pk).map(c => c.name)
-    const keys = pk.length ? pk : t.cols.filter(c => c.identity).map(c => c.name)
-    if (!keys.length) return `${t.name} no tiene llave primaria ni columna IDENTITY.`
+    const picked = pickKeys(t.cols.filter(c => c.pk).map(c => c.name), t.cols.filter(c => c.identity).map(c => c.name), validKeys(t, loadKeys(`${db}.${t.schema}.${t.name}`)))
+    if (!picked) return `${t.name} no tiene llave primaria ni columna IDENTITY: elígela en «Editar datos» → Elegir llave.`
+    const keys = picked.names
     return { tableRef: ref.database ? `[${db}].[${t.schema}].[${t.name}]` : `[${t.schema}].[${t.name}]`, keys }
   } catch (e) {
     return `No se pudo leer el catálogo: ${e}`
@@ -219,9 +224,11 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
 // Se puede editar si el resultado sale de una sola tabla y trae su llave primaria. Los cambios quedan pendientes (marcados) y se
 // aplican juntos desde «Revisar y aplicar», en una transacción.
 
-interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; canInsert: boolean[]; auto: boolean[]; identity: boolean[]; nullable: boolean[]; label: string }
+interface Plan { keyKind: KeyKind; tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; canInsert: boolean[]; auto: boolean[]; identity: boolean[]; nullable: boolean[]; label: string }
 const plan = ref<Plan | null>(null)
 const why = ref('') // por qué es de solo lectura
+const keyTable = ref<{ id: string; label: string; all: string[]; picked: string[]; saved: boolean } | null>(null) // tabla sin llave primaria: se puede elegir la llave
+const keyDlg = ref(false)
 const editing = ref(false)
 const pending = ref(new Map<string, Value>()) // "fila:columna" → valor nuevo, sin aplicar
 const removed = ref(new Set<number>()) // filas marcadas para eliminar, sin aplicar
@@ -254,7 +261,7 @@ watch([pending, removed, done, gone, editing, added, inserted], () => editStore.
 const READ_ONLY_SQL = /\b(join|union|except|intersect|distinct|group\s+by|pivot|unpivot|apply|into|over\s*\()/i
 
 async function analyze() {
-  plan.value = null; why.value = ''
+  plan.value = null; why.value = ''; keyTable.value = null
   if (!props.apply) { why.value = props.lockedNote ?? ''; return }
   const sql = (props.sql ?? '').replace(/--.*$/gm, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/'(?:[^']|'')*'/g, "''")
   if (!/^\s*select\b/i.test(sql) || /;\s*\S/.test(sql)) { why.value = 'Solo se editan consultas SELECT de una sola tabla.'; return }
@@ -267,16 +274,26 @@ async function analyze() {
     const cat = await getCatalog(db, props.server)
     const t = cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table))
     if (!t) { why.value = `${ref.table} no es una tabla (las vistas no se editan).`; return }
-    const pk = t.cols.filter(c => c.pk).map(c => c.name)
-    if (!pk.length) { why.value = `${t.name} no tiene llave primaria: no se sabe qué fila cambiar.`; return }
+    const id = `${db}.${t.schema}.${t.name}`
+    const hasPk = t.cols.some(c => c.pk)
+    const saved = hasPk ? [] : validKeys(t, loadKeys(id))
+    if (!hasPk) { // sin llave primaria: se puede elegir con qué columnas identificar la fila
+      const all = props.rs.columns.filter((n, i) => isEditableType(props.rs.types[i]) && t.cols.some(c => eq(c.name, n)))
+      keyTable.value = { id, label: `${t.schema}.${t.name}`, all, picked: [], saved: saved.length > 0 }
+    }
+    const picked = pickKeys(t.cols.filter(c => c.pk).map(c => c.name), t.cols.filter(c => c.identity).map(c => c.name), saved)
+    if (!picked) { why.value = `${t.name} no tiene llave primaria ni columna IDENTITY: no se sabe qué fila cambiar. Elige qué columnas la identifican.`; return }
+    const pk = picked.names
+    if (keyTable.value) keyTable.value.picked = pk
     const keyIdx = pk.map(n => props.rs.columns.findIndex(c => eq(c, n)))
-    if (keyIdx.includes(-1)) { why.value = `El resultado debe incluir la llave primaria (${pk.join(', ')}).`; return }
+    if (keyIdx.includes(-1)) { why.value = `El resultado debe incluir la llave (${pk.join(', ')}).`; return }
     const canEdit = props.rs.columns.map((name, i) => {
       const col = t.cols.find(c => eq(c.name, name))
-      return !!col && !col.pk && !col.identity && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type)
+      return !!col && !pk.some(k => eq(k, name)) && !col.identity && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type)
     })
     if (!canEdit.some(Boolean)) { why.value = 'Ninguna columna del resultado se puede editar.'; return }
     plan.value = {
+      keyKind: picked.kind,
       tableRef: `[${db}].[${t.schema}].[${t.name}]`,
       keys: keyIdx.map(i => ({ name: props.rs.columns[i], type: props.rs.types[i] })),
       keyIdx,
@@ -293,6 +310,13 @@ async function analyze() {
   }
 }
 watch(() => props.rs, () => { resetEdits(); void analyze() }, { immediate: true })
+
+function applyKeys(names: string[]) {
+  if (!keyTable.value) return
+  saveKeys(keyTable.value.id, names)
+  keyDlg.value = false
+  void analyze()
+}
 
 function selectCell(r: number, c: number) {
   anchor = { r, c }
@@ -838,7 +862,9 @@ function fit(i: number) {
       <button :class="['sm', { on: editing }]" :disabled="editing && changes > 0" :title="editing ? (changes ? 'Aplica o descarta los cambios pendientes primero' : 'Volver a solo lectura') : `Editar celdas de ${plan.label}: doble clic o F2; los cambios se aplican juntos al final`" @click="toggleEdit">✎ {{ editing ? 'Terminar edición' : 'Editar datos' }}</button>
     </template>
     <span v-else-if="why" class="ro" :title="why">🔒 Solo lectura</span>
+    <button v-if="keyTable && !changes" class="sm" :title="plan ? 'Cambiar las columnas que identifican una fila al editar' : why" @click="keyDlg = true">🔑 {{ plan ? `Llave: ${keyTable.picked.join(', ')}${plan.keyKind === 'identity' ? ' (IDENTITY)' : ''}` : 'Elegir llave…' }}</button>
   </div>
+  <KeyPicker v-if="keyDlg && keyTable" :table="keyTable.label" :columns="keyTable.all" :selected="keyTable.picked" :has-saved="keyTable.saved" @apply="applyKeys" @reset="applyKeys([])" @close="keyDlg = false" />
   <EditReview v-if="review" :script="review.script" :updates="review.updates" :deletes="review.deletes" :inserts="review.inserts" :error="review.error" :busy="review.busy" :where="plan?.label ?? ''" @apply="applyReview" @cancel="review = null" />
   <ValueViewer v-if="viewer" :title="viewer.title" :value="viewer.value" :kind="viewer.kind" @close="viewer = null" @notify="notify" />
   </div>
