@@ -30,13 +30,15 @@ import GridHost from './GridHost.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
-import { registerSqlProviders, registerTabExpand } from './sqlProviders'
+import { registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
+import Snippets from './Snippets.vue'
+import { expand, toPlain, type Snippet } from './snippets'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
@@ -72,6 +74,28 @@ const showOptions = ref(false)
 const history = ref<Entry[]>([])
 const showHistory = ref(false)
 const showMonitor = ref(false)
+
+// snippets propios: lista en memoria (la lee el autocompletado) y guardada en snippets.json
+const snippets = ref<Snippet[]>([])
+const snippetSeed = ref<string | null>(null) // diálogo abierto: texto seleccionado para «nuevo snippet»; null = cerrado
+function openSnippets() {
+  const sel = editor.getSelection()
+  snippetSeed.value = sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : ''
+}
+function saveSnippetList(list: Snippet[]) {
+  snippets.value = list
+  saveSnippets(list).catch(() => { /* sin disco: siguen en memoria */ })
+}
+// inserta en el cursor como snippet de Monaco (marcadores con Tab); con texto seleccionado, ese texto llena el primer $1
+function insertSnippet(sql: string) {
+  snippetSeed.value = null
+  const sel = editor.getSelection()
+  const text = expand(sql, sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : '')
+  editor.focus()
+  const ctl = editor.getContribution('snippetController2') as { insert?: (t: string) => void } | null
+  if (ctl?.insert) ctl.insert(text)
+  else if (sel) editor.executeEdits('snippet', [{ range: sel, text: toPlain(sql), forceMoveMarkers: true }])
+}
 const persistHistory = () => { saveHistory(history.value).catch(() => { /* sin disco: el historial sigue en memoria */ }) }
 function openFromHistory(e: Entry) {
   showHistory.value = false
@@ -848,6 +872,8 @@ onMounted(() => {
   })
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   registerSqlProviders(sqlCtx)
+  registerUserSnippets(() => snippets.value)
+  loadSnippets().then(l => { snippets.value = l })
   registerTabExpand(editor, sqlCtx)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
@@ -942,6 +968,7 @@ const menus = computed(() => {
       items: [
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
         { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
+        { label: 'Snippets…', action: openSnippets },
         { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
         { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
@@ -980,7 +1007,7 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || confirmState.value) return
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || snippetSeed !== null || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
   if (k === 's' && t) saveTab(t, e.shiftKey)
@@ -1019,6 +1046,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
+    <Snippets v-if="snippetSeed !== null" :snippets="snippets" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
     <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />

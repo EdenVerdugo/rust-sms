@@ -65,5 +65,9 @@ export async function loadSession(): Promise<Session | null> {
 }
 export const saveSession = (s: Session) => invoke<void>('session_save', { json: JSON.stringify(s) })
 
+import { parseSnippets, serializeSnippets, type Snippet } from './snippets'
+export const loadSnippets = () => invoke<string | null>('snippets_load').then(parseSnippets).catch(() => [] as Snippet[])
+export const saveSnippets = (s: Snippet[]) => invoke<void>('snippets_save', { json: serializeSnippets(s) })
+
 export const loadHistory = () => invoke<string | null>('history_load').then(parseHistory).catch(() => [] as Entry[])
 export const saveHistory = (e: Entry[]) => invoke<void>('history_save', { json: serializeHistory(e) })

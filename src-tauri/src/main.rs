@@ -529,6 +529,17 @@ async fn history_save(app: AppHandle, json: String) -> Result<(), String> {
     save_json(&app, "history.json", json)
 }
 
+/// Snippets propios (JSON que arma la UI).
+#[tauri::command]
+async fn snippets_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "snippets.json")
+}
+
+#[tauri::command]
+async fn snippets_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "snippets.json", json)
+}
+
 // ---------- abrir .sql desde el sistema ----------
 
 /// Rutas de archivos entre los argumentos (doble clic en un .sql con la app asociada); ignora opciones y rutas que no existen.
@@ -637,7 +648,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, startup_files, file_association, export_to_file, app_ready
+            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

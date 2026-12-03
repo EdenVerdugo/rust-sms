@@ -2,6 +2,7 @@
 import { monaco } from './monaco'
 import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, type Item, type Table } from './sql/intellisense.ts'
 import { inCommentOrString } from './sql/lexer.ts'
+import { expand, type Snippet } from './snippets'
 
 export interface SqlContext {
   /** Base activa de la pestaña ('' si aún no se sabe: no se sugiere nada). */
@@ -81,6 +82,34 @@ export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, c
     },
     '!suggestWidgetVisible && !inSnippetMode && editorTextFocus',
   )
+}
+
+/**
+ * Snippets propios con prefijo: se resuelven local y sin esperar al servidor (funcionan aunque no haya conexión ni catálogo) y van
+ * arriba del widget de sugerencias; Tab o Enter los expande con marcadores navegables con Tab.
+ */
+export function registerUserSnippets(get: () => Snippet[]) {
+  return monaco.languages.registerCompletionItemProvider('sql', {
+    provideCompletionItems: (model, position) => {
+      const word = model.getWordUntilPosition(position)
+      if (!word.word) return { suggestions: [] }
+      const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn }
+      return {
+        suggestions: get().filter(s => s.prefix).map(s => ({
+          label: s.prefix,
+          kind: K.Snippet,
+          detail: s.name,
+          documentation: { value: '```sql\n' + s.sql + '\n```' },
+          insertText: expand(s.sql),
+          insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          filterText: s.prefix,
+          sortText: '', // antes que cualquier otra sugerencia (el autocompletado usa '0…')
+          preselect: true,
+          range,
+        })),
+      }
+    },
+  })
 }
 
 export function registerSqlProviders(ctx: SqlContext) {
