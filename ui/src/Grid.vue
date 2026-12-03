@@ -22,8 +22,9 @@ import { detectKind, isImageUrl, prettyJson, prettyXml } from './pretty'
 import ValueViewer from './ValueViewer.vue'
 
 // sql = consulta que produjo el resultado (de ahí sale la tabla de origen); db = base activa de la pestaña
-const props = defineProps<{ rs: DataSet; sql?: string; db?: string; server?: string; apply?: (script: string) => Promise<void> }>()
-const emit = defineEmits<{ open: [title: string, text: string, language: string]; notify: [message: string] }>()
+// sort = orden activo (solo para pintar el indicador); lockedNote = por qué no se edita cuando `rs` es una vista ordenada o filtrada (ver GridHost)
+const props = defineProps<{ rs: DataSet; sql?: string; db?: string; server?: string; apply?: (script: string) => Promise<void>; sort?: { c: number; desc: boolean } | null; lockedNote?: string }>()
+const emit = defineEmits<{ open: [title: string, text: string, language: string]; notify: [message: string]; sort: [c: number] }>()
 
 const RH = 24, W = 160, RN = 48 // alto de fila fijo (permite virtualizar), ancho por defecto, ancho del número de fila
 const top = ref(0), h = ref(400)
@@ -45,7 +46,9 @@ const ranges = ref<Range[]>([])
 let anchor = { r: 0, c: 0 }
 let gesture: { mode: Mode; base: Range[] } | null = null
 
-watch(() => props.rs, rs => { ws.value = rs.columns.map(() => W); ranges.value = []; formats.value = {}; gesture = null }, { immediate: true })
+// anchos y formatos son de las columnas: una vista ordenada o filtrada del mismo resultado (mismo arreglo de columnas) los conserva
+watch(() => props.rs.columns, cols => { ws.value = cols.map(() => W); formats.value = {} }, { immediate: true })
+watch(() => props.rs, () => { ranges.value = []; gesture = null; if (box.value) box.value.scrollTop = 0 })
 
 const first = computed(() => Math.floor(top.value / RH))
 const from = computed(() => Math.max(0, first.value - 8)) // filas extra arriba y abajo: el scroll rápido no deja huecos
@@ -252,7 +255,7 @@ const READ_ONLY_SQL = /\b(join|union|except|intersect|distinct|group\s+by|pivot|
 
 async function analyze() {
   plan.value = null; why.value = ''
-  if (!props.apply) return
+  if (!props.apply) { why.value = props.lockedNote ?? ''; return }
   const sql = (props.sql ?? '').replace(/--.*$/gm, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/'(?:[^']|'')*'/g, "''")
   if (!/^\s*select\b/i.test(sql) || /;\s*\S/.test(sql)) { why.value = 'Solo se editan consultas SELECT de una sola tabla.'; return }
   if (READ_ONLY_SQL.test(sql)) { why.value = 'La consulta combina tablas o agrupa: solo se editan resultados de una sola tabla.'; return }
@@ -435,6 +438,12 @@ async function applyReview() {
 function ctxNew(e: MouseEvent, k: number, c: number) {
   box.value?.focus()
   menu.value = { x: e.clientX, y: e.clientY, row: -1 - k, col: c, mode: 'cell' }
+}
+// ordenar o filtrar recalcula la vista: no se mezcla con una edición en curso ni con lo ya aplicado (sus marcas son por posición de fila)
+const busy = computed(() => editing.value || changes.value > 0 || done.value.size > 0 || gone.value.size > 0 || inserted.value.length > 0)
+function onSort(c: number) {
+  if (busy.value) return notify('Termina la edición (y vuelve a ejecutar si ya aplicaste cambios) para ordenar o filtrar.')
+  emit('sort', c)
 }
 const ph = (c: number) => (plan.value?.auto[c] ? '(automático)' : '(por defecto)')
 
@@ -739,7 +748,7 @@ function fit(i: number) {
         @mouseenter="over('col', 0, i)"
         @contextmenu.prevent="ctx($event, 'col', 0, i)"
       >
-        {{ c }}<span class="rz" @mousedown.prevent.stop="start(i, $event)" @dblclick.stop="fit(i)" />
+        {{ c }}<span :class="['srt', { act: sort?.c === i }]" :title="sort?.c === i ? (sort.desc ? 'Descendente: clic para quitar el orden' : 'Ascendente: clic para descendente') : 'Ordenar por esta columna'" @mousedown.prevent.stop @click.stop="onSort(i)">{{ sort?.c === i ? (sort.desc ? '▼' : '▲') : '⇅' }}</span><span class="rz" @mousedown.prevent.stop="start(i, $event)" @dblclick.stop="fit(i)" />
       </div>
     </div>
     <div class="body" :style="{ height: rs.n * RH + 'px', width }">
@@ -811,7 +820,8 @@ function fit(i: number) {
       </div>
     </div>
   </div>
-  <div v-if="stats || plan || why" class="stats">
+  <div class="stats">
+    <slot :busy="busy" />
     <span v-if="stats" class="st">
       <b>{{ stats.count.toLocaleString() }}</b> {{ stats.count === 1 ? 'celda seleccionada' : 'celdas seleccionadas' }}
       <template v-if="stats.numeric > 1"> · suma <b>{{ fmt(stats.sum) }}</b> · promedio <b>{{ fmt(stats.sum / stats.numeric) }}</b></template>
@@ -866,6 +876,9 @@ function fit(i: number) {
 .head > .rn { z-index: 4; }
 .rn.on, .head > div.on { background: var(--accent-bg); color: #fff; }
 .sel { background: var(--accent-bg); }
+.srt { position: absolute; right: 8px; top: 0; bottom: 0; padding: 0 2px; background: var(--panel2); color: var(--muted); font-size: 10px; cursor: pointer; opacity: 0; }
+.head > div:hover .srt, .srt.act { opacity: 1; }
+.srt.act { color: var(--accent); }
 .rz { position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
 .rz:hover { background: var(--accent); }
 .alt > div:not(.rn):not(.sel) { background: #ffffff06; }

@@ -26,7 +26,7 @@ import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
 import ExportQuery from './ExportQuery.vue'
-import Grid from './Grid.vue'
+import GridHost from './GridHost.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
@@ -1127,7 +1127,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
                 <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
               <div v-else-if="res.sets[res.sel]" class="grid-wrap">
-                <Grid :rs="res.sets[res.sel]" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :server="cur?.server ?? undefined" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
+                <GridHost :rs="res.sets[res.sel]" :running="cur?.running" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :server="cur?.server ?? undefined" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
