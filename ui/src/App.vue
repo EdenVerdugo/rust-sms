@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, markRaw, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -147,6 +147,9 @@ const connected = computed(() => !!profile.value)
 const extra = ref<Profile[]>([])
 const servers = computed<Profile[]>(() => (profile.value ? [profile.value, ...extra.value] : []))
 const primaryId = computed(() => profile.value?.id ?? '')
+const folded = reactive(new Set<string>()) // servidores del explorador con el árbol plegado
+const toggleFold = (id: string) => { if (!folded.delete(id)) folded.add(id) }
+const colorOf = (t: { server?: string | null }) => (t.server ? extra.value.find(p => p.id === t.server) : undefined)?.color ?? profile.value?.color // color del servidor al que apunta la pestaña
 const tabProfile = computed(() => (cur.value?.server ? extra.value.find(p => p.id === cur.value!.server) : undefined) ?? profile.value) // el servidor de la pestaña actual
 const dbsBy = ref<Record<string, string[]>>({}) // bases de cada servidor (las informa su explorador)
 const dbs = computed(() => dbsBy.value[cur.value?.server ?? primaryId.value] ?? [])
@@ -1031,7 +1034,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
   <div class="app">
     <Connections v-if="!connected" @connected="onConnected" @update="installUpdate" />
 
-    <header class="top" :style="tabProfile?.color ? { boxShadow: `inset 0 -3px 0 ${tabProfile.color}` } : undefined">
+    <header class="top">
       <span class="logo">SQL</span><b>rust-sms</b>
       <MenuBar :menus="menus" />
       <div v-if="tabProfile" class="pill"><i class="dot" :style="tabProfile.color ? { background: tabProfile.color } : undefined" />{{ tabProfile.name }} <b v-if="tabProfile.prod" class="prodtag">PROD</b> <small>{{ tabProfile.host }},{{ tabProfile.port }}</small></div>
@@ -1062,14 +1065,14 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <div v-for="sv in servers" :key="sv.id" class="srv">
-          <div v-if="servers.length > 1" class="srvbar" :title="`${sv.host},${sv.port}`">
-            <i class="dot" :style="sv.color ? { background: sv.color } : undefined" /><b>{{ sv.name }}</b>
+        <div v-for="sv in servers" :key="sv.id" :class="['srv', { folded: folded.has(sv.id) && servers.length > 1 }]">
+          <div v-if="servers.length > 1" class="srvbar" :title="`${sv.host},${sv.port}`" @click="toggleFold(sv.id)">
+            <span class="chev">{{ folded.has(sv.id) ? '▸' : '▾' }}</span><i class="dot" :style="sv.color ? { background: sv.color } : undefined" /><b>{{ sv.name }}</b>
             <span class="sp" />
-            <button v-if="sv.id !== primaryId" class="ghost" title="Quitar este servidor del explorador (las pestañas que lo usan vuelven al servidor activo)" @click="removeServer(sv.id)">×</button>
+            <button v-if="sv.id !== primaryId" class="ghost" title="Quitar este servidor del explorador (las pestañas que lo usan vuelven al servidor activo)" @click.stop="removeServer(sv.id)">×</button>
           </div>
           <Explorer
-            :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id"
+            v-show="!folded.has(sv.id) || servers.length < 2" :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id"
             @open="(sql, db) => openTab(sql, db, { server: asServer(sv.id) })" @export-table="(sql, db, name) => (exportJob = { sql, db, name, profile: asServer(sv.id) ?? undefined })"
             @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })"
             @compare-data="(db, table) => (dataCmp = { source: { profileId: sv.id, db }, table })" @dragmove="onDragMove" @dragdrop="onDragDrop"
@@ -1082,7 +1085,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
       <section>
         <div class="tabs">
-          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" @mousedown.middle.prevent="requestClose(t.id)">
+          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" :style="colorOf(t) ? { borderTop: `3px solid ${colorOf(t)}` } : undefined" @mousedown.middle.prevent="requestClose(t.id)">
             {{ t.title }}<span v-if="t.dirty" class="modified" title="Cambios sin guardar">●</span><span class="x" title="Cerrar (Ctrl+W)" @click.stop="requestClose(t.id)">×</span>
           </div>
           <button class="ghost plus" title="Nueva consulta" @click="openTab()">+</button>
@@ -1190,7 +1193,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
 .main { display: flex; flex: 1; min-height: 0; }
 aside { display: flex; flex: none; flex-direction: column; overflow: hidden; background: var(--panel); }
-.srv { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
+.srv { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; overflow: hidden; }
+.srv.folded { flex: none; }
+.srvbar { cursor: pointer; user-select: none; }
+.srvbar .chev { width: 10px; color: var(--muted); }
 .srv + .srv { border-top: 2px solid var(--border); }
 .srv > :deep(.tree) { flex: 1; min-height: 0; height: auto; }
 .srvbar { flex: none; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 12px; }
