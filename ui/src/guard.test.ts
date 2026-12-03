@@ -83,3 +83,13 @@ assert.equal(cnt('DELETE FROM t OUTPUT deleted.* WHERE x = 1'), undefined)
 assert.match(describe(findDestructive('DELETE FROM t')[0], 12345), /TODAS las filas \(12.345 filas ahora\)/)
 
 console.log('guard: ok')
+
+// CASE … END dentro del SET no corta la sentencia: el WHERE posterior cuenta
+{
+  const f = findDestructive("UPDATE t SET a = CASE WHEN b IN ('x') THEN GETDATE() ELSE a END WHERE id = 1")
+  assert.equal(f.length, 1)
+  assert.equal(f[0].noWhere, false)
+}
+
+// ALTER PROCEDURE en un lote posterior a un GO: lo de dentro no se ejecuta
+assert.deepEqual(kinds("SELECT 1\nGO\nALTER PROCEDURE p AS BEGIN UPDATE t SET a = 1 WHERE b = 2 END\nGO\n"), [])

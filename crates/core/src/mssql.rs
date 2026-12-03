@@ -57,6 +57,77 @@ impl Driver for Mssql {
     }
 
     async fn query<F: FnMut(Event) + Send>(&mut self, sql: &str, max_rows: usize, mut on: F) -> Result<Outcome> {
+        // GO no es T-SQL sino separador de lotes de las herramientas cliente: el servidor da el error 102
+        let batches = split_go(sql);
+        if batches.len() <= 1 {
+            return self.query_batch(sql, max_rows, &mut on).await;
+        }
+        for b in &batches {
+            if self.query_batch(b, max_rows, &mut on).await? == Outcome::Truncated {
+                return Ok(Outcome::Truncated);
+            }
+        }
+        Ok(Outcome::Complete)
+    }
+}
+
+/// Parte el script en lotes en cada línea que sea solo `GO [n]` (fuera de cadenas, comentarios de bloque e identificadores). `GO n` repite n veces.
+fn split_go(sql: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut block, mut quote, mut bracket) = (0usize, false, false);
+    for line in sql.split_inclusive('\n') {
+        if block == 0 && !quote && !bracket {
+            let mut w = line.trim().split_whitespace();
+            if w.next().is_some_and(|g| g.eq_ignore_ascii_case("go")) {
+                let rest: Vec<&str> = w.collect();
+                let n = match rest.as_slice() {
+                    [] => Some(1),
+                    [n] if n.chars().all(|c| c.is_ascii_digit()) => n.parse::<usize>().ok(),
+                    [c, ..] if c.starts_with("--") => Some(1),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    if !cur.trim().is_empty() {
+                        for _ in 0..n.max(1) {
+                            out.push(cur.clone());
+                        }
+                    }
+                    cur.clear();
+                    continue;
+                }
+            }
+        }
+        let c: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < c.len() {
+            let (x, y) = (c[i], c.get(i + 1).copied());
+            if block > 0 {
+                if x == '*' && y == Some('/') { block -= 1; i += 1 } else if x == '/' && y == Some('*') { block += 1; i += 1 }
+            } else if quote {
+                if x == '\'' { quote = false } // '' se cierra y reabre
+            } else if bracket {
+                if x == ']' { bracket = false } // ]] igual
+            } else if x == '-' && y == Some('-') {
+                break
+            } else if x == '/' && y == Some('*') {
+                block = 1; i += 1
+            } else if x == '\'' {
+                quote = true
+            } else if x == '[' {
+                bracket = true
+            }
+            i += 1;
+        }
+        cur.push_str(line);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+impl Mssql {
+    async fn query_batch(&mut self, sql: &str, max_rows: usize, mut on: &mut (impl FnMut(Event) + Send)) -> Result<Outcome> {
         let mut stream = self.0.simple_query(sql).await.map_err(conv)?;
         let (mut set, mut buf, mut last, mut total) = (0, Vec::new(), Instant::now(), 0usize);
         let result = loop {
@@ -192,6 +263,25 @@ pub fn split_instance(server: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn go_separa_lotes_fuera_de_cadenas_y_comentarios() {
+        let r = super::split_go("SELECT 1;
+GO
+SELECT '
+GO
+';
+/*
+GO
+*/
+go 2
+SELECT 3");
+        assert_eq!(r.len(), 4);
+        assert!(r[1].contains("GO
+'"));
+        assert_eq!(r[1], r[2]);
+        assert_eq!(r[3], "SELECT 3");
+    }
+
     use super::split_instance;
 
     #[test]

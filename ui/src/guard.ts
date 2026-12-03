@@ -84,6 +84,9 @@ function nameAt(toks: Tok[], i: number): string | null {
 const isTempTarget = (name: string | null) => !!name && /^[#@]/.test(name.split('.').pop() ?? name)
 
 export function findDestructive(sql: string): Finding[] {
+  // cada lote (separado por GO) se evalúa aparte: el CREATE/ALTER PROC de un lote no debe tapar ni contaminar a los demás
+  const lotes = sql.split(/^[ \t]*GO[ \t]*\r?$/gim)
+  if (lotes.length > 1) return lotes.flatMap(findDestructive)
   const toks = tokenize(sql)
   const out: Finding[] = []
 
@@ -112,12 +115,15 @@ export function findDestructive(sql: string): Finding[] {
       const ownFrom = tk.up === 'DELETE' && toks[j - 1]?.up === 'FROM' ? j - 1 : -1 // el FROM propio de DELETE FROM t
       const target = nameAt(toks, j)
       // hasta dónde llega la sentencia y si trae WHERE a profundidad 0
-      let d = 0, where = false, seenSet = false, whereAt = -1, complex = toks[i + 1]?.up === 'TOP'
+      let d = 0, where = false, seenSet = false, whereAt = -1, complex = toks[i + 1]?.up === 'TOP', cases = 0
       let m = i + 1
       for (; m < toks.length; m++) {
         const x = toks[m]
         if (x.kind === 'p') { d += x.t === '(' ? 1 : -1; continue }
         if (d > 0 || x.kind !== 'w') { if (x.t === ';' && d === 0) break; continue }
+        if (x.up === 'CASE') { cases++; continue }
+        if (x.up === 'ELSE' && cases > 0) continue // el END de CASE … END no es el de un BEGIN … END
+        if (x.up === 'END' && cases > 0) { cases--; continue }
         if (x.up === 'WHERE' && !where) { where = true; whereAt = m }
         if ((x.up === 'FROM' && m !== ownFrom) || x.up === 'JOIN' || x.up === 'OUTPUT') complex = true
         if (tk.up === 'UPDATE' && x.up === 'SET' && !seenSet) { seenSet = true; continue }
