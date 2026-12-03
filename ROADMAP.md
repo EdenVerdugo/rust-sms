@@ -1,6 +1,6 @@
 # rust-sms — estado y pendientes
 
-Documento para retomar el trabajo en otra sesión. Última versión publicada al escribirlo: **2026.1202.16**.
+Documento para retomar el trabajo en otra sesión. Última versión publicada al escribirlo: **2026.1202.16** (main trae cambios posteriores aún sin publicar).
 
 ## Qué es
 
@@ -35,13 +35,14 @@ Cliente de escritorio ligero para SQL Server (alternativa a SSMS): Rust (Tauri 2
 
 1. **Comparar esquemas:** faltan sinónimos, tipos definidos por el usuario, secuencias, permisos y diferencias de colación entre bases.
 2. **Comparar datos:** hoy tope de 200.000 filas por lado; para tablas grandes comparar por bloques de llave.
-3. **Edición de la grilla:** editar columnas `IDENTITY` con `IDENTITY_INSERT`.
-4. **Guardas destructivas:** ver dentro de `EXEC('…')` (SQL dinámico) y mostrar a cuántas filas afectaría un `UPDATE`/`DELETE` antes de confirmar.
-5. **Diseñador de tablas** y transferencias entre conexiones (grandes).
-6. **Otros motores** (PostgreSQL, SQLite): el trait `Driver` ya está pensado para eso; la UI asume T-SQL en varias partes (catálogo, scripts, intellisense).
-7. **Firma de código de Windows** para quitar el aviso de SmartScreen (requiere certificado de pago).
-8. Memoria en reposo (~280 MB, casi todo WebView2): poco margen.
+3. **Diseñador de tablas** y transferencias entre conexiones (grandes).
+4. **Otros motores** (PostgreSQL, SQLite): el trait `Driver` ya está pensado para eso; la UI asume T-SQL en varias partes (catálogo, scripts, intellisense).
+5. **Firma de código de Windows** para quitar el aviso de SmartScreen (requiere certificado de pago).
+6. Memoria en reposo (~280 MB, casi todo WebView2): poco margen.
+
+- **Pendiente de la sesión más reciente (sin probar en la app real):** guardas con SQL dinámico y conteo de filas, `IDENTITY_INSERT` en filas nuevas, color/producción por conexión y aviso de transacción abierta. Falta avisar al cerrar la ventana o cambiar de conexión con transacciones abiertas, y la confirmación de producción en el modo multi-servidor.
+- **Propuestas aún sin hacer:** buscar/reemplazar entre pestañas, snippets, formateador SQL, filtro/orden en la grilla, resultados fijados, modo solo lectura por perfil, monitor de actividad (sesiones, bloqueos), dependencias de un objeto, jobs de SQL Agent y respaldo/restauración, pruebas E2E con CDP.
 
 ## Hecho (resumen)
 
-Editor con intellisense propio, pestañas, archivos `.sql` (abrir, guardar, recientes, asociación, restaurar sesión), perfiles con contraseña en el almacén del SO, explorador con filtros por carpeta y búsqueda en objetos, «Script como», grilla con selección, copia, formatos y visores (binarios, imágenes, JSON, XML, TIFF), exportación en streaming, plan de ejecución estimado y real (gráfico), estadísticas IO/TIME, historial, varios servidores, guardas destructivas, edición de datos (celdas, eliminar y agregar filas) en transacción, comparar esquemas / resultados / datos, actualizador por GitHub Releases, instalador NSIS.
+Editor con intellisense propio, pestañas, archivos `.sql` (abrir, guardar, recientes, asociación, restaurar sesión), perfiles con contraseña en el almacén del SO, explorador con filtros por carpeta y búsqueda en objetos, «Script como», grilla con selección, copia, formatos y visores (binarios, imágenes, JSON, XML, TIFF), exportación en streaming, plan de ejecución estimado y real (gráfico), estadísticas IO/TIME, historial, varios servidores, guardas destructivas (con SQL dinámico y conteo de filas), color y modo producción por conexión, aviso de transacción abierta, exportar tabla/result set, renombrar bases y columnas, edición de datos (celdas, eliminar y agregar filas, también con IDENTITY) en transacción, comparar esquemas / resultados / datos, actualizador por GitHub Releases, instalador NSIS.

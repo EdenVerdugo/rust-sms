@@ -6,6 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { monaco } from './monaco'
 import { checkNow, update, updating, updText, watchUpdates } from './updates'
 import History from './History.vue'
+import Monitor from './Monitor.vue'
 import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
@@ -68,6 +69,7 @@ const showOptions = ref(false)
 // historial de consultas ejecutadas
 const history = ref<Entry[]>([])
 const showHistory = ref(false)
+const showMonitor = ref(false)
 const persistHistory = () => { saveHistory(history.value).catch(() => { /* sin disco: el historial sigue en memoria */ }) }
 function openFromHistory(e: Entry) {
   showHistory.value = false
@@ -881,6 +883,7 @@ const menus = computed(() => {
       items: [
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
         { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
+        { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
         { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
     },
@@ -918,7 +921,7 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || confirmState.value) return
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
   if (k === 's' && t) saveTab(t, e.shiftKey)
@@ -956,6 +959,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
+    <Monitor v-if="showMonitor" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
     <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />

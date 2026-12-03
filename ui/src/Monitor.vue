@@ -1,0 +1,152 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { closeTab, execute } from './api'
+import ConfirmDialog from './ConfirmDialog.vue'
+
+// Monitor de actividad: sesiones de usuario del servidor (sys.dm_exec_sessions), qué ejecutan, quién bloquea a quién y transacciones abiertas.
+// Corre en una conexión propia. Sin el permiso VIEW SERVER STATE el servidor solo muestra la sesión propia.
+const emit = defineEmits<{ close: [] }>()
+const TAB = '_monitor'
+
+const SQL = `
+SELECT s.session_id, s.status, s.login_name, s.host_name, s.program_name, DB_NAME(ISNULL(r.database_id, s.database_id)),
+  r.command, r.wait_type, r.wait_time, ISNULL(r.blocking_session_id, 0), s.cpu_time, s.logical_reads, r.total_elapsed_time,
+  ISNULL(tx.n, 0), LEFT(t.text, 4000)
+FROM sys.dm_exec_sessions s
+LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
+LEFT JOIN sys.dm_exec_connections c ON c.session_id = s.session_id
+LEFT JOIN (SELECT session_id, COUNT(*) n FROM sys.dm_tran_session_transactions GROUP BY session_id) tx ON tx.session_id = s.session_id
+OUTER APPLY sys.dm_exec_sql_text(ISNULL(r.sql_handle, c.most_recent_sql_handle)) t
+WHERE s.is_user_process = 1 AND s.session_id <> @@SPID
+ORDER BY s.session_id`
+
+type Row = { id: number; status: string; login: string; host: string; app: string; db: string; cmd: string; wait: string; waitMs: number; blockedBy: number; cpu: number; reads: number; ms: number | null; tran: number; text: string }
+const rows = ref<Row[]>([])
+const err = ref('')
+const busy = ref(false)
+const at = ref('')
+const auto = ref(true)
+const onlyActive = ref(false)
+const q = ref('')
+const sel = ref<number | null>(null)
+const ask = ref<Row | null>(null)
+
+const s = (v: unknown) => (v == null ? '' : String(v))
+const n = (v: unknown) => Number(v) || 0
+
+async function load() {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const [rs] = await execute(TAB, SQL)
+    rows.value = (rs?.rows ?? []).map(r => ({ id: n(r[0]), status: s(r[1]).trim(), login: s(r[2]), host: s(r[3]), app: s(r[4]), db: s(r[5]), cmd: s(r[6]), wait: s(r[7]), waitMs: n(r[8]), blockedBy: n(r[9]), cpu: n(r[10]), reads: n(r[11]), ms: r[12] == null ? null : n(r[12]), tran: n(r[13]), text: s(r[14]) }))
+    err.value = ''
+    at.value = new Date().toLocaleTimeString()
+  } catch (e) { err.value = String(e) } finally { busy.value = false }
+}
+
+const blockers = computed(() => new Set(rows.value.filter(r => r.blockedBy).map(r => r.blockedBy)))
+const shown = computed(() => {
+  const f = q.value.trim().toLowerCase()
+  return rows.value.filter(r =>
+    (!onlyActive.value || r.cmd || r.tran || r.blockedBy || blockers.value.has(r.id)) &&
+    (!f || [r.id, r.login, r.host, r.app, r.db, r.cmd, r.wait, r.text].some(x => String(x).toLowerCase().includes(f))))
+})
+const cur = computed(() => rows.value.find(r => r.id === sel.value) ?? null)
+const dur = (ms: number | null) => (ms == null ? '' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`)
+
+async function kill(r: Row, v: string) {
+  ask.value = null
+  if (v !== 'kill') return
+  try {
+    await execute(TAB, `KILL ${Math.trunc(r.id)}`) // id numérico: no hay texto del usuario en el comando
+    err.value = ''
+  } catch (e) { err.value = `No se pudo terminar la sesión ${r.id}: ${e}` }
+  await load()
+}
+
+let timer: ReturnType<typeof setInterval> | undefined
+const esc = (e: KeyboardEvent) => e.key === 'Escape' && !ask.value && emit('close')
+onMounted(() => {
+  window.addEventListener('keydown', esc)
+  void load()
+  timer = setInterval(() => auto.value && !ask.value && void load(), 5000)
+})
+onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(timer); void closeTab(TAB) })
+</script>
+
+<template>
+  <div class="overlay" @mousedown.self="emit('close')">
+    <div class="mon" role="dialog" aria-label="Monitor de actividad">
+      <header>
+        <h2>Monitor de actividad</h2>
+        <input v-model="q" placeholder="Filtrar por sesión, login, equipo, base, texto…" />
+        <label class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
+        <label class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
+        <button class="ghost" :disabled="busy" title="Actualizar" @click="load">⟳</button>
+        <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
+      </header>
+      <div v-if="err" class="bad err">{{ err }}</div>
+      <div class="grid">
+        <table>
+          <thead>
+            <tr><th>Ses.</th><th>Estado</th><th>Login</th><th>Equipo</th><th>Programa</th><th>Base</th><th>Comando</th><th>Espera</th><th>Bloq. por</th><th>Tran.</th><th>CPU ms</th><th>Lecturas</th><th>Tiempo</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
+              <td>{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
+              <td>{{ r.cmd }}</td><td :title="r.wait">{{ r.wait }}<small v-if="r.waitMs"> {{ r.waitMs }} ms</small></td>
+              <td>{{ r.blockedBy || '' }}</td><td :class="{ warn: r.tran && !r.cmd }" :title="r.tran && !r.cmd ? 'Transacción abierta sin ejecutar nada: puede estar bloqueando' : ''">{{ r.tran || '' }}</td>
+              <td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.reads.toLocaleString() }}</td><td class="num">{{ dur(r.ms) }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!shown.length" class="empty">{{ busy ? 'Cargando…' : rows.length ? 'Sin coincidencias' : 'No hay otras sesiones de usuario (o falta el permiso VIEW SERVER STATE)' }}</div>
+      </div>
+      <div class="detail">
+        <pre v-if="cur">{{ cur.text || '(sin texto de consulta)' }}</pre>
+        <small v-else>Selecciona una sesión para ver su última consulta.</small>
+      </div>
+      <footer>
+        <small>{{ shown.length }} de {{ rows.length }} sesiones{{ at ? ' · ' + at : '' }} · <span class="blocked-k">■</span> bloqueada <span class="blocker-k">■</span> bloquea a otras</small>
+        <span class="sp" />
+        <button class="danger" :disabled="!cur" title="KILL: termina la sesión y revierte su transacción" @click="ask = cur">Terminar sesión…</button>
+      </footer>
+    </div>
+    <ConfirmDialog
+      v-if="ask"
+      :title="`Terminar la sesión ${ask.id}`"
+      :message="`${ask.login} @ ${ask.host} (${ask.app || 'sin programa'}). Se cierra su conexión y se revierte lo que tenga sin confirmar${ask.tran ? ` (${ask.tran} transacción abierta)` : ''}.`"
+      :choices="[{ label: 'Cancelar', value: 'cancel', focus: true }, { label: 'Terminar sesión', value: 'kill', danger: true }]"
+      @choose="v => kill(ask!, v)"
+    />
+  </div>
+</template>
+
+<style scoped>
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.mon { display: flex; flex-direction: column; width: min(1200px, 96vw); height: min(680px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
+header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+h2 { margin: 0; font-size: 16px; white-space: nowrap; }
+header input[type='text'], header input:not([type]) { flex: 1; min-width: 0; }
+.chk { display: flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 13px; }
+.err { padding: 6px 16px; white-space: pre-wrap; }
+.bad { color: #f87171; }
+.grid { position: relative; flex: 1 1 60%; min-height: 0; overflow: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { position: sticky; top: 0; padding: 5px 8px; text-align: left; background: var(--panel); border-bottom: 1px solid var(--border); white-space: nowrap; }
+td { max-width: 180px; padding: 4px 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-bottom: 1px solid var(--border); }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.warn { color: #facc15; font-weight: 700; }
+tr { cursor: pointer; }
+tr.blocked td:first-child, .blocked-k { color: #fb923c; box-shadow: inset 3px 0 #fb923c; }
+tr.blocker td:first-child, .blocker-k { color: #f87171; box-shadow: inset 3px 0 #f87171; }
+.blocked-k, .blocker-k { box-shadow: none; }
+tr.on { background: var(--accent-bg); }
+small { color: var(--muted); }
+.empty { position: absolute; inset: 40px 0 0; display: grid; place-items: center; color: var(--muted); }
+.detail { flex: 1 1 28%; min-height: 0; overflow: auto; padding: 8px 16px; border-top: 1px solid var(--border); background: var(--bg); }
+pre { margin: 0; font: 13px Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
+footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+.sp { flex: 1; }
+</style>
