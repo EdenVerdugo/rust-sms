@@ -1,6 +1,6 @@
 # rust-sms — estado y pendientes
 
-Documento para retomar el trabajo en otra sesión. Última versión publicada al escribirlo: **2026.1202.16** (main trae cambios posteriores aún sin publicar).
+Documento para retomar el trabajo en otra sesión. Última versión publicada al escribirlo: **2026.1202.17**.
 
 ## Qué es
 
@@ -40,9 +40,9 @@ Cliente de escritorio ligero para SQL Server (alternativa a SSMS): Rust (Tauri 2
 5. **Firma de código de Windows** para quitar el aviso de SmartScreen (requiere certificado de pago).
 6. Memoria en reposo (~280 MB, casi todo WebView2): poco margen.
 
-- **Pendiente de la sesión más reciente (sin probar en la app real):** guardas con SQL dinámico y conteo de filas, `IDENTITY_INSERT` en filas nuevas, color/producción por conexión y aviso de transacción abierta. Falta avisar al cerrar la ventana o cambiar de conexión con transacciones abiertas, y la confirmación de producción en el modo multi-servidor.
-- **Propuestas aún sin hacer:** buscar/reemplazar entre pestañas, snippets, formateador SQL, filtro/orden en la grilla, resultados fijados, modo solo lectura por perfil, monitor de actividad (sesiones, bloqueos), dependencias de un objeto, jobs de SQL Agent y respaldo/restauración, pruebas E2E con CDP.
+- **Sin probar en la app real a fondo:** varios servidores, monitor, guardas con SQL dinámico y conteo, filtro/orden de la grilla, llave elegida al editar. Falta avisar al cerrar la ventana o cambiar de conexión con transacciones abiertas, y la confirmación de producción en multi-servidor. «Cambiar conexión» reinicia los servidores agregados.
+- **Propuestas aún sin hacer:** modo solo lectura por perfil, dependencias de un objeto, snippets, formateador SQL, buscar/reemplazar entre pestañas, jobs de SQL Agent y respaldo/restauración, pruebas E2E con CDP.
 
 ## Hecho (resumen)
 
-Editor con intellisense propio, pestañas, archivos `.sql` (abrir, guardar, recientes, asociación, restaurar sesión), perfiles con contraseña en el almacén del SO, explorador con filtros por carpeta y búsqueda en objetos, «Script como», grilla con selección, copia, formatos y visores (binarios, imágenes, JSON, XML, TIFF), exportación en streaming, plan de ejecución estimado y real (gráfico), estadísticas IO/TIME, historial, varios servidores, guardas destructivas (con SQL dinámico y conteo de filas), color y modo producción por conexión, aviso de transacción abierta, exportar tabla/result set, renombrar bases y columnas, edición de datos (celdas, eliminar y agregar filas, también con IDENTITY) en transacción, comparar esquemas / resultados / datos, actualizador por GitHub Releases, instalador NSIS.
+Editor con intellisense propio, pestañas, archivos `.sql` (abrir, guardar, recientes, asociación, restaurar sesión), perfiles con contraseña en el almacén del SO, explorador con filtros por carpeta y búsqueda en objetos, «Script como», grilla con selección, copia, formatos y visores (binarios, imágenes, JSON, XML, TIFF), exportación en streaming, plan de ejecución estimado y real (gráfico), estadísticas IO/TIME, historial, varios servidores, guardas destructivas (con SQL dinámico y conteo de filas), varios servidores (por pestaña y en el explorador), monitor de actividad, orden y filtro de la grilla, edición sin PK (IDENTITY o llave elegida), color y modo producción por conexión, aviso de transacción abierta, exportar tabla/result set, renombrar bases y columnas, edición de datos (celdas, eliminar y agregar filas, también con IDENTITY) en transacción, comparar esquemas / resultados / datos, actualizador por GitHub Releases, instalador NSIS.
