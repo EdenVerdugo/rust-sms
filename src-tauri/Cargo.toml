@@ -1,6 +1,6 @@
 [package]
 name = "sms-app"
-version = "2026.1202.17"
+version = "2026.1203.1"
 edition = "2021"
 license = "MIT"
 
