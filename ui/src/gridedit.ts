@@ -65,7 +65,7 @@ export function literal(v: Value, category: string): string {
   return sqlLiteral(v, category)
 }
 
-export interface Col { name: string; type: string } // type = categoría
+export interface Col { name: string; type: string; identity?: boolean } // type = categoría; identity: columna IDENTITY (solo al insertar con valor explícito)
 export interface RowUpdate { key: Value[]; set: { col: Col; value: Value }[] }
 /** Fila nueva: solo las columnas con valor; sin ninguna va con DEFAULT VALUES (el servidor pone los valores por defecto). */
 export interface RowInsert { cols: { col: Col; value: Value }[] }
@@ -92,8 +92,10 @@ export function buildScript(table: string, keys: Col[], updates: RowUpdate[], de
     out.push(check('El DELETE', k))
   }
   for (const ins of inserts) {
+    // un valor explícito en una columna IDENTITY pide IDENTITY_INSERT, que se apaga justo después
+    const ident = ins.cols.some(c => c.col.identity)
     out.push(ins.cols.length
-      ? `INSERT INTO ${table} (${ins.cols.map(c => q(c.col.name)).join(', ')}) VALUES (${ins.cols.map(c => literal(c.value, c.col.type)).join(', ')}); SET @n = @@ROWCOUNT;`
+      ? `${ident ? `SET IDENTITY_INSERT ${table} ON; ` : ''}INSERT INTO ${table} (${ins.cols.map(c => q(c.col.name)).join(', ')}) VALUES (${ins.cols.map(c => literal(c.value, c.col.type)).join(', ')}); SET @n = @@ROWCOUNT;${ident ? ` SET IDENTITY_INSERT ${table} OFF;` : ''}`
       : `INSERT INTO ${table} DEFAULT VALUES; SET @n = @@ROWCOUNT;`)
     out.push(`IF @n <> 1 BEGIN ROLLBACK TRAN; RAISERROR(N'El INSERT afectó %d filas en vez de 1: se revirtió todo.', 16, 1, @n); RETURN; END`)
   }

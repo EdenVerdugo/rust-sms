@@ -41,6 +41,12 @@ struct Profile {
     #[serde(default = "yes")]
     encrypt: bool,
     save_password: bool,
+    /// color de la conexión (p. ej. rojo para producción); se ve en la barra superior y la de estado
+    #[serde(default)]
+    color: Option<String>,
+    /// producción: las sentencias destructivas se confirman siempre, ignorando Opciones
+    #[serde(default)]
+    prod: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

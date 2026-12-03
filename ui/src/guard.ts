@@ -9,10 +9,14 @@ export interface Finding {
   noWhere: boolean
   /** objeto afectado, tal como está escrito (best-effort) */
   target: string | null
+  /** salió de dentro de EXEC('…') o sp_executesql con texto literal */
+  dynamic?: boolean
+  /** SELECT que cuenta las filas que tocaría (solo UPDATE/DELETE simples de una tabla, sin JOIN, TOP ni OUTPUT) */
+  countSql?: string
 }
 export type Mode = 'all' | 'unfiltered' | 'off'
 
-interface Tok { t: string; up: string; kind: 'w' | 'p' | 'id' | 'str' | 'sym' }
+interface Tok { t: string; up: string; kind: 'w' | 'p' | 'id' | 'str' | 'sym'; s: number; e: number; v?: string } // s/e: posición en el texto; v: contenido de una cadena
 
 function tokenize(sql: string): Tok[] {
   const out: Tok[] = []
@@ -20,6 +24,7 @@ function tokenize(sql: string): Tok[] {
   let i = 0
   while (i < n) {
     const c = sql[i]
+    const s0 = i
     if (/\s/.test(c)) { i++; continue }
     if (c === '-' && sql[i + 1] === '-') { while (i < n && sql[i] !== '\n') i++; continue }
     if (c === '/' && sql[i + 1] === '*') {
@@ -32,8 +37,9 @@ function tokenize(sql: string): Tok[] {
     }
     if (c === "'") { // cadena: '' es una comilla dentro
       i++
-      while (i < n) { if (sql[i] === "'") { if (sql[i + 1] === "'") { i += 2; continue } i++; break } i++ }
-      out.push({ t: "''", up: "''", kind: 'str' })
+      let v = ''
+      while (i < n) { if (sql[i] === "'") { if (sql[i + 1] === "'") { v += "'"; i += 2; continue } i++; break } v += sql[i]; i++ }
+      out.push({ t: "''", up: "''", kind: 'str', s: s0, e: i, v })
       continue
     }
     if (c === '[' || c === '"') { // identificador entre corchetes o comillas
@@ -41,20 +47,20 @@ function tokenize(sql: string): Tok[] {
       let j = i + 1, name = ''
       while (j < n) { if (sql[j] === close) { if (sql[j + 1] === close) { name += close; j += 2; continue } break } name += sql[j]; j++ }
       i = j + 1
-      out.push({ t: name, up: name.toUpperCase(), kind: 'id' })
+      out.push({ t: name, up: name.toUpperCase(), kind: 'id', s: s0, e: i })
       continue
     }
-    if (c === '(' || c === ')') { out.push({ t: c, up: c, kind: 'p' }); i++; continue }
+    if (c === '(' || c === ')') { out.push({ t: c, up: c, kind: 'p', s: s0, e: i + 1 }); i++; continue }
     if (/[A-Za-z_#@]/.test(c)) {
       let j = i + 1
       while (j < n && /[\w#@$]/.test(sql[j])) j++
       const w = sql.slice(i, j)
-      out.push({ t: w, up: w.toUpperCase(), kind: 'w' })
+      out.push({ t: w, up: w.toUpperCase(), kind: 'w', s: s0, e: j })
       i = j
       continue
     }
-    if (/\d/.test(c)) { let j = i + 1; while (j < n && /[\w.]/.test(sql[j])) j++; out.push({ t: sql.slice(i, j), up: sql.slice(i, j), kind: 'str' }); i = j; continue }
-    out.push({ t: c, up: c, kind: 'sym' })
+    if (/\d/.test(c)) { let j = i + 1; while (j < n && /[\w.]/.test(sql[j])) j++; out.push({ t: sql.slice(i, j), up: sql.slice(i, j), kind: 'str', s: s0, e: j }); i = j; continue }
+    out.push({ t: c, up: c, kind: 'sym', s: s0, e: i + 1 })
     i++
   }
   return out
@@ -103,14 +109,17 @@ export function findDestructive(sql: string): Finding[] {
       let j = i + 1
       if (toks[j]?.up === 'TOP') { j++; if (toks[j]?.t === '(') { let d = 0; do { if (toks[j].t === '(') d++; else if (toks[j].t === ')') d--; j++ } while (j < toks.length && d > 0) } else j++; if (toks[j]?.up === 'PERCENT') j++ }
       if (tk.up === 'DELETE' && toks[j]?.up === 'FROM') j++
+      const ownFrom = tk.up === 'DELETE' && toks[j - 1]?.up === 'FROM' ? j - 1 : -1 // el FROM propio de DELETE FROM t
       const target = nameAt(toks, j)
       // hasta dónde llega la sentencia y si trae WHERE a profundidad 0
-      let d = 0, where = false, seenSet = false
-      for (let m = i + 1; m < toks.length; m++) {
+      let d = 0, where = false, seenSet = false, whereAt = -1, complex = toks[i + 1]?.up === 'TOP'
+      let m = i + 1
+      for (; m < toks.length; m++) {
         const x = toks[m]
         if (x.kind === 'p') { d += x.t === '(' ? 1 : -1; continue }
         if (d > 0 || x.kind !== 'w') { if (x.t === ';' && d === 0) break; continue }
-        if (x.up === 'WHERE') where = true
+        if (x.up === 'WHERE' && !where) { where = true; whereAt = m }
+        if ((x.up === 'FROM' && m !== ownFrom) || x.up === 'JOIN' || x.up === 'OUTPUT') complex = true
         if (tk.up === 'UPDATE' && x.up === 'SET' && !seenSet) { seenSet = true; continue }
         if (x.up === 'SET' || STARTERS.has(x.up)) {
           // FROM/JOIN dentro de la sentencia no la corta; sí una sentencia nueva (a menos que sea el INSERT/SELECT de un OUTPUT … INTO)
@@ -118,10 +127,24 @@ export function findDestructive(sql: string): Finding[] {
           break
         }
       }
-      if (!isTempTarget(target)) out.push({ kind: tk.up === 'DELETE' ? 'delete' : 'update', noWhere: !where, target })
+      if (!isTempTarget(target)) {
+        const f: Finding = { kind: tk.up === 'DELETE' ? 'delete' : 'update', noWhere: !where, target }
+        if (target && !complex) {
+          const cond = where ? ' WHERE ' + sql.slice(toks[whereAt].e, toks[m - 1].e).trim() : ''
+          f.countSql = `SELECT COUNT_BIG(*) FROM ${target.split('.').map(p => '[' + p.replace(/]/g, ']]') + ']').join('.')}${cond}`
+        }
+        out.push(f)
+      }
       continue
     }
 
+    if (tk.up === 'EXEC' || tk.up === 'EXECUTE') { // SQL dinámico con texto literal: EXEC('…' + '…') o sp_executesql N'…'
+      let j = i + 1, text = ''
+      if (toks[j]?.t === '(') { for (let d = 0; j < toks.length; j++) { if (toks[j].t === '(') d++; else if (toks[j].t === ')' && --d === 0) break; else if (d === 1 && toks[j].v !== undefined) text += toks[j].v } }
+      else if (toks[j]?.up === 'SP_EXECUTESQL') { j++; if (toks[j]?.up === 'N') j++; text = toks[j]?.v ?? '' }
+      if (text) for (const f of findDestructive(text)) out.push({ ...f, dynamic: true, countSql: undefined })
+      continue
+    }
     if (depth > 0) continue
     if (tk.up === 'TRUNCATE' && next?.up === 'TABLE') {
       const target = nameAt(toks, i + 2)
@@ -149,12 +172,13 @@ export function needsConfirmation(findings: Finding[], mode: Mode): Finding[] {
 const LABEL: Record<Kind, string> = { delete: 'DELETE', update: 'UPDATE', truncate: 'TRUNCATE TABLE', drop: 'DROP', merge: 'MERGE' }
 
 /** Una línea por hallazgo, para el diálogo. */
-export function describe(f: Finding): string {
-  const on = f.target ? ` en ${f.target}` : ''
-  if (f.noWhere) return `${LABEL[f.kind]} sin WHERE${on}: afecta TODAS las filas`
+export function describe(f: Finding, rows?: number | null): string {
+  const on = (f.target ? ` en ${f.target}` : '') + (f.dynamic ? ' (SQL dinámico)' : '')
+  const n = rows == null ? '' : ` (${rows.toLocaleString('es')} ${rows === 1 ? 'fila' : 'filas'} ahora)`
+  if (f.noWhere) return `${LABEL[f.kind]} sin WHERE${on}: afecta TODAS las filas${n}`
   if (f.kind === 'truncate') return `TRUNCATE TABLE${on}: vacía la tabla sin poder deshacerse fila por fila`
   if (f.kind === 'drop') return `DROP${on}: elimina el objeto`
-  return `${LABEL[f.kind]}${on}`
+  return `${LABEL[f.kind]}${on}${n ? ':' + n : ''}`
 }
 
 /** ¿Alguno es de los graves (sin WHERE, TRUNCATE, DROP)? Para pintar la confirmación en rojo. */

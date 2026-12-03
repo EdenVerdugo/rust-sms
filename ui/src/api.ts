@@ -10,6 +10,7 @@ export interface DataSet { columns: string[]; types: string[]; rows: RowStore; n
 export interface Profile {
   id: string; name: string; host: string; port: number; user: string
   database: string | null; trust_cert: boolean; encrypt: boolean; save_password: boolean
+  color?: string | null; prod?: boolean
 }
 export interface Store { last: string | null; profiles: Profile[] }
 

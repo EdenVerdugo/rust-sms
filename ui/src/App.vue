@@ -51,6 +51,7 @@ interface Tab {
   stats: Stats | null // estadísticas IO/TIME de la última consulta
   multi: Multi | null // ejecución en varios servidores (null = solo la conexión de la pestaña)
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
+  tran: number // @@TRANCOUNT de la conexión después de la última ejecución (>0 = transacción abierta)
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
   lang: string // 'sql' o el lenguaje de un texto generado (json, xml, csharp…): solo las pestañas SQL se ejecutan
@@ -195,7 +196,7 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   })
   if (opts.view) viewStates.set(id, opts.view)
   tabs.value.push({
-    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, db, applied: '', lastSql: '',
+    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, tran: 0, db, applied: '', lastSql: '',
     lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
@@ -332,6 +333,10 @@ const ask = (title: string, message: string, choices: Choice[]) => new Promise<s
 async function requestClose(id: string) {
   const t = tabs.value.find(x => x.id === id)
   if (!t) return
+  if (t.tran > 0 && (await ask('Transacción abierta', `«${t.title}» tiene una transacción sin confirmar (@@TRANCOUNT = ${t.tran}). Al cerrar la pestaña se revierte (ROLLBACK).`, [
+    { label: 'Cancelar', value: 'cancel', focus: true },
+    { label: 'Cerrar y revertir', value: 'close', danger: true },
+  ])) !== 'close') return
   // una pestaña sin archivo y vacía se cierra sin preguntar
   if (t.dirty && (t.path || models.get(id)!.getValue().trim() !== '')) {
     const r = await ask('¿Guardar los cambios?', `«${t.title}» tiene cambios sin guardar.`, [
@@ -544,15 +549,25 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
 }
 
 /** Pide confirmación si la consulta tiene sentencias destructivas (según Opciones → Seguridad). true = seguir. */
-async function confirmDestructive(sql: string, where: string): Promise<boolean> {
-  const hits = needsConfirmation(findDestructive(sql), confirmMode())
+async function confirmDestructive(sql: string, where: string, t?: Tab): Promise<boolean> {
+  const prod = !!profile.value?.prod // conexión de producción: se confirma todo, sin importar Opciones
+  const hits = needsConfirmation(findDestructive(sql), prod ? 'all' : confirmMode())
   if (!hits.length) return true
-  const bad = severe(hits)
-  const r = await ask(bad ? '⚠ Sentencia destructiva' : 'Confirmar cambios', `${hits.map(describe).join('\n')}\n\nSe ejecutará en: ${where}`, [
+  const bad = severe(hits) || prod
+  const counts = await Promise.all(hits.map(f => (t && f.countSql ? countRows(t, f.countSql) : null)))
+  const r = await ask(prod ? '⚠ PRODUCCIÓN: sentencia destructiva' : bad ? '⚠ Sentencia destructiva' : 'Confirmar cambios', `${hits.map((f, i) => describe(f, counts[i])).join('\n')}\n\nSe ejecutará en: ${where}`, [
     { label: 'Cancelar', value: 'no', focus: true },
     { label: 'Ejecutar de todas formas', value: 'si', danger: bad, primary: !bad },
   ])
   return r === 'si'
+}
+/** Cuántas filas tocaría un UPDATE/DELETE, contadas ahora con un SELECT en la misma sesión. null si no se pudo (variables, permisos…) o tardó más de 5 s. */
+async function countRows(t: Tab, sql: string): Promise<number | null> {
+  const timer = setTimeout(() => void cancel(t.id), 5000)
+  try {
+    const n = (await execute(t.id, sql, t.db, true))[0]?.rows[0]?.[0]
+    return n == null ? null : Number(n)
+  } catch { return null } finally { clearTimeout(timer) }
 }
 const whereOf = (t: Tab) => `${profile.value?.name ?? ''} / ${t.db || '(base actual)'}`
 
@@ -568,7 +583,7 @@ async function run() {
   const sql = selectedSql()
   if (!sql) return
   t.running = true // mientras se confirma no se admite otra ejecución
-  if (!(await confirmDestructive(sql, whereOf(t)))) { t.running = false; return }
+  if (!(await confirmDestructive(sql, whereOf(t), t))) { t.running = false; return }
   t.lastSql = sql
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
@@ -580,8 +595,9 @@ async function run() {
   if (cancelled) return
   if (truncated) { t.applied = ''; return }
   try {
-    const [[[name]]] = (await execute(t.id, 'SELECT DB_NAME()', t.db)).map(r => r.rows)
+    const [[[name, tran]]] = (await execute(t.id, 'SELECT DB_NAME(), @@TRANCOUNT', t.db)).map(r => r.rows)
     t.db = t.applied = String(name)
+    t.tran = Number(tran) || 0
   } catch { /* cancelado o sin conexión */ }
 }
 
@@ -926,10 +942,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
   <div class="app">
     <Connections v-if="!connected" @connected="onConnected" @update="installUpdate" />
 
-    <header class="top">
+    <header class="top" :style="profile?.color ? { boxShadow: `inset 0 -3px 0 ${profile.color}` } : undefined">
       <span class="logo">SQL</span><b>rust-sms</b>
       <MenuBar :menus="menus" />
-      <div v-if="profile" class="pill"><i class="dot" />{{ profile.name }} <small>{{ profile.host }},{{ profile.port }}</small></div>
+      <div v-if="profile" class="pill"><i class="dot" :style="profile.color ? { background: profile.color } : undefined" />{{ profile.name }} <b v-if="profile.prod" class="prodtag">PROD</b> <small>{{ profile.host }},{{ profile.port }}</small></div>
       <span class="sp" />
       <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? updText : `⬆ Actualizar a ${update.version}` }}</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
@@ -1039,9 +1055,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       </section>
     </div>
 
-    <footer class="status">
+    <footer class="status" :style="profile?.color ? { background: profile.color } : undefined">
       <span><i :class="['dot', { off: !connected }]" />{{ profile ? profile.name : 'Sin conexión' }}</span>
       <span v-if="cur?.db">▤ {{ cur.db }}</span>
+      <span v-if="cur?.tran" class="tran" title="La conexión de esta pestaña tiene una transacción sin confirmar: haz COMMIT o ROLLBACK">⚠ Transacción abierta ({{ cur.tran }})</span>
       <span class="sp" />
       <span :class="{ bad: cur?.err }">{{ statusText }}</span>
     </footer>
@@ -1059,6 +1076,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 .update { margin-right: 8px; padding: 3px 12px; border-radius: 14px; background: var(--accent, #3b82f6); color: #fff; border: 0; cursor: pointer; }
 .update:disabled { opacity: .6; cursor: default; }
 .pill { display: flex; align-items: center; margin-left: 12px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
+.prodtag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: #b91c1c; color: #fff; font-size: 10px; }
 .pill small { margin-left: 6px; color: var(--muted); }
 
 .main { display: flex; flex: 1; min-height: 0; }
@@ -1110,6 +1128,7 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 
 .status { display: flex; align-items: center; gap: 18px; height: 24px; padding: 0 12px; background: var(--accent); color: #fff; font-size: 12px; }
 .status .bad { font-weight: 600; }
+.status .tran { padding: 0 8px; border-radius: 3px; background: #facc15; color: #000; font-weight: 600; }
 .status .dot { background: #fff; }
 .status .dot.off { background: #ffffff80; }
 </style>

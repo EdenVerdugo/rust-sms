@@ -17,8 +17,9 @@ const err = ref('')
 const askPassword = ref(false) // el perfil no tiene contraseña guardada
 const pwInput = ref<HTMLInputElement>()
 
+const COLORS = ['#b91c1c', '#c2410c', '#15803d', '#0e7490', '#7e22ce', '#475569']
 function blank(): Profile {
-  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true }
+  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true, color: null, prod: false }
 }
 
 const isNew = computed(() => !profiles.value.some(p => p.id === form.value.id))
@@ -149,6 +150,11 @@ onMounted(() => refresh())
           </label>
         </div>
         <label>Base de datos inicial <input :value="form.database ?? ''" placeholder="(opcional)" @input="form.database = ($event.target as HTMLInputElement).value" /></label>
+        <div class="colors" role="radiogroup" aria-label="Color de la conexión">
+          Color
+          <button v-for="c in [null, ...COLORS]" :key="c ?? 'none'" type="button" :class="['sw', { on: (form.color ?? null) === c }]" :style="{ background: c ?? 'transparent' }" :title="c ? c : 'Sin color'" :aria-checked="(form.color ?? null) === c" role="radio" @click="form.color = c" />
+        </div>
+        <label class="check"><input v-model="form.prod" type="checkbox" /> Producción: confirmar siempre las sentencias destructivas (UPDATE, DELETE, DROP…)</label>
         <label class="check"><input v-model="form.save_password" type="checkbox" /> Guardar contraseña en este equipo (almacén seguro de Windows)</label>
         <label class="check"><input v-model="form.trust_cert" type="checkbox" :disabled="!form.encrypt" /> Confiar en el certificado del servidor</label>
         <label class="check"><input v-model="form.encrypt" type="checkbox" /> Cifrar la conexión (TLS)</label>
@@ -196,6 +202,9 @@ label input { color: var(--text); font-size: 13px; }
 .row { display: flex; gap: 12px; }
 .grow { flex: 1; }
 .port { width: 100px; }
+.colors { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.sw { width: 20px; height: 20px; padding: 0; border: 2px solid var(--border); border-radius: 50%; cursor: pointer; }
+.sw.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel) inset; }
 .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
 .okmsg { padding: 8px 10px; border-radius: 5px; background: #14352a; color: #7ee2a8; word-break: break-word; }
 .actions button + button { margin-left: 8px; }

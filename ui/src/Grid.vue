@@ -216,7 +216,7 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
 // Se puede editar si el resultado sale de una sola tabla y trae su llave primaria. Los cambios quedan pendientes (marcados) y se
 // aplican juntos desde «Revisar y aplicar», en una transacción.
 
-interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; canInsert: boolean[]; auto: boolean[]; nullable: boolean[]; label: string }
+interface Plan { tableRef: string; keys: ECol[]; keyIdx: number[]; canEdit: boolean[]; canInsert: boolean[]; auto: boolean[]; identity: boolean[]; nullable: boolean[]; label: string }
 const plan = ref<Plan | null>(null)
 const why = ref('') // por qué es de solo lectura
 const editing = ref(false)
@@ -278,8 +278,9 @@ async function analyze() {
       keys: keyIdx.map(i => ({ name: props.rs.columns[i], type: props.rs.types[i] })),
       keyIdx,
       canEdit,
-      // una fila nueva puede llevar también la llave (salvo IDENTITY, que pone el servidor)
-      canInsert: props.rs.columns.map((name, i) => { const col = t.cols.find(c => eq(c.name, name)); return !!col && !col.identity && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type) }),
+      // una fila nueva puede llevar también la llave, incluso IDENTITY (con IDENTITY_INSERT); sin valor lo pone el servidor
+      canInsert: props.rs.columns.map((name, i) => { const col = t.cols.find(c => eq(c.name, name)); return !!col && !col.computed && isEditableType(props.rs.types[i]) && !/^(timestamp|rowversion)$/i.test(col.type) }),
+      identity: props.rs.columns.map(name => !!t.cols.find(c => eq(c.name, name))?.identity),
       auto: props.rs.columns.map(name => { const c = t.cols.find(c => eq(c.name, name)); return !!c?.identity || !!c?.computed }),
       nullable: props.rs.columns.map(name => t.cols.find(c => eq(c.name, name))?.nullable ?? true),
       label: `${t.schema}.${t.name}`,
@@ -401,7 +402,7 @@ function openReview() {
   const keyOf = (r: number) => p.keyIdx.map(i => props.rs.rows.get(r, i))
   const updates = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([r, sets]) => ({ key: keyOf(r), set: sets.sort((a, b) => a.c - b.c).map(s => ({ col: s.col, value: s.value })) }))
   const deletes = [...removed.value].sort((a, b) => a - b).map(keyOf)
-  const inserts = added.value.map(row => ({ cols: row.map((v, c) => ({ col: { name: props.rs.columns[c], type: props.rs.types[c] }, value: v, c })).filter(x => x.value !== undefined).map(x => ({ col: x.col, value: x.value })) }))
+  const inserts = added.value.map(row => ({ cols: row.map((v, c) => ({ col: { name: props.rs.columns[c], type: props.rs.types[c], identity: p.identity[c] }, value: v, c })).filter(x => x.value !== undefined).map(x => ({ col: x.col, value: x.value })) }))
   review.value = { script: buildScript(p.tableRef, p.keys, updates, deletes, inserts), updates: updates.length, deletes: deletes.length, inserts: inserts.length, error: '', busy: false }
 }
 
@@ -415,6 +416,9 @@ async function applyReview() {
     rv.busy = false
     rv.error = String(e)
     return
+  } finally {
+    // si el script falla a medias (o hace RETURN) IDENTITY_INSERT queda encendido en la sesión: se apaga siempre
+    if (plan.value && /IDENTITY_INSERT/.test(rv.script)) await props.apply(`SET IDENTITY_INSERT ${plan.value.tableRef} OFF`).catch(() => { /* ya estaba apagado */ })
   }
   // lo aplicado pasa a verse como dato normal; las filas eliminadas quedan tachadas hasta volver a ejecutar la consulta
   const d = new Map(done.value)
@@ -820,7 +824,7 @@ function fit(i: number) {
         <button class="sm primary" @click="openReview">Revisar y aplicar…</button>
         <button class="sm" @click="discard">Descartar</button>
       </template>
-      <button v-if="editing && plan.canInsert.some(Boolean)" class="sm" title="Agrega una fila nueva al final: las columnas que dejes sin llenar usan su valor por defecto o IDENTITY" @click="addRow">＋ Nueva fila</button>
+      <button v-if="editing && plan.canInsert.some(Boolean)" class="sm" title="Agrega una fila nueva al final: las columnas que dejes sin llenar usan su valor por defecto o IDENTITY; una columna IDENTITY con valor se inserta con IDENTITY_INSERT" @click="addRow">＋ Nueva fila</button>
       <button :class="['sm', { on: editing }]" :disabled="editing && changes > 0" :title="editing ? (changes ? 'Aplica o descarta los cambios pendientes primero' : 'Volver a solo lectura') : `Editar celdas de ${plan.label}: doble clic o F2; los cambios se aplican juntos al final`" @click="toggleEdit">✎ {{ editing ? 'Terminar edición' : 'Editar datos' }}</button>
     </template>
     <span v-else-if="why" class="ro" :title="why">🔒 Solo lectura</span>

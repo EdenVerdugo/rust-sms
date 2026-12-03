@@ -3719,7 +3719,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "sms-app"
-version = "2026.1202.14"
+version = "2026.1202.16"
 dependencies = [
  "encoding_rs",
  "keyring",

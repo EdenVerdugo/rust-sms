@@ -68,4 +68,9 @@ assert.match(ins, /RAISERROR\(N'El INSERT afectó %d filas en vez de 1/)
 // sin inserts el script es el de siempre
 assert.ok(!buildScript('[t]', keys, [], [[1]]).includes('INSERT'))
 
+// IDENTITY con valor explícito: IDENTITY_INSERT se enciende y se apaga alrededor de ese INSERT, y solo de ese
+const idIns = buildScript('[dbo].[T]', keys, [], [], [{ cols: [{ col: { name: 'Id', type: 'int', identity: true }, value: 7 }, { col: { name: 'A', type: 'string' }, value: 'x' }] }, { cols: [{ col: { name: 'A', type: 'string' }, value: 'y' }] }])
+assert.match(idIns, /SET IDENTITY_INSERT \[dbo\]\.\[T\] ON; INSERT INTO \[dbo\]\.\[T\] \(\[Id\], \[A\]\) VALUES \(7, N'x'\); SET @n = @@ROWCOUNT; SET IDENTITY_INSERT \[dbo\]\.\[T\] OFF;/)
+assert.equal(idIns.match(/IDENTITY_INSERT/g)!.length, 2)
+
 console.log('gridedit: ok')

@@ -64,4 +64,22 @@ assert.ok(severe(fs)); assert.ok(!severe(findDestructive('DELETE FROM t WHERE id
 assert.match(describe(findDestructive('DELETE FROM t')[0]), /DELETE sin WHERE en t: afecta TODAS/)
 assert.match(describe(findDestructive('DROP TABLE t')[0]), /DROP en t/)
 
+// SQL dinámico con texto literal
+assert.deepEqual(kinds("EXEC('DELETE FROM t')"), ['delete!:t'])
+assert.deepEqual(kinds("EXEC ('DELETE FROM ' + 't WHERE id = 1')"), ['delete:t'])
+assert.deepEqual(kinds("EXEC sp_executesql N'UPDATE t SET a = ''x'' WHERE id = 1'"), ['update:t'])
+assert.deepEqual(kinds('EXEC(@sql)'), []) // texto desconocido: no se puede ver
+assert.ok(findDestructive("EXEC('DROP TABLE x')")[0].dynamic)
+assert.match(describe(findDestructive("EXEC('DELETE FROM t')")[0]), /SQL dinámico/)
+
+// consulta de conteo: solo para UPDATE/DELETE simples
+const cnt = (sql: string) => findDestructive(sql)[0].countSql
+assert.equal(cnt('DELETE FROM dbo.Clientes'), 'SELECT COUNT_BIG(*) FROM [dbo].[Clientes]')
+assert.equal(cnt("DELETE FROM dbo.Clientes WHERE id = 5 AND n = 'a;b'"), "SELECT COUNT_BIG(*) FROM [dbo].[Clientes] WHERE id = 5 AND n = 'a;b'")
+assert.equal(cnt('UPDATE [Mi Tabla] SET a = 1 WHERE b = 2; SELECT 1'), 'SELECT COUNT_BIG(*) FROM [Mi Tabla] WHERE b = 2')
+assert.equal(cnt('UPDATE a SET x = 1 FROM a JOIN b ON a.id = b.id'), undefined)
+assert.equal(cnt('DELETE TOP (5) FROM t'), undefined)
+assert.equal(cnt('DELETE FROM t OUTPUT deleted.* WHERE x = 1'), undefined)
+assert.match(describe(findDestructive('DELETE FROM t')[0], 12345), /TODAS las filas \(12.345 filas ahora\)/)
+
 console.log('guard: ok')
