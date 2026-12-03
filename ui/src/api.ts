@@ -69,6 +69,8 @@ export async function execute(tab: string, sql: string, db?: string, noRetry?: b
 
 export const cancel = (tab: string) => invoke<void>('cancel', { tab })
 export const closeTab = (tab: string) => invoke<void>('close_tab', { tab })
+/** Cambia el servidor de una pestaña: sus consultas siguientes van a ese perfil (null = la conexión activa) con una conexión nueva. */
+export const setTabProfile = (tab: string, profile: string | null) => invoke<void>('set_tab_profile', { tab, profile })
 
 export type ExportEv = { kind: 'progress'; rows: number } | { kind: 'done'; rows: number } | { kind: 'error'; message: string } | { kind: 'cancelled' }
 
@@ -76,11 +78,11 @@ export type ExportEv = { kind: 'progress'; rows: number } | { kind: 'done'; rows
  * Ejecuta la consulta en una conexión propia y la escribe directo en `path` (sin tope de filas, sin pasar por la UI).
  * `on` recibe el avance; la promesa se resuelve con el evento final: done, error o cancelled.
  */
-export function exportToFile(sql: string, path: string, format: 'csv' | 'json', db: string, on: (e: ExportEv) => void) {
+export function exportToFile(sql: string, path: string, format: 'csv' | 'json', db: string, on: (e: ExportEv) => void, profile?: string) {
   return new Promise<ExportEv>(resolve => {
     const ch = new Channel<ExportEv>()
     ch.onmessage = e => (e.kind === 'progress' ? on(e) : resolve(e))
-    invoke<void>('export_to_file', { sql, path, format, initDb: db || null, onEvent: ch }).catch(e => resolve({ kind: 'error', message: String(e) }))
+    invoke<void>('export_to_file', { sql, path, format, initDb: db || null, profile: profile ?? null, onEvent: ch }).catch(e => resolve({ kind: 'error', message: String(e) }))
   })
 }
 

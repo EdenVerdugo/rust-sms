@@ -5,7 +5,7 @@ import { cancelExport, exportToFile } from './api'
 
 // Exportar una consulta a un archivo: la consulta se vuelve a ejecutar en una conexión propia y se escribe en streaming,
 // sin el tope de filas de Opciones y sin cargar el resultado en memoria.
-const props = defineProps<{ sql: string; db: string; name: string }>()
+const props = defineProps<{ sql: string; db: string; name: string; profile?: string }>()
 const emit = defineEmits<{ close: []; done: [message: string] }>()
 
 const format = ref<'csv' | 'json'>('csv')
@@ -29,7 +29,7 @@ async function start() {
   secs.value = 0
   phase.value = 'running'
   timer = setInterval(() => secs.value++, 1000)
-  const r = await exportToFile(props.sql, p, format.value, props.db, e => { if (e.kind === 'progress') rows.value = e.rows })
+  const r = await exportToFile(props.sql, p, format.value, props.db, e => { if (e.kind === 'progress') rows.value = e.rows }, props.profile)
   clearInterval(timer)
   if (r.kind === 'done') {
     rows.value = r.rows

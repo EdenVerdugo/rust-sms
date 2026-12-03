@@ -20,6 +20,8 @@ struct App {
     running: StdMutex<HashMap<String, AbortHandle>>,
     /// contraseñas de los perfiles ya usados en esta sesión (las que se escribieron y no están en el almacén del SO): para ejecutar en varios servidores
     pw: StdMutex<HashMap<String, String>>,
+    /// pestaña → perfil en el que ejecuta (cuando no usa la conexión activa); lo fija `set_tab_profile`
+    tab_profile: StdMutex<HashMap<String, String>>,
 }
 
 fn s(e: impl ToString) -> String {
@@ -177,6 +179,20 @@ async fn unlock_profile(app: AppHandle, id: String, password: String, state: Sta
     Ok(())
 }
 
+/// Cambia el servidor de una pestaña: sus consultas siguientes van al perfil dado (None = la conexión activa) y su conexión actual se suelta.
+#[tauri::command]
+async fn set_tab_profile(tab: String, profile: Option<String>, app: State<'_, App>) -> Result<(), String> {
+    {
+        let mut m = app.tab_profile.lock().unwrap();
+        match profile {
+            Some(p) => m.insert(tab.clone(), p),
+            None => m.remove(&tab),
+        };
+    }
+    app.conns.lock().await.remove(&tab);
+    Ok(())
+}
+
 #[tauri::command]
 async fn disconnect(state: State<'_, App>) -> Result<(), String> {
     for h in state.running.lock().unwrap().values() {
@@ -184,6 +200,7 @@ async fn disconnect(state: State<'_, App>) -> Result<(), String> {
     }
     *state.cfg.lock().await = None;
     state.conns.lock().await.clear();
+    state.tab_profile.lock().unwrap().clear();
     Ok(())
 }
 
@@ -202,6 +219,7 @@ async fn execute(
     handle: AppHandle,
     app: State<'_, App>,
 ) -> Result<(), String> {
+    let profile = profile.or_else(|| app.tab_profile.lock().unwrap().get(&tab).cloned());
     let r = match profile.as_deref().map(|id| profile_cfg(&handle, app.inner(), id)).transpose() {
         Ok(cfg) => exec(tab, sql, max_rows, init_db, no_retry.unwrap_or(false), cfg, on_event.clone(), app.inner()).await,
         Err(e) => Err(e),
@@ -281,6 +299,7 @@ fn cancel(tab: String, app: State<'_, App>) {
 async fn close_tab(tab: String, app: State<'_, App>) -> Result<(), String> {
     // también las conexiones de sus destinos en modo varios servidores ("pestaña::perfil::base")
     let sub = format!("{tab}::");
+    app.tab_profile.lock().unwrap().remove(&tab);
     app.conns.lock().await.retain(|k, _| *k != tab && !k.starts_with(&sub));
     for (k, h) in app.running.lock().unwrap().iter() {
         if k.starts_with(&sub) {
@@ -341,13 +360,18 @@ async fn export_to_file(
     path: String,
     format: sms_core::Format,
     init_db: Option<String>,
+    profile: Option<String>, // perfil en el que ejecutar; sin él, la conexión activa
     on_event: Channel<ExportEvent>,
+    handle: AppHandle,
     app: State<'_, App>,
 ) -> Result<(), String> {
     if app.running.lock().unwrap().contains_key(EXPORT_KEY) {
         return Err("ya hay una exportación en curso".into());
     }
-    let cfg = app.cfg.lock().await.clone().ok_or("sin conexión")?;
+    let cfg = match profile {
+        Some(id) => profile_cfg(&handle, app.inner(), &id)?,
+        None => app.cfg.lock().await.clone().ok_or("sin conexión")?,
+    };
     let mut db = match fresh(&cfg, &init_db).await {
         Ok(d) => d,
         Err(e) => {
@@ -612,7 +636,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, execute, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())

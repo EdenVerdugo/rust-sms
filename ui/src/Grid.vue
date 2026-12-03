@@ -22,7 +22,7 @@ import { detectKind, isImageUrl, prettyJson, prettyXml } from './pretty'
 import ValueViewer from './ValueViewer.vue'
 
 // sql = consulta que produjo el resultado (de ahí sale la tabla de origen); db = base activa de la pestaña
-const props = defineProps<{ rs: DataSet; sql?: string; db?: string; apply?: (script: string) => Promise<void> }>()
+const props = defineProps<{ rs: DataSet; sql?: string; db?: string; server?: string; apply?: (script: string) => Promise<void> }>()
 const emit = defineEmits<{ open: [title: string, text: string, language: string]; notify: [message: string] }>()
 
 const RH = 24, W = 160, RN = 48 // alto de fila fijo (permite virtualizar), ancho por defecto, ancho del número de fila
@@ -199,7 +199,7 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
   const db = ref.database ?? props.db
   if (!db) return 'No se conoce la base de datos activa.'
   try {
-    const cat = await getCatalog(db)
+    const cat = await getCatalog(db, props.server)
     const t = cat.tables.find(x => eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => eq(x.name, ref.table))
     if (!t) return `No se encontró ${ref.table} en ${db}.`
     const pk = t.cols.filter(c => c.pk).map(c => c.name)
@@ -261,7 +261,7 @@ async function analyze() {
   const db = ref?.database ?? props.db
   if (!ref || !db) { why.value = 'No se pudo determinar la tabla de origen.'; return }
   try {
-    const cat = await getCatalog(db)
+    const cat = await getCatalog(db, props.server)
     const t = cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => x.kind === 'Table' && eq(x.name, ref.table))
     if (!t) { why.value = `${ref.table} no es una tabla (las vistas no se editan).`; return }
     const pk = t.cols.filter(c => c.pk).map(c => c.name)
@@ -474,7 +474,7 @@ async function toEndpointCode() {
   if (exec) {
     if (!props.db) return notify('No se conoce la base de datos activa.')
     try {
-      const cat = await getCatalog(props.db)
+      const cat = await getCatalog(props.db, props.server)
       routine = cat.routines.find(r => r.kind === 'Procedure' && eq(r.name, exec.name) && (!exec.schema || eq(r.schema, exec.schema)))
     } catch { /* sin catálogo: se genera sin parámetros */ }
     if (!routine) return notify(`No se encontró el procedimiento ${exec.name} en esta base.`)

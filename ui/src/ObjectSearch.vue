@@ -8,10 +8,10 @@ import { monaco } from './monaco'
 import { KINDS, LIMIT, searchSql, toHit, type Hit, type Kind } from './objsearch'
 import { scriptCreateTable } from './scriptgen'
 
-const props = defineProps<{ dbs: string[]; db: string }>()
+const props = defineProps<{ dbs: string[]; db: string; profile?: string }>()
 const emit = defineEmits<{ close: []; open: [sql: string, db: string] }>()
 
-const TAB = '_explorer'
+const TAB = '_explorer' + (props.profile ? '::' + props.profile : '') // la conexión se identifica por la clave: una por servidor
 const KIND_LABEL: Record<Kind, string> = { Table: 'Tabla', View: 'Vista', Procedure: 'Procedimiento', Function: 'Función' }
 const MATCH_LABEL = { Name: 'Nombre', Column: 'Columna', Body: 'Cuerpo' }
 
@@ -37,7 +37,7 @@ async function search() {
   if (!sql) return
   busy.value = true; err.value = ''; sel.value = null
   try {
-    const [rs] = await execute(TAB, sql)
+    const [rs] = await execute(TAB, sql, undefined, undefined, props.profile || undefined)
     if (my !== searchSeq) return
     hits.value = (rs?.rows ?? []).map(toHit)
     searched.value = text.value.trim()
@@ -58,7 +58,7 @@ const perr = ref('')
 let seq = 0
 
 async function definitionOf(h: Hit) {
-  return h.kind === 'Table' ? scriptCreateTable(await loadTableDdl(sdb.value, h.schema, h.name)) : loadDefinition(sdb.value, h.schema, h.name, TAB)
+  return h.kind === 'Table' ? scriptCreateTable(await loadTableDdl(sdb.value, h.schema, h.name, props.profile || undefined)) : loadDefinition(sdb.value, h.schema, h.name, TAB, props.profile || undefined)
 }
 
 watch(sel, async h => {

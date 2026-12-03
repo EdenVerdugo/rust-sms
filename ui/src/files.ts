@@ -49,9 +49,10 @@ export interface SavedTab {
   stamp: Stamp | null // marca del archivo cuando se leyó o guardó: permite avisar si cambió mientras la app estaba cerrada
   db: string
   multi?: { profileId: string; db: string }[] | null // destinos de «varios servidores»
+  server?: string | null // perfil en el que ejecuta la pestaña (null/ausente = el servidor activo)
   view: unknown // estado de vista de Monaco (cursor, selección, scroll)
 }
-export interface Session { v: 1; profileId: string | null; active: number; tabs: SavedTab[] }
+export interface Session { v: 1; profileId: string | null; active: number; tabs: SavedTab[]; servers?: string[] /* servidores agregados al explorador */ }
 
 export async function loadSession(): Promise<Session | null> {
   try {

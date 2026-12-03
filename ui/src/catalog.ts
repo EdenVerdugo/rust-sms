@@ -5,7 +5,7 @@ import type { Catalog, Col, Param, Routine, Table } from './sql/intellisense.ts'
 
 const TTL = 3 * 60_000
 const FAIL_TTL = 10_000 // una base inaccesible no se reintenta en cada tecla ni en cada hover
-const TAB = '_catalog' // conexión propia: no compite con el explorador ni con las pestañas
+const TAB = '_catalog' // conexión propia: no compite con el explorador ni con las pestañas (una por servidor)
 
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const yes = (v: Value) => v === true || v === 1 || v === '1'
@@ -40,9 +40,10 @@ LEFT JOIN ${q(db)}.sys.types ty ON ty.user_type_id = p.user_type_id
 WHERE o.type IN ('P', 'FN', 'IF', 'TF') AND o.is_ms_shipped = 0
 ORDER BY s.name, o.name, p.parameter_id`
 
-async function load(db: string): Promise<Catalog> {
-  const [t] = await execute(TAB, tablesSql(db))
-  const [r] = await execute(TAB, routinesSql(db))
+async function load(db: string, profile?: string): Promise<Catalog> {
+  const tab = profile ? `${TAB}::${profile}` : TAB
+  const [t] = await execute(tab, tablesSql(db), undefined, undefined, profile)
+  const [r] = await execute(tab, routinesSql(db), undefined, undefined, profile)
 
   const tables: Table[] = []
   let cur: Table | undefined
@@ -72,18 +73,21 @@ async function load(db: string): Promise<Catalog> {
 
 const cache = new Map<string, { at: number; p: Promise<Catalog>; failed?: boolean }>()
 
-export function getCatalog(db: string): Promise<Catalog> {
-  const key = db.toLowerCase()
+const keyOf = (db: string, profile?: string) => `${profile ?? ''}|${db.toLowerCase()}`
+
+/** `profile`: servidor guardado en el que leer (sin él, la conexión activa). */
+export function getCatalog(db: string, profile?: string): Promise<Catalog> {
+  const key = keyOf(db, profile)
   const hit = cache.get(key)
   if (hit && Date.now() - hit.at < (hit.failed ? FAIL_TTL : TTL)) return hit.p
-  const entry: { at: number; p: Promise<Catalog>; failed?: boolean } = { at: Date.now(), p: load(db) }
+  const entry: { at: number; p: Promise<Catalog>; failed?: boolean } = { at: Date.now(), p: load(db, profile) }
   entry.p.catch(() => { entry.failed = true })
   cache.set(key, entry)
   return entry.p
 }
 
 /** Fuerza la relectura (tras DDL o al refrescar el explorador). Sin argumento: todas las bases. */
-export function invalidate(db?: string) {
-  if (db) cache.delete(db.toLowerCase())
+export function invalidate(db?: string, profile?: string) {
+  if (db) cache.delete(keyOf(db, profile))
   else cache.clear()
 }

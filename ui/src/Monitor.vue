@@ -5,16 +5,18 @@ import ConfirmDialog from './ConfirmDialog.vue'
 
 // Monitor de actividad: sesiones de usuario del servidor (sys.dm_exec_sessions), qué ejecutan, quién bloquea a quién y transacciones abiertas.
 // Corre en una conexión propia. Sin el permiso VIEW SERVER STATE el servidor solo muestra la sesión propia.
+const props = defineProps<{ profile?: string }>() // servidor a monitorear (vacío = el activo)
 const emit = defineEmits<{ close: [] }>()
-const TAB = '_monitor'
+const TAB = '_monitor' + (props.profile ? '::' + props.profile : '')
 
 const SQL = `
-SELECT s.session_id, s.status, s.login_name, s.host_name, s.program_name, DB_NAME(ISNULL(r.database_id, s.database_id)),
+SELECT s.session_id, s.status, s.login_name, s.host_name, s.program_name, DB_NAME(sp.dbid),
   r.command, r.wait_type, r.wait_time, ISNULL(r.blocking_session_id, 0), s.cpu_time, s.logical_reads, r.total_elapsed_time,
   ISNULL(tx.n, 0), LEFT(t.text, 4000)
 FROM sys.dm_exec_sessions s
 LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
 LEFT JOIN sys.dm_exec_connections c ON c.session_id = s.session_id
+LEFT JOIN sys.sysprocesses sp ON sp.spid = s.session_id AND sp.ecid = 0 -- la base: dm_exec_sessions.database_id no existe antes de SQL 2012
 LEFT JOIN (SELECT session_id, COUNT(*) n FROM sys.dm_tran_session_transactions GROUP BY session_id) tx ON tx.session_id = s.session_id
 OUTER APPLY sys.dm_exec_sql_text(ISNULL(r.sql_handle, c.most_recent_sql_handle)) t
 WHERE s.is_user_process = 1 AND s.session_id <> @@SPID
@@ -38,7 +40,7 @@ async function load() {
   if (busy.value) return
   busy.value = true
   try {
-    const [rs] = await execute(TAB, SQL)
+    const [rs] = await execute(TAB, SQL, undefined, undefined, props.profile)
     rows.value = (rs?.rows ?? []).map(r => ({ id: n(r[0]), status: s(r[1]).trim(), login: s(r[2]), host: s(r[3]), app: s(r[4]), db: s(r[5]), cmd: s(r[6]), wait: s(r[7]), waitMs: n(r[8]), blockedBy: n(r[9]), cpu: n(r[10]), reads: n(r[11]), ms: r[12] == null ? null : n(r[12]), tran: n(r[13]), text: s(r[14]) }))
     err.value = ''
     at.value = new Date().toLocaleTimeString()
@@ -59,7 +61,7 @@ async function kill(r: Row, v: string) {
   ask.value = null
   if (v !== 'kill') return
   try {
-    await execute(TAB, `KILL ${Math.trunc(r.id)}`) // id numérico: no hay texto del usuario en el comando
+    await execute(TAB, `KILL ${Math.trunc(r.id)}`, undefined, undefined, props.profile) // id numérico: no hay texto del usuario en el comando
     err.value = ''
   } catch (e) { err.value = `No se pudo terminar la sesión ${r.id}: ${e}` }
   await load()
@@ -125,7 +127,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
 
 <style scoped>
 .overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
-.mon { display: flex; flex-direction: column; width: min(1200px, 96vw); height: min(680px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
+.mon { display: flex; flex-direction: column; width: min(1200px, 96vw); height: min(680px, 90vh); min-width: 700px; min-height: 400px; max-width: 98vw; max-height: 96vh; resize: both; overflow: hidden; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 16px; white-space: nowrap; }
 header input[type='text'], header input:not([type]) { flex: 1; min-width: 0; }

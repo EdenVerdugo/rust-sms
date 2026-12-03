@@ -13,7 +13,9 @@ import { alterFromCreate, fullName, scriptCreateTable, scriptDelete, scriptDrop,
 type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col' | 'sec' | 'meta'
 interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[]; filter?: string; trigger?: boolean; table?: string }
 
-const props = defineProps<{ connected: boolean; connKey: string }>()
+// `profile`: servidor de este explorador (vacío = el activo). Con varios servidores hay un explorador por cada uno.
+const props = defineProps<{ connected: boolean; connKey: string; profile?: string }>()
+const pf = props.profile || undefined
 const emit = defineEmits<{
   open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; compareData: [db: string, table: string]
   exportTable: [sql: string, db: string, name: string]
@@ -21,7 +23,7 @@ const emit = defineEmits<{
   dragdrop: [text: string, x: number, y: number]
 }>()
 
-const TAB = '_explorer'
+const TAB = '_explorer' + (props.profile ? '::' + props.profile : '')
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const lit = (s: string) => s.replace(/'/g, "''")
 const roots = ref<N[]>([])
@@ -42,7 +44,7 @@ const node = (p: Partial<N> & Pick<N, 'label' | 'kind' | 'db'>): N => ({ open: f
 
 const str = (rs: { rows: unknown[][] } | undefined) => (rs?.rows ?? []).map(r => r.map(String))
 async function rows(sql: string) {
-  const [rs] = await execute(TAB, sql)
+  const [rs] = await execute(TAB, sql, undefined, undefined, pf)
   return str(rs)
 }
 
@@ -77,7 +79,7 @@ function persist() {
 
 async function load() {
   err.value = ''
-  invalidate() // refrescar el explorador también relee el catálogo del autocompletado
+  invalidate(undefined, pf) // refrescar el explorador también relee el catálogo del autocompletado
   try {
     const names = (await rows('SELECT name FROM sys.databases ORDER BY name')).map(r => r[0])
     roots.value = names.map(name => node({ label: name, kind: 'db', db: name }))
@@ -132,10 +134,10 @@ async function doRename(n: N, to: string) {
   try {
     err.value = ''
     const old = `${q(n.schema!)}.${q(n.name!)}`
-    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(old)}', N'${lit(to)}', N'OBJECT'`)
+    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(old)}', N'${lit(to)}', N'OBJECT'`, undefined, undefined, pf)
     n.name = to
     n.label = `${n.schema}.${to}`
-    invalidate(n.db) // el autocompletado debe ver el nombre nuevo
+    invalidate(n.db, pf) // el autocompletado debe ver el nombre nuevo
   } catch (e) { err.value = String(e) }
 }
 
@@ -147,10 +149,10 @@ async function doRenameCol(n: N, to: string) {
   if (NO_NAME.test(to) || to !== to.trim()) { err.value = 'El nombre nuevo no puede llevar puntos, corchetes ni comillas.'; return }
   try {
     err.value = ''
-    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(`${q(n.schema!)}.${q(n.table!)}.${q(n.name!)}`)}', N'${lit(to)}', N'COLUMN'`)
+    await execute(TAB, `USE ${q(n.db)}; EXEC sp_rename N'${lit(`${q(n.schema!)}.${q(n.table!)}.${q(n.name!)}`)}', N'${lit(to)}', N'COLUMN'`, undefined, undefined, pf)
     n.label = to + n.label.slice(n.name!.length)
     n.name = to
-    invalidate(n.db)
+    invalidate(n.db, pf)
   } catch (e) { err.value = String(e) }
 }
 
@@ -161,7 +163,7 @@ async function doRenameDb(n: N, to: string) {
   if (/[\]'"]/.test(to) || to !== to.trim()) { err.value = 'El nombre nuevo no puede llevar corchetes ni comillas.'; return }
   try {
     err.value = ''
-    await execute(TAB, `USE master; ALTER DATABASE ${q(n.db)} MODIFY NAME = ${q(to)}`)
+    await execute(TAB, `USE master; ALTER DATABASE ${q(n.db)} MODIFY NAME = ${q(to)}`, undefined, undefined, pf)
     await load() // el nombre es la llave de todo el árbol: se relee
   } catch (e) { err.value = String(e) }
 }
@@ -185,7 +187,7 @@ SELECT fk.name, rs.name + '.' + ro.name,
 FROM ${q(db)}.sys.foreign_keys fk JOIN ${q(db)}.sys.objects ro ON ro.object_id = fk.referenced_object_id JOIN ${q(db)}.sys.schemas rs ON rs.schema_id = ro.schema_id WHERE fk.parent_object_id = ${oid} ORDER BY fk.name;
 SELECT name, definition FROM ${q(db)}.sys.check_constraints WHERE parent_object_id = ${oid} ORDER BY name;
 SELECT name, is_disabled FROM ${q(db)}.sys.triggers WHERE parent_id = ${oid} ORDER BY name`
-  const [cols, idx, fks, chk, trg] = (await execute(TAB, sql)).map(str)
+  const [cols, idx, fks, chk, trg] = (await execute(TAB, sql, undefined, undefined, pf)).map(str)
   const out = cols.map(([c, t, len, nul]) =>
     node({ label: `${c} · ${t}${len !== '-1' && /char|binary/.test(t) ? `(${len})` : ''}${nul === 'true' || nul === '1' ? '' : ' not null'}`, kind: 'col', db, name: c, loaded: true, ...(n.kind === 'table' ? { schema: n.schema, table: n.name } : {}) }),
   )
@@ -240,16 +242,16 @@ async function activate(n: N) {
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 
 /** Definición (CREATE…) de una vista, procedimiento o función, tal como la guarda SQL Server. */
-const definition = (n: N) => loadDefinition(n.db, n.schema!, n.name!, TAB)
+const definition = (n: N) => loadDefinition(n.db, n.schema!, n.name!, TAB, pf)
 
 async function catalogTable(n: N) {
-  const t = (await getCatalog(n.db)).tables.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
+  const t = (await getCatalog(n.db, pf)).tables.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
   if (!t) throw new Error(`No se encontró ${n.schema}.${n.name} en el catálogo; actualiza el explorador (⟳)`)
   return t
 }
 
 async function catalogRoutine(n: N) {
-  const r = (await getCatalog(n.db)).routines.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
+  const r = (await getCatalog(n.db, pf)).routines.find(x => eq(x.schema, n.schema!) && eq(x.name, n.name!))
   if (!r) throw new Error(`No se encontró ${n.schema}.${n.name} en el catálogo; actualiza el explorador (⟳)`)
   return r
 }
@@ -281,11 +283,11 @@ function menuFor(n: N): MenuItem[] {
 
   const name = fullName(n.schema!, n.name!)
   // abre en una pestaña el código de la rutina o vista, o el CREATE TABLE reconstruido
-  const view: MenuItem = { label: 'Ver definición', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
+  const view: MenuItem = { label: 'Ver definición', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!, pf).then(scriptCreateTable) : definition(n))) }
   const top: MenuItem = { label: 'Seleccionar primeras 100 filas', action: () => void activate(n) }
   const rename: MenuItem = { label: 'Renombrar…', action: () => (renaming.value = n) }
   const copy: MenuItem = { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(name) }
-  const create = { label: 'CREATE', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!).then(scriptCreateTable) : definition(n))) }
+  const create = { label: 'CREATE', action: scriptTo(n, () => (n.kind === 'table' ? loadTableDdl(n.db, n.schema!, n.name!, pf).then(scriptCreateTable) : definition(n))) }
   const alter = { label: 'ALTER', action: scriptTo(n, async () => alterFromCreate(await definition(n))) }
   const drop = { label: 'DROP', action: scriptTo(n, () => scriptDrop(n.kind as 'table' | 'view' | 'proc' | 'func', n.schema!, n.name!)) }
 
@@ -492,7 +494,7 @@ defineExpose({ openSearch: () => roots.value.length && (searching.value = { db: 
     <PromptDialog v-if="renamingCol" :title="`Renombrar columna «${renamingCol.name}»`" label="Nombre nuevo" :value="renamingCol.name ?? ''" ok="Renombrar" note="Usa sp_rename. Vistas, rutinas y aplicaciones que usen el nombre anterior dejarán de funcionar hasta que las corrijas." @submit="v => doRenameCol(renamingCol!, v)" @cancel="renamingCol = null" />
     <PromptDialog v-if="renamingDb" :title="`Renombrar base «${renamingDb.db}»`" label="Nombre nuevo" :value="renamingDb.db" ok="Renombrar" note="ALTER DATABASE … MODIFY NAME. Falla si hay otras conexiones usando la base. Los archivos físicos conservan su nombre." @submit="v => doRenameDb(renamingDb!, v)" @cancel="renamingDb = null" />
     <PromptDialog v-if="renaming" :title="`Renombrar «${renaming.label}»`" label="Nombre nuevo (sin esquema)" :value="renaming.name ?? ''" ok="Renombrar" note="Usa sp_rename. El texto de la definición (CREATE) no se actualiza solo: si otras rutinas, vistas o aplicaciones usan el nombre anterior, dejarán de funcionar hasta que las corrijas." @submit="v => doRename(renaming!, v)" @cancel="renaming = null" />
-    <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
+    <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" :profile="profile" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->
     <div v-if="drag" class="dragghost" :style="{ left: drag.x + 14 + 'px', top: drag.y + 10 + 'px' }">{{ drag.text }}</div>

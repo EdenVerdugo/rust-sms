@@ -7,6 +7,7 @@ import { monaco } from './monaco'
 import { checkNow, update, updating, updText, watchUpdates } from './updates'
 import History from './History.vue'
 import Monitor from './Monitor.vue'
+import AddServer from './AddServer.vue'
 import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
@@ -20,7 +21,7 @@ import { describe, findDestructive, needsConfirmation, severe } from './guard'
 import { snapshot, StatsAcc, type Stats } from './stats'
 import { isPlanXml } from './plan'
 import { addEntry, type Entry } from './history'
-import { appReady, cancel, closeTab, listProfiles, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
+import { appReady, cancel, closeTab, listProfiles, setTabProfile, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
@@ -52,6 +53,7 @@ interface Tab {
   stats: Stats | null // estadísticas IO/TIME de la última consulta
   multi: Multi | null // ejecución en varios servidores (null = solo la conexión de la pestaña)
   running: boolean; msg: string; err: boolean // msg = resumen para la barra de estado
+  server: string | null // perfil en el que ejecuta la pestaña (null = el servidor activo)
   tran: number // @@TRANCOUNT de la conexión después de la última ejecución (>0 = transacción abierta)
   db: string; applied: string
   lastSql: string // última consulta ejecutada (de ahí sale la tabla de origen del resultado)
@@ -117,7 +119,16 @@ Se descargará, se cerrará la app para instalarla y se volverá a abrir. Las pe
 
 const profile = ref<Profile | null>(null)
 const connected = computed(() => !!profile.value)
-const dbs = ref<string[]>([])
+// varios servidores: el activo (el de «Cambiar conexión») más los agregados al explorador. Cada pestaña ejecuta en uno (server null = el activo).
+const extra = ref<Profile[]>([])
+const servers = computed<Profile[]>(() => (profile.value ? [profile.value, ...extra.value] : []))
+const primaryId = computed(() => profile.value?.id ?? '')
+const tabProfile = computed(() => (cur.value?.server ? extra.value.find(p => p.id === cur.value!.server) : undefined) ?? profile.value) // el servidor de la pestaña actual
+const dbsBy = ref<Record<string, string[]>>({}) // bases de cada servidor (las informa su explorador)
+const dbs = computed(() => dbsBy.value[cur.value?.server ?? primaryId.value] ?? [])
+const showAddServer = ref(false)
+const explorers = new Map<string, { openSearch: () => void }>()
+const asServer = (id: string) => (id === primaryId.value ? null : id)
 const tabs = ref<Tab[]>([])
 const active = ref('')
 const host = ref<HTMLElement>()
@@ -181,9 +192,10 @@ const statusText = computed(() => (cur.value?.running ? 'Ejecutando…' : cur.va
 const savedVersion = new Map<string, number>() // versión del modelo en el último guardado: igual = sin cambios (también tras deshacer)
 const viewStates = new Map<string, unknown>() // cursor, selección y scroll por pestaña
 let sessionProfile: string | null = null // perfil con el que se guardó la sesión: solo con él se conservan las bases de cada pestaña
+let sessionServers: string[] = [] // servidores agregados en la sesión guardada: se reconectan al conectar
 let ready = false // no guardar la sesión antes de restaurarla
 
-interface OpenOpts { multi?: Target[]; title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
+interface OpenOpts { server?: string | null; multi?: Target[]; title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
 
 function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const id = 't' + ++n
@@ -197,8 +209,10 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
     scheduleSave()
   })
   if (opts.view) viewStates.set(id, opts.view)
+  const server = opts.server !== undefined ? opts.server : cur.value?.server ?? null // una pestaña nueva hereda el servidor de la actual
+  if (server) void setTabProfile(id, server)
   tabs.value.push({
-    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, tran: 0, db, applied: '', lastSql: '',
+    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, server, tran: 0, db, applied: '', lastSql: '',
     lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
@@ -356,9 +370,10 @@ function sessionSnapshot(): Session {
   return {
     v: 1,
     profileId: profile.value?.id ?? sessionProfile,
+    servers: profile.value ? extra.value.map(p => p.id) : sessionServers,
     active: Math.max(0, tabs.value.findIndex(t => t.id === active.value)),
     tabs: tabs.value.map(t => ({
-      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, multi: t.multi?.targets ?? null, view: viewStates.get(t.id) ?? null,
+      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), server: t.server, path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, multi: t.multi?.targets ?? null, view: viewStates.get(t.id) ?? null,
     })),
   }
 }
@@ -379,6 +394,7 @@ async function restoreSession() {
   const s = await loadSession()
   if (!s?.tabs.length) { openTab(); ready = true; return }
   sessionProfile = s.profileId
+  sessionServers = s.servers ?? []
   for (const st of s.tabs) {
     let { text, encoding, dirty, path, stamp } = st
     // una pestaña sin cambios pendientes se relee del disco (el archivo pudo cambiar fuera); si ya no existe queda como texto sin guardar
@@ -386,7 +402,7 @@ async function restoreSession() {
       try { const f = await readTextFile(path); text = f.text; encoding = f.encoding; stamp = f.stamp } catch { path = null; dirty = true; stamp = null }
     }
     // con cambios pendientes se conserva la marca de cuando se abrió: si el archivo cambió mientras la app estaba cerrada, el aviso salta al verificar
-    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true, multi: st.multi ?? undefined })
+    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true, multi: st.multi ?? undefined, server: st.server ?? null })
   }
   activate(tabs.value[Math.min(s.active, tabs.value.length - 1)].id)
   ready = true
@@ -396,6 +412,48 @@ async function restoreSession() {
 // texto generado desde la grilla (INSERT, UPDATE, código, JSON formateado…): se abre en una pestaña nueva
 function openText(title: string, text: string, language: string) {
   openTab(text, cur.value?.db ?? '', { title, language })
+}
+
+/** Mueve la pestaña a otro servidor (null = el activo): su conexión se suelta y la base vuelve a la inicial del servidor. */
+async function moveTab(t: Tab, id: string | null) {
+  t.server = id; t.db = ''; t.applied = ''; t.tran = 0
+  await setTabProfile(t.id, id)
+  scheduleSave()
+  void refreshDb(t)
+}
+function onServer(e: Event) {
+  const t = cur.value
+  const el = e.target as HTMLSelectElement
+  if (!t) return
+  if (el.value === '__add') { el.value = t.server ?? primaryId.value; showAddServer.value = true; return }
+  void moveTab(t, asServer(el.value))
+}
+async function addServer(p: Profile) {
+  showAddServer.value = false
+  if (servers.value.some(x => x.id === p.id)) return
+  if (!(await ensureAccess([{ profileId: p.id, db: '' }]))) return
+  extra.value = [...extra.value, p]
+  scheduleSave()
+}
+async function removeServer(id: string) {
+  extra.value = extra.value.filter(p => p.id !== id)
+  delete dbsBy.value[id]
+  explorers.delete(id)
+  for (const t of tabs.value) if (t.server === id) await moveTab(t, null)
+  scheduleSave()
+}
+/** Reconecta los servidores agregados la última vez; los que fallan o se cancelan se descartan y sus pestañas vuelven al servidor activo. */
+async function restoreServers() {
+  const ids = sessionServers.filter(id => id !== primaryId.value)
+  sessionServers = []
+  if (!ids.length) return
+  let saved: Profile[] = []
+  try { saved = (await listProfiles()).profiles } catch { /* sin perfiles */ }
+  for (const id of ids) {
+    const p = saved.find(x => x.id === id)
+    if (p && (await ensureAccess([{ profileId: id, db: '' }]))) extra.value = [...extra.value, p]
+  }
+  for (const t of tabs.value) if (t.server && !extra.value.some(p => p.id === t.server)) await moveTab(t, null)
 }
 
 // cambia de base en la conexión de la pestaña (equivale a USE)
@@ -526,7 +584,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
     if (withPlan) await ex('SET STATISTICS XML ON')
     if (withStats) await ex('SET STATISTICS IO ON; SET STATISTICS TIME ON')
     await runQuery(key, sql, onEv, { maxRows: settings.maxRows, db, profile: profileId })
-    if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db) // el catálogo del autocompletado quedó viejo
+    if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db, t.server ?? undefined) // el catálogo del autocompletado quedó viejo
     r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
   } catch (e) {
     r.msg = String(e); r.err = true
@@ -552,7 +610,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
 
 /** Pide confirmación si la consulta tiene sentencias destructivas (según Opciones → Seguridad). true = seguir. */
 async function confirmDestructive(sql: string, where: string, t?: Tab): Promise<boolean> {
-  const prod = !!profile.value?.prod // conexión de producción: se confirma todo, sin importar Opciones
+  const prod = !!tabProfile.value?.prod // conexión de producción: se confirma todo, sin importar Opciones
   const hits = needsConfirmation(findDestructive(sql), prod ? 'all' : confirmMode())
   if (!hits.length) return true
   const bad = severe(hits) || prod
@@ -571,7 +629,7 @@ async function countRows(t: Tab, sql: string): Promise<number | null> {
     return n == null ? null : Number(n)
   } catch { return null } finally { clearTimeout(timer) }
 }
-const whereOf = (t: Tab) => `${profile.value?.name ?? ''} / ${t.db || '(base actual)'}`
+const whereOf = (t: Tab) => `${tabProfile.value?.name ?? ''} / ${t.db || '(base actual)'}`
 
 const selectedSql = () => {
   const sel = editor.getSelection()
@@ -590,7 +648,7 @@ async function run() {
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
   if (!cancelled) {
-    history.value = addEntry(history.value, { sql, at: Date.now(), server: profile.value?.name ?? '', db: t.db, ms, rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
+    history.value = addEntry(history.value, { sql, at: Date.now(), server: tabProfile.value?.name ?? '', db: t.db, ms, rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
     persistHistory()
   }
   // el usuario pudo escribir USE: leer la base real de la conexión (si la conexión se descartó no hay nada que leer)
@@ -703,8 +761,7 @@ function cancelCur() {
 }
 
 // exportar la consulta (la selección o todo el editor) directo a un archivo, sin el tope de filas
-const explorer = ref<InstanceType<typeof Explorer>>()
-const exportJob = ref<{ sql: string; db: string; name: string } | null>(null)
+const exportJob = ref<{ sql: string; db: string; name: string; profile?: string } | null>(null)
 async function openExportQuery() {
   const t = cur.value
   if (!t || !connected.value || t.lang !== 'sql') return
@@ -712,7 +769,7 @@ async function openExportQuery() {
   const sql = (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
   if (!sql) return flash('Escribe una consulta para exportar')
   if (!(await confirmDestructive(sql, whereOf(t)))) return
-  exportJob.value = { sql, db: t.db, name: t.title.replace(/\.sql$/i, '') }
+  exportJob.value = { sql, db: t.db, name: t.title.replace(/\.sql$/i, ''), profile: t.server ?? undefined }
 }
 
 // exporta el result set que se está viendo (lo que hay en memoria, respetando el tope de filas)
@@ -753,7 +810,7 @@ async function refreshDb(t: Tab) {
 }
 watch([connected, active], () => cur.value && refreshDb(cur.value))
 // calienta el catálogo de la base activa para que el primer autocompletado no espere
-watch(() => [connected.value, cur.value?.db] as const, ([ok, db]) => { if (ok && db) getCatalog(db).catch(() => {}) }, { immediate: true })
+watch(() => [connected.value, cur.value?.db, cur.value?.server] as const, ([ok, db, server]) => { if (ok && db) getCatalog(db, server ?? undefined).catch(() => {}) }, { immediate: true })
 
 function onConnected(p: Profile) {
   profile.value = p
@@ -761,16 +818,18 @@ function onConnected(p: Profile) {
   // las conexiones de las pestañas son nuevas. Con el mismo servidor de la sesión guardada conservan su base (el USE se
   // aplica al ejecutar); con otro, vuelven a la base inicial porque esos nombres de base pueden no existir ahí
   const same = p.id === sessionProfile
-  tabs.value.forEach(t => { if (!same) t.db = ''; t.applied = '' })
+  tabs.value.forEach(t => { if (!same && !t.server) t.db = ''; t.applied = '' })
   sessionProfile = p.id
   scheduleSave()
+  void restoreServers()
 }
 
 async function switchConn() {
   await disconnect()
   invalidate()
   profile.value = null
-  dbs.value = []
+  extra.value = []; dbsBy.value = {}; sessionServers = []; explorers.clear()
+  tabs.value.forEach(t => { t.server = null }) // el backend ya olvidó los servidores de las pestañas
 }
 
 onMounted(() => {
@@ -787,7 +846,7 @@ onMounted(() => {
     wordBasedSuggestions: 'off', tabCompletion: 'on', acceptSuggestionOnEnter: 'off', // Enter solo salta de línea; Tab acepta
  snippetSuggestions: 'top', quickSuggestions: { other: true, comments: false, strings: false },
   })
-  const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: getCatalog }
+  const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   registerSqlProviders(sqlCtx)
   registerTabExpand(editor, sqlCtx)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
@@ -882,9 +941,9 @@ const menus = computed(() => {
       label: 'Herramientas',
       items: [
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
-        { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
+        { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
         { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
-        { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: profile.value ? { profileId: profile.value.id, db: cur.value?.db ?? '' } : null }) },
+        { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
     },
     {
@@ -931,7 +990,7 @@ function onKey(e: KeyboardEvent) {
   else if (k === 'h' && e.shiftKey) showHistory.value = true
   else if (k === 'f' && e.shiftKey) {
     if (collapsed.value) setCollapsed(false)
-    nextTick(() => explorer.value?.openSearch())
+    nextTick(() => explorers.get(cur.value?.server ?? primaryId.value)?.openSearch())
   } else return
   e.preventDefault()
   e.stopPropagation()
@@ -945,10 +1004,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
   <div class="app">
     <Connections v-if="!connected" @connected="onConnected" @update="installUpdate" />
 
-    <header class="top" :style="profile?.color ? { boxShadow: `inset 0 -3px 0 ${profile.color}` } : undefined">
+    <header class="top" :style="tabProfile?.color ? { boxShadow: `inset 0 -3px 0 ${tabProfile.color}` } : undefined">
       <span class="logo">SQL</span><b>rust-sms</b>
       <MenuBar :menus="menus" />
-      <div v-if="profile" class="pill"><i class="dot" :style="profile.color ? { background: profile.color } : undefined" />{{ profile.name }} <b v-if="profile.prod" class="prodtag">PROD</b> <small>{{ profile.host }},{{ profile.port }}</small></div>
+      <div v-if="tabProfile" class="pill"><i class="dot" :style="tabProfile.color ? { background: tabProfile.color } : undefined" />{{ tabProfile.name }} <b v-if="tabProfile.prod" class="prodtag">PROD</b> <small>{{ tabProfile.host }},{{ tabProfile.port }}</small></div>
       <span class="sp" />
       <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? updText : `⬆ Actualizar a ${update.version}` }}</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
@@ -959,10 +1018,11 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
-    <Monitor v-if="showMonitor" @close="showMonitor = false; editor.focus()" />
+    <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
+    <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
-    <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" @close="exportJob = null; editor.focus()" @done="flash" />
+    <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" :profile="exportJob.profile" @close="exportJob = null; editor.focus()" @done="flash" />
     <div v-if="dropHint" class="drop"><span>Suelta aquí para abrir el archivo</span></div>
     <ConfirmDialog
       v-if="confirmState"
@@ -974,7 +1034,20 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
     <div class="main">
       <aside v-if="!collapsed" :style="{ width: asideW + 'px' }">
-        <Explorer ref="explorer" :connected="connected" :conn-key="profile?.id ?? ''" @open="openTab" @export-table="(sql, db, name) => (exportJob = { sql, db, name })" @dbs="dbs = $event" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: profile ? { profileId: profile.id, db } : null })" @compare-data="(db, table) => (dataCmp = { source: profile ? { profileId: profile.id, db } : null, table })" @dragmove="onDragMove" @dragdrop="onDragDrop" />
+        <div v-for="sv in servers" :key="sv.id" class="srv">
+          <div v-if="servers.length > 1" class="srvbar" :title="`${sv.host},${sv.port}`">
+            <i class="dot" :style="sv.color ? { background: sv.color } : undefined" /><b>{{ sv.name }}</b>
+            <span class="sp" />
+            <button v-if="sv.id !== primaryId" class="ghost" title="Quitar este servidor del explorador (las pestañas que lo usan vuelven al servidor activo)" @click="removeServer(sv.id)">×</button>
+          </div>
+          <Explorer
+            :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id"
+            @open="(sql, db) => openTab(sql, db, { server: asServer(sv.id) })" @export-table="(sql, db, name) => (exportJob = { sql, db, name, profile: asServer(sv.id) ?? undefined })"
+            @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })"
+            @compare-data="(db, table) => (dataCmp = { source: { profileId: sv.id, db }, table })" @dragmove="onDragMove" @dragdrop="onDragDrop"
+          />
+        </div>
+        <button v-if="connected" class="addsrv" title="Agregar otro servidor al explorador" @click="showAddServer = true">＋ Agregar servidor</button>
       </aside>
       <div v-if="!collapsed" class="split" @mousedown.prevent="startSplit" />
       <button v-else class="expand" title="Mostrar explorador" @click="setCollapsed(false)"><svg viewBox="0 0 24 24"><path d="M4 6l6 6-6 6" /><path d="M11 6l6 6-6 6" /></svg></button>
@@ -991,6 +1064,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           <button v-if="cur?.running" class="danger" @click="cancelCur">■ Cancelar</button>
           <button v-else class="primary" :disabled="!connected || cur?.lang !== 'sql'" :title="cur?.lang !== 'sql' ? 'Esta pestaña es de solo texto: no se ejecuta' : undefined" @click="run">▶ Ejecutar{{ cur?.multi ? ` en ${cur.multi.targets.length}` : '' }}</button>
           <button v-if="cur?.multi" class="ghost multi" title="Elegir en qué servidores y bases se ejecuta" :disabled="cur.running" @click="openTargets">⛁ {{ cur.multi.targets.length }} destinos</button>
+          <select v-if="cur && !cur.multi && connected" :value="cur.server ?? primaryId" :disabled="cur.running || cur.tran > 0" :title="cur.tran > 0 ? 'Termina la transacción abierta antes de cambiar de servidor' : 'Servidor de esta pestaña'" @change="onServer">
+            <option v-for="sv in servers" :key="sv.id" :value="sv.id">{{ sv.name }}</option>
+            <option value="__add">＋ Agregar servidor…</option>
+          </select>
           <select v-if="cur && !cur.multi" v-model="cur.db" :disabled="!connected || cur.running" title="Base de datos" @change="changeDb">
             <option v-if="!cur.db" value="">(base actual)</option>
             <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
@@ -1050,7 +1127,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
                 <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
               </div>
               <div v-else-if="res.sets[res.sel]" class="grid-wrap">
-                <Grid :rs="res.sets[res.sel]" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
+                <Grid :rs="res.sets[res.sel]" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :server="cur?.server ?? undefined" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
@@ -1059,8 +1136,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       </section>
     </div>
 
-    <footer class="status" :style="profile?.color ? { background: profile.color } : undefined">
-      <span><i :class="['dot', { off: !connected }]" />{{ profile ? profile.name : 'Sin conexión' }}</span>
+    <footer class="status" :style="tabProfile?.color ? { background: tabProfile.color } : undefined">
+      <span><i :class="['dot', { off: !connected }]" />{{ tabProfile ? tabProfile.name : 'Sin conexión' }}</span>
       <span v-if="cur?.db">▤ {{ cur.db }}</span>
       <span v-if="cur?.tran" class="tran" title="La conexión de esta pestaña tiene una transacción sin confirmar: haz COMMIT o ROLLBACK">⚠ Transacción abierta ({{ cur.tran }})</span>
       <span class="sp" />
@@ -1084,7 +1161,15 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 .pill small { margin-left: 6px; color: var(--muted); }
 
 .main { display: flex; flex: 1; min-height: 0; }
-aside { flex: none; overflow: hidden; background: var(--panel); }
+aside { display: flex; flex: none; flex-direction: column; overflow: hidden; background: var(--panel); }
+.srv { display: flex; flex: 1 1 0; flex-direction: column; min-height: 0; }
+.srv + .srv { border-top: 2px solid var(--border); }
+.srv > :deep(.tree) { flex: 1; min-height: 0; height: auto; }
+.srvbar { flex: none; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 12px; }
+.srvbar .dot { margin: 0; }
+.srvbar button { padding: 0 6px; }
+.addsrv { flex: none; margin: 4px 8px; padding: 4px; border: 1px dashed var(--border); border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; }
+.addsrv:hover { color: var(--text); border-color: var(--accent); }
 .split { flex: none; width: 4px; cursor: col-resize; background: var(--border); }
 .split:hover { background: var(--accent); }
 .expand svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
