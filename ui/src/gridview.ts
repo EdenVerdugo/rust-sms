@@ -9,15 +9,23 @@ export interface Sort { c: number; desc: boolean }
 const NUMERIC = new Set(['int', 'intn', 'bigint', 'float', 'money', 'decimal', 'bool'])
 const collator = new Intl.Collator(undefined, { sensitivity: 'base' })
 
-/** Filas (posiciones del almacén original) que pasan el filtro, en el orden pedido. null = sin filtro ni orden (se muestra el original). */
-export function buildOrder(rows: RowStore, n: number, types: string[], sort: Sort | null, filter: string): Int32Array | null {
+/** «columna:texto» filtra solo esa columna (nombre exacto, sin distinguir mayúsculas; gana el nombre más largo); si no, busca en todas. */
+export function parseFilter(filter: string, columns: string[]): { col: number | null; text: string } {
   const f = filter.trim().toLowerCase()
+  let col: number | null = null, len = 0
+  columns.forEach((name, i) => { const k = name.trim().toLowerCase(); if (k && f.startsWith(k + ':') && k.length > len) { col = i; len = k.length } })
+  return col === null ? { col, text: f } : { col, text: f.slice(len + 1).trim() }
+}
+
+/** Filas (posiciones del almacén original) que pasan el filtro, en el orden pedido. null = sin filtro ni orden (se muestra el original). */
+export function buildOrder(rows: RowStore, n: number, types: string[], columns: string[], sort: Sort | null, filter: string): Int32Array | null {
+  const { col, text: f } = parseFilter(filter, columns)
   if (!f && !sort) return null
   let idx: number[] = []
   if (f) {
     const nC = types.length
     for (let r = 0; r < n; r++) {
-      for (let c = 0; c < nC; c++) {
+      for (let c = col ?? 0, end = col ?? nC - 1; c <= end; c++) {
         const v = rows.get(r, c)
         if (v !== null && String(v).toLowerCase().includes(f)) { idx.push(r); break }
       }

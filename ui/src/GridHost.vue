@@ -19,7 +19,7 @@ watch(typed, t => { clearTimeout(timer); timer = setTimeout(() => (filter.value 
 // otra ejecución = otro resultado: se parte sin orden ni filtro
 watch(() => props.rs, () => { sort.value = null; filter.value = ''; typed.value = '' })
 
-const order = computed(() => (props.running ? null : buildOrder(props.rs.rows, props.rs.n, props.rs.types, sort.value, filter.value)))
+const order = computed(() => (props.running ? null : buildOrder(props.rs.rows, props.rs.n, props.rs.types, props.rs.columns, sort.value, filter.value)))
 const shown = computed<DataSet>(() => (order.value ? { ...props.rs, rows: viewRows(props.rs.rows, order.value), n: order.value.length } : props.rs))
 
 // sin orden → ascendente → descendente → sin orden
@@ -37,7 +37,7 @@ function clear() { sort.value = null; filter.value = ''; typed.value = '' }
     @open="(t, x, l) => emit('open', t, x, l)" @notify="m => emit('notify', m)" @sort="toggle"
   >
     <template #default="{ busy }">
-      <input v-model="typed" class="gf" :disabled="busy || running" placeholder="Filtrar filas…" title="Muestra solo las filas que contienen el texto en alguna columna (sin volver a ejecutar)" @keydown.esc="clear" @keydown.stop />
+      <input v-model="typed" class="gf" :disabled="busy || running" placeholder="Filtrar: texto o columna:texto" title="Muestra solo las filas que contienen el texto en alguna columna; con «columna:texto», solo en esa columna (sin volver a ejecutar)" @keydown.esc="clear" @keydown.stop />
       <span v-if="order" class="gc">{{ shown.n.toLocaleString() }} de {{ rs.n.toLocaleString() }} filas</span>
       <button v-if="order" class="sm" @click="clear">Quitar orden y filtro</button>
     </template>
@@ -45,7 +45,7 @@ function clear() { sort.value = null; filter.value = ''; typed.value = '' }
 </template>
 
 <style scoped>
-.gf { width: 170px; height: 18px; padding: 0 6px; font: 12px "Segoe UI", sans-serif; }
+.gf { width: 210px; height: 18px; padding: 0 6px; font: 12px "Segoe UI", sans-serif; }
 .gc { color: var(--text); }
 .sm { padding: 0 10px; line-height: 18px; font-size: 12px; }
 </style>
