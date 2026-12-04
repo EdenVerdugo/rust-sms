@@ -30,13 +30,13 @@ import GridHost from './GridHost.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, loadBinVars, saveBinVars, readHex, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, loadBinVars, saveBinVars, readHex, openFile, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
-import { registerBinVarCompletions, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
+import { registerBinVarCompletions, registerBinVarHover, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
 import BinVars from './BinVars.vue'
@@ -898,6 +898,7 @@ onMounted(() => {
   registerSqlProviders(sqlCtx)
   registerUserSnippets(() => snippets.value)
   registerBinVarCompletions(() => binVars.value)
+  registerBinVarHover(() => binVars.value, p => void openFile(p).catch(e => flash(`No se pudo abrir el archivo: ${e}`)), async p => (await fileStamps([p]))[0]?.size ?? null)
   loadBinVars().then(v => { binVars.value = v })
   loadSnippets().then(l => { snippets.value = l.snippets; snippetVars.value = l.vars; setVars(l.vars) })
   registerTabExpand(editor, sqlCtx, () => snippets.value)

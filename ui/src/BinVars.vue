@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { nameFromFile, validate, type BinVar } from './binvars'
-import { fileStamps, pickAnyFile } from './files'
+import { fileStamps, openFile, pickAnyFile } from './files'
 import { humanSize } from './binary'
 
 // Variables binarias: un archivo con nombre, para usarlo como @Nombre en un INSERT/UPDATE de una columna varbinary/image.
@@ -45,6 +45,7 @@ async function saveForm() {
   err.value = ''
   flash(f.isNew ? `@${v.name} guardada` : `Archivo de @${v.name} reemplazado`)
 }
+function open(v: BinVar) { openFile(v.path).catch(e => { err.value = `No se pudo abrir el archivo: ${e}` }) }
 function remove(v: BinVar) {
   emit('save', props.vars.filter(x => x.name !== v.name))
   flash(`@${v.name} eliminada`)
@@ -88,6 +89,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
             <span class="file" :title="v.path">{{ baseName(v.path) }}</span>
             <span v-if="sizes[v.path] === null" class="bad" title="No se encontró el archivo: cámbialo o la consulta fallará">no existe</span>
             <span v-else-if="sizes[v.path] !== undefined" :class="['sz', { warn: sizes[v.path]! > BIG }]" :title="sizes[v.path]! > BIG ? 'Archivo grande: la consulta pesa el doble en texto y puede tardar' : ''">{{ humanSize(sizes[v.path]!) }}</span>
+            <button class="ghost" title="Abrir el archivo con el programa del sistema" @click="open(v)">Abrir</button>
             <button class="ghost" title="Insertar @Nombre en el editor" @click="emit('insert', v.name)">Insertar</button>
             <button class="ghost" title="Usar otro archivo" @click="replaceFile(v)">Cambiar archivo</button>
             <button class="ghost danger" title="Eliminar la variable (no borra el archivo)" @click="remove(v)">Eliminar</button>

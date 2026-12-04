@@ -4,6 +4,7 @@ import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, t
 import { inCommentOrString } from './sql/lexer.ts'
 import { expand, type Snippet } from './snippets'
 import type { BinVar } from './binvars'
+import { humanSize } from './binary'
 
 export interface SqlContext {
   /** Base activa de la pestaña ('' si aún no se sabe: no se sugiere nada). */
@@ -138,6 +139,29 @@ export function registerBinVarCompletions(get: () => BinVar[]) {
       }
     },
   })
+}
+
+const OPEN_BINVAR = 'sms.openBinVar'
+/** Tooltip de @Nombre sobre una variable binaria: archivo, tamaño y enlace para abrirlo. El hover del motor no la conoce (el DECLARE solo se arma al ejecutar). */
+export function registerBinVarHover(get: () => BinVar[], open: (path: string) => void, size: (path: string) => Promise<number | null>) {
+  const cmd = monaco.editor.registerCommand(OPEN_BINVAR, (_a, name: string) => { const v = get().find(x => x.name === name); if (v) open(v.path) })
+  const hov = monaco.languages.registerHoverProvider('sql', {
+    provideHover: async (model, position) => {
+      const word = model.getWordAtPosition(position)
+      if (!word || model.getValueInRange({ startLineNumber: position.lineNumber, startColumn: word.startColumn - 1, endLineNumber: position.lineNumber, endColumn: word.startColumn }) !== '@') return null
+      const v = get().find(x => eq(x.name, word.word))
+      if (!v) return null
+      const n = await size(v.path).catch(() => null)
+      const file = v.path.split(/[\\/]/).pop() ?? v.path
+      const uri = `command:${OPEN_BINVAR}?${encodeURIComponent(JSON.stringify([v.name]))}`
+      return {
+        range: new monaco.Range(position.lineNumber, word.startColumn - 1, position.lineNumber, word.endColumn),
+        // isTrusted con la lista exacta de comandos: es lo único que permite que el enlace del tooltip ejecute código
+        contents: [{ isTrusted: { enabledCommands: [OPEN_BINVAR] }, value: `📎 **@${v.name}** \`Variable binaria\`\n\n---\n\n[${file}](${uri}) · ${n === null ? 'el archivo no existe' : humanSize(n)}` }],
+      }
+    },
+  })
+  return () => { cmd.dispose(); hov.dispose() }
 }
 
 export function registerSqlProviders(ctx: SqlContext) {

@@ -1,7 +1,7 @@
 // Variables binarias: un archivo (imagen, PDF…) con nombre, que se usa como @Nombre en un INSERT/UPDATE de una columna varbinary/image.
 // Al ejecutar se antepone `DECLARE @Nombre varbinary(max)=0x…;` a cada lote que la usa. Lógica pura, se prueba con Node.
 // Solo se guarda la ruta (binvars.json): el archivo se lee del disco al ejecutar, así no se duplica ni queda viejo.
-// ponytail: sin vista previa ni apertura del archivo; añadirlas si hacen falta.
+// ponytail: sin vista previa dentro de la app (el archivo se abre con el programa del sistema); añadirla si hace falta.
 export interface BinVar { name: string; path: string }
 
 const NAME = /^[A-Za-z_]\w*$/

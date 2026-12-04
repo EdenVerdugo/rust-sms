@@ -1,6 +1,7 @@
 // Archivos .sql y sesión (pestañas abiertas) vía los comandos de Tauri.
 import { invoke } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { openPath } from '@tauri-apps/plugin-opener'
 import { parseHistory, serializeHistory, type Entry } from './history'
 
 /** Codificaciones que maneja el backend; las de archivos existentes se conservan al guardar. */
@@ -74,6 +75,8 @@ export const loadBinVars = () => invoke<string | null>('binvars_load').then(pars
 export const saveBinVars = (v: BinVar[]) => invoke<void>('binvars_save', { json: serializeBinVars(v) })
 /** Contenido de un archivo como literal `0x…` de T-SQL. */
 export const readHex = (path: string) => invoke<string>('read_hex', { path })
+/** Abre el archivo con el programa asociado del sistema (visor de imágenes, PDF…). */
+export const openFile = (path: string) => openPath(path)
 /** Un archivo cualquiera (imagen, PDF…): sin el filtro de .sql. null = canceló. */
 export const pickAnyFile = async () => { const r = await open({ multiple: false }); return Array.isArray(r) ? (r[0] ?? null) : r }
 
