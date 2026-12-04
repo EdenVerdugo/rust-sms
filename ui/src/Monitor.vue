@@ -35,12 +35,25 @@ const ask = ref<Row | null>(null)
 
 // columnas redimensionables: se arrastra el borde derecho del encabezado; el ancho de la tabla es la suma (con scroll horizontal si no cabe)
 const COLS = ['Ses.', 'Estado', 'Login', 'Equipo', 'Programa', 'Base', 'Comando', 'Espera', 'Bloq. por', 'Tran.', 'CPU ms', 'Lecturas', 'Tiempo']
-const widths = ref([55, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80])
+const DEFAULT_W = [55, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80]
+const W_KEY = 'sms.monitor.cols' // los anchos se recuerdan entre sesiones (localStorage puede no estar disponible)
+function loadWidths(): number[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(W_KEY) ?? 'null')
+    if (Array.isArray(v) && v.length === DEFAULT_W.length && v.every(x => Number.isFinite(x) && x >= 40)) return v
+  } catch { /* sin almacenamiento o dañado: valores por defecto */ }
+  return [...DEFAULT_W]
+}
+const widths = ref(loadWidths())
 const total = computed(() => widths.value.reduce((a, b) => a + b, 0))
 function startResize(i: number, e: PointerEvent) {
   const x0 = e.clientX, w0 = widths.value[i]
   const move = (m: PointerEvent) => { widths.value[i] = Math.max(40, w0 + m.clientX - x0) }
-  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+  const up = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', up)
+    try { localStorage.setItem(W_KEY, JSON.stringify(widths.value)) } catch { /* sin almacenamiento: no se recuerda */ }
+  }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
 }
