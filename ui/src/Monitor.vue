@@ -33,6 +33,18 @@ const q = ref('')
 const sel = ref<number | null>(null)
 const ask = ref<Row | null>(null)
 
+// columnas redimensionables: se arrastra el borde derecho del encabezado; el ancho de la tabla es la suma (con scroll horizontal si no cabe)
+const COLS = ['Ses.', 'Estado', 'Login', 'Equipo', 'Programa', 'Base', 'Comando', 'Espera', 'Bloq. por', 'Tran.', 'CPU ms', 'Lecturas', 'Tiempo']
+const widths = ref([55, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80])
+const total = computed(() => widths.value.reduce((a, b) => a + b, 0))
+function startResize(i: number, e: PointerEvent) {
+  const x0 = e.clientX, w0 = widths.value[i]
+  const move = (m: PointerEvent) => { widths.value[i] = Math.max(40, w0 + m.clientX - x0) }
+  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+}
+
 const s = (v: unknown) => (v == null ? '' : String(v))
 const n = (v: unknown) => Number(v) || 0
 
@@ -90,9 +102,10 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       </header>
       <div v-if="err" class="bad err">{{ err }}</div>
       <div class="grid">
-        <table>
+        <table :style="{ width: total + 'px' }">
+          <colgroup><col v-for="(w, i) in widths" :key="i" :style="{ width: w + 'px' }" /></colgroup>
           <thead>
-            <tr><th>Ses.</th><th>Estado</th><th>Login</th><th>Equipo</th><th>Programa</th><th>Base</th><th>Comando</th><th>Espera</th><th>Bloq. por</th><th>Tran.</th><th>CPU ms</th><th>Lecturas</th><th>Tiempo</th></tr>
+            <tr><th v-for="(c, i) in COLS" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="startResize(i, $event)" @click.stop /></th></tr>
           </thead>
           <tbody>
             <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
@@ -135,9 +148,11 @@ header input[type='text'], header input:not([type]) { flex: 1; min-width: 0; }
 .err { padding: 6px 16px; white-space: pre-wrap; }
 .bad { color: #f87171; }
 .grid { position: relative; flex: 1 1 60%; min-height: 0; overflow: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-th { position: sticky; top: 0; padding: 5px 8px; text-align: left; background: var(--panel); border-bottom: 1px solid var(--border); white-space: nowrap; }
-td { max-width: 180px; padding: 4px 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-bottom: 1px solid var(--border); }
+table { table-layout: fixed; min-width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { position: sticky; top: 0; padding: 5px 8px; text-align: left; background: var(--panel); border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rz { position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
+.rz:hover { background: var(--accent); }
+td { padding: 4px 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-bottom: 1px solid var(--border); }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
 td.warn { color: #facc15; font-weight: 700; }
 tr { cursor: pointer; }
