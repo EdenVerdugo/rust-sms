@@ -35,7 +35,7 @@ async function catalogForCtx(ctx: SqlContext, db: string, sql: string, skip?: st
  * Monaco solo pide sugerencias al TECLEAR un carácter disparador: con el cursor puesto a mano tras el "*" y Tab no pasaba nada.
  * Sin snippet que expandir, Tab sigue siendo Tab (indentar).
  */
-export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, ctx: SqlContext) {
+export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, ctx: SqlContext, getSnippets: () => Snippet[] = () => []) {
   // filtro local para no meterle latencia al Tab de indentar; el motor decide si de verdad hay snippet
   const looksExpandable = (l: string) =>
     /\*$/.test(l) || /\bSET\s*$/i.test(l) || /\bINSERT\s+INTO\s+[[\]"\w.]+\s*$/i.test(l) || /\bEXEC(UTE)?\s+[[\]"\w.]+\s*$/i.test(l) // con espacios al final también (el motor valida)
@@ -47,8 +47,16 @@ export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, c
       const model = editor.getModel()
       const pos = editor.getPosition()
       const db = ctx.database()
-      if (!model || !pos || !db) return indent()
+      if (!model || !pos) return indent()
       const before = model.getValueInRange({ startLineNumber: pos.lineNumber, startColumn: 1, endLineNumber: pos.lineNumber, endColumn: pos.column })
+      // prefijo de snippet propio justo antes del cursor: se expande aunque el widget no esté abierto (comentarios, sin conexión...)
+      const w = /\S+$/.exec(before)?.[0].toLowerCase()
+      const mine = w && getSnippets().find(s => s.prefix && s.prefix.toLowerCase() === w)
+      if (mine) {
+        const sc = editor.getContribution('snippetController2') as { insert: (t: string, o?: { overwriteBefore?: number }) => void } | null
+        if (sc?.insert) return sc.insert(expand(mine.sql), { overwriteBefore: mine.prefix.length })
+      }
+      if (!db) return indent()
       if (!looksExpandable(before) || inCommentOrString(model.getValue(), model.getOffsetAt(pos))) return indent()
 
       try {

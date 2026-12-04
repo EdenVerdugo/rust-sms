@@ -878,7 +878,7 @@ onMounted(() => {
   registerSqlProviders(sqlCtx)
   registerUserSnippets(() => snippets.value)
   loadSnippets().then(l => { snippets.value = l })
-  registerTabExpand(editor, sqlCtx)
+  registerTabExpand(editor, sqlCtx, () => snippets.value)
   registerInsertHighlight(editor)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
