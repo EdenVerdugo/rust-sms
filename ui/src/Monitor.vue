@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { closeTab, execute } from './api'
 import ConfirmDialog from './ConfirmDialog.vue'
 
@@ -31,13 +31,33 @@ const at = ref('')
 const auto = ref(true)
 const onlyActive = ref(false)
 const q = ref('')
-const tab = ref<'ses' | 'blk'>('ses')
+const tab = ref<'ses' | 'blk' | 'top'>('ses')
+// Top consultas: sys.dm_exec_query_stats (acumulado desde que el plan entró a caché; se vacía al reiniciar o con DBCC FREEPROCCACHE). Compatible con SQL 2008.
+const SORTS: Record<string, string> = { cpu: 'qs.total_worker_time', cpuAvg: 'qs.total_worker_time / qs.execution_count', reads: 'qs.total_logical_reads', durAvg: 'qs.total_elapsed_time / qs.execution_count', runs: 'qs.execution_count' }
+const SORT_LABEL: Record<string, string> = { cpu: 'CPU total', cpuAvg: 'CPU promedio', reads: 'Lecturas totales', durAvg: 'Duración promedio', runs: 'Ejecuciones' }
+const sort = ref('cpu')
+const topSql = () => `
+SELECT TOP 50 DB_NAME(t.dbid), qs.execution_count, qs.total_worker_time / 1000, qs.total_worker_time / qs.execution_count / 1000,
+  qs.total_elapsed_time / qs.execution_count / 1000, qs.total_logical_reads, qs.total_logical_reads / qs.execution_count, qs.last_execution_time,
+  LEFT(SUBSTRING(t.text, qs.statement_start_offset / 2 + 1, (CASE WHEN qs.statement_end_offset = -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2 + 1), 4000)
+FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t
+ORDER BY ${SORTS[sort.value]} DESC` // sort.value sale de la lista fija SORTS
+type Top = { db: string; runs: number; cpu: number; cpuAvg: number; durAvg: number; reads: number; readsAvg: number; last: string; text: string }
+const top = ref<Top[]>([])
+const selTop = ref<number | null>(null)
+const TOP_COLS = ['Base', 'Ejec.', 'CPU total ms', 'CPU prom. ms', 'Dur. prom. ms', 'Lecturas', 'Lect. prom.', 'Última', 'Consulta']
+const TOP_W = [100, 65, 100, 100, 105, 110, 100, 150, 500]
+const topShown = computed(() => {
+  const f = q.value.trim().toLowerCase()
+  return top.value.filter(r => !f || r.db.toLowerCase().includes(f) || r.text.toLowerCase().includes(f))
+})
+const detailText = computed(() => tab.value === 'top' ? (selTop.value == null ? null : top.value[selTop.value]?.text ?? null) : cur.value ? cur.value.text : null)
 const sel = ref<number | null>(null)
 const ask = ref<Row | null>(null)
 
 // columnas redimensionables: se arrastra el borde derecho del encabezado; el ancho de la tabla es la suma (con scroll horizontal si no cabe)
 const COLS = ['Ses.', 'Estado', 'Login', 'Equipo', 'Programa', 'Base', 'Comando', 'Espera', 'Bloq. por', 'Tran.', 'CPU ms', 'Lecturas', 'Tiempo']
-const DEFAULT_W = [55, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80]
+const DEFAULT_W = [85, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80]
 const W_KEY = 'sms.monitor.cols' // los anchos se recuerdan entre sesiones (localStorage puede no estar disponible)
 function loadWidths(): number[] {
   try {
@@ -67,8 +87,14 @@ async function load() {
   if (busy.value) return
   busy.value = true
   try {
+    if (tab.value === 'top') {
+      const [rs] = await execute(TAB, topSql(), undefined, undefined, props.profile)
+      top.value = (rs?.rows ?? []).map(r => ({ db: s(r[0]), runs: n(r[1]), cpu: n(r[2]), cpuAvg: n(r[3]), durAvg: n(r[4]), reads: n(r[5]), readsAvg: n(r[6]), last: s(r[7]), text: s(r[8]).trim() }))
+      selTop.value = null
+    } else {
     const [rs] = await execute(TAB, SQL, undefined, undefined, props.profile)
     rows.value = (rs?.rows ?? []).map(r => ({ id: n(r[0]), status: s(r[1]).trim(), login: s(r[2]), host: s(r[3]), app: s(r[4]), db: s(r[5]), cmd: s(r[6]), wait: s(r[7]), waitMs: n(r[8]), blockedBy: n(r[9]), cpu: n(r[10]), reads: n(r[11]), ms: r[12] == null ? null : n(r[12]), tran: n(r[13]), text: s(r[14]) }))
+    }
     err.value = ''
     at.value = new Date().toLocaleTimeString()
   } catch (e) { err.value = String(e) } finally { busy.value = false }
@@ -109,10 +135,11 @@ async function kill(r: Row, v: string) {
 
 let timer: ReturnType<typeof setInterval> | undefined
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && !ask.value && emit('close')
+watch([tab, sort], () => void load())
 onMounted(() => {
   window.addEventListener('keydown', esc)
   void load()
-  timer = setInterval(() => auto.value && !ask.value && void load(), 5000)
+  timer = setInterval(() => auto.value && tab.value !== 'top' && !ask.value && void load(), 5000)
 })
 onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(timer); void closeTab(TAB) })
 </script>
@@ -123,17 +150,32 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <header>
         <h2>Monitor de actividad</h2>
         <input v-model="q" placeholder="Filtrar por sesión, login, equipo, base, texto…" />
+        <select v-if="tab === 'top'" v-model="sort" title="Ordenar por"><option v-for="(l, k) in SORT_LABEL" :key="k" :value="k">{{ l }}</option></select>
         <label v-if="tab === 'ses'" class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
-        <label class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
+        <label v-if="tab !== 'top'" class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
         <button class="ghost" :disabled="busy" title="Actualizar" @click="load">⟳</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
       <nav class="tabs">
         <button :class="{ on: tab === 'ses' }" @click="tab = 'ses'">Sesiones</button>
         <button :class="{ on: tab === 'blk' }" @click="tab = 'blk'">Bloqueos<span v-if="roots" class="badge">{{ roots }}</span></button>
+        <button :class="{ on: tab === 'top' }" @click="tab = 'top'">Top consultas</button>
       </nav>
       <div v-if="err" class="bad err">{{ err }}</div>
-      <div class="grid">
+      <div v-if="tab === 'top'" class="grid">
+        <table :style="{ width: TOP_W.reduce((a, b) => a + b, 0) + 'px' }">
+          <colgroup><col v-for="(w, i) in TOP_W" :key="i" :style="{ width: w + 'px' }" /></colgroup>
+          <thead><tr><th v-for="c in TOP_COLS" :key="c">{{ c }}</th></tr></thead>
+          <tbody>
+            <tr v-for="(r, i) in topShown" :key="i" :class="{ on: top.indexOf(r) === selTop }" @click="selTop = top.indexOf(r)">
+              <td>{{ r.db }}</td><td class="num">{{ r.runs.toLocaleString() }}</td><td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.cpuAvg.toLocaleString() }}</td>
+              <td class="num">{{ r.durAvg.toLocaleString() }}</td><td class="num">{{ r.reads.toLocaleString() }}</td><td class="num">{{ r.readsAvg.toLocaleString() }}</td><td>{{ r.last.replace('T', ' ').slice(0, 19) }}</td><td :title="r.text">{{ r.text }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!topShown.length" class="empty">{{ busy ? 'Cargando…' : 'Sin datos (caché de planes vacía o falta VIEW SERVER STATE)' }}</div>
+      </div>
+      <div v-else class="grid">
         <table :style="{ width: total + 'px' }">
           <colgroup><col v-for="(w, i) in widths" :key="i" :style="{ width: w + 'px' }" /></colgroup>
           <thead>
@@ -141,7 +183,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
           </thead>
           <tbody>
             <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
-              <td :style="tab === 'blk' ? { paddingLeft: 8 + (depth.get(r.id) ?? 0) * 14 + 'px' } : undefined">{{ tab === 'blk' && depth.get(r.id) ? '↳ ' : '' }}{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
+              <td :style="tab === 'blk' ? { paddingLeft: 8 + (depth.get(r.id) ?? 0) * 12 + 'px' } : undefined">{{ tab === 'blk' && depth.get(r.id) ? '↳ ' : '' }}{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
               <td>{{ r.cmd }}</td><td :title="r.wait">{{ r.wait }}<small v-if="r.waitMs"> {{ r.waitMs }} ms</small></td>
               <td>{{ r.blockedBy || '' }}</td><td :class="{ warn: r.tran && !r.cmd }" :title="r.tran && !r.cmd ? 'Transacción abierta sin ejecutar nada: puede estar bloqueando' : ''">{{ r.tran || '' }}</td>
               <td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.reads.toLocaleString() }}</td><td class="num">{{ dur(r.ms) }}</td>
@@ -151,13 +193,14 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <div v-if="!shown.length" class="empty">{{ busy ? 'Cargando…' : rows.length ? (tab === 'blk' && !q ? 'Sin bloqueos' : 'Sin coincidencias') : 'No hay otras sesiones de usuario (o falta el permiso VIEW SERVER STATE)' }}</div>
       </div>
       <div class="detail">
-        <pre v-if="cur">{{ cur.text || '(sin texto de consulta)' }}</pre>
-        <small v-else>Selecciona una sesión para ver su última consulta.</small>
+        <pre v-if="detailText != null">{{ detailText || '(sin texto de consulta)' }}</pre>
+        <small v-else>Selecciona una fila para ver su consulta.</small>
       </div>
       <footer>
-        <small>{{ shown.length }} de {{ rows.length }} sesiones{{ at ? ' · ' + at : '' }} · <span class="blocked-k">■</span> bloqueada <span class="blocker-k">■</span> bloquea a otras</small>
+        <small v-if="tab === 'top'">{{ topShown.length }} consultas · acumulado desde que el plan entró a caché{{ at ? ' · ' + at : '' }}</small>
+        <small v-else>{{ shown.length }} de {{ rows.length }} sesiones{{ at ? ' · ' + at : '' }} · <span class="blocked-k">■</span> bloqueada <span class="blocker-k">■</span> bloquea a otras</small>
         <span class="sp" />
-        <button class="danger" :disabled="!cur" title="KILL: termina la sesión y revierte su transacción" @click="ask = cur">Terminar sesión…</button>
+        <button v-if="tab !== 'top'" class="danger" :disabled="!cur" title="KILL: termina la sesión y revierte su transacción" @click="ask = cur">Terminar sesión…</button>
       </footer>
     </div>
     <ConfirmDialog
