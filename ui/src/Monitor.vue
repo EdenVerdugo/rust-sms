@@ -31,7 +31,7 @@ const at = ref('')
 const auto = ref(true)
 const onlyActive = ref(false)
 const q = ref('')
-const tab = ref<'ses' | 'blk' | 'top'>('ses')
+const tab = ref<'ses' | 'blk' | 'top' | 'perf'>('ses')
 // Top consultas: sys.dm_exec_query_stats (acumulado desde que el plan entró a caché; se vacía al reiniciar o con DBCC FREEPROCCACHE). Compatible con SQL 2008.
 const SORTS: Record<string, string> = { cpu: 'qs.total_worker_time', cpuAvg: 'qs.total_worker_time / qs.execution_count', reads: 'qs.total_logical_reads', durAvg: 'qs.total_elapsed_time / qs.execution_count', runs: 'qs.execution_count' }
 const SORT_LABEL: Record<string, string> = { cpu: 'CPU total', cpuAvg: 'CPU promedio', reads: 'Lecturas totales', durAvg: 'Duración promedio', runs: 'Ejecuciones' }
@@ -43,6 +43,24 @@ SELECT TOP 50 DB_NAME(t.dbid), qs.execution_count, qs.total_worker_time / 1000, 
 FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t
 ORDER BY ${SORTS[sort.value]} DESC` // sort.value sale de la lista fija SORTS
 type Top = { db: string; runs: number; cpu: number; cpuAvg: number; durAvg: number; reads: number; readsAvg: number; last: string; text: string }
+// Rendimiento: 4 consultas livianas en un solo lote (CPU, memoria, esperas, I/O). Compatible con SQL 2008. `bad` marca valores preocupantes (columna, valor).
+const WAITS_OK = ['CLR_SEMAPHORE', 'LAZYWRITER_SLEEP', 'RESOURCE_QUEUE', 'SLEEP_TASK', 'SLEEP_SYSTEMTASK', 'SQLTRACE_BUFFER_FLUSH', 'WAITFOR', 'LOGMGR_QUEUE', 'CHECKPOINT_QUEUE', 'REQUEST_FOR_DEADLOCK_SEARCH', 'XE_TIMER_EVENT', 'BROKER_TO_FLUSH', 'BROKER_TASK_STOP', 'CLR_MANUAL_EVENT', 'CLR_AUTO_EVENT', 'DISPATCHER_QUEUE_SEMAPHORE', 'FT_IFTS_SCHEDULER_IDLE_WAIT', 'XE_DISPATCHER_WAIT', 'XE_DISPATCHER_JOIN', 'BROKER_EVENTHANDLER', 'TRACEWRITE', 'FT_IFTSHC_MUTEX', 'SQLTRACE_INCREMENTAL_FLUSH_SLEEP', 'DIRTY_PAGE_POLL', 'ONDEMAND_TASK_QUEUE', 'BROKER_TRANSMITTER', 'SQLTRACE_WAIT_ENTRIES', 'SLEEP_BPOOL_FLUSH', 'SP_SERVER_DIAGNOSTICS_SLEEP', 'HADR_FILESTREAM_IOMGR_IOCOMPLETION', 'BROKER_RECEIVE_WAITFOR', 'WAIT_FOR_RESULTS', 'XE_LIVE_TARGET_TVF', 'SLEEP_DBSTARTUP', 'SLEEP_MASTERDBREADY', 'SLEEP_TEMPDBSTARTUP', 'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP', 'QDS_CLEANUP_STALE_QUERIES_TASK_MAIN_LOOP_SLEEP', 'QDS_SHUTDOWN_QUEUE', 'WAIT_XTP_HOST_WAIT', 'SOS_WORK_DISPATCHER', 'PWAIT_EXTENSIBILITY_CLEANUP_TASK', 'PWAIT_ALL_COMPONENTS_INITIALIZED']
+const ctr = (name: string) => `(SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters WHERE counter_name LIKE '${name}%')`
+const PERF: { title: string; hint: string; cols: string[]; sql: string; bad?: (c: number, v: number) => boolean }[] = [
+  { title: 'CPU (último minuto de cada muestra)', hint: 'SQL = proceso sqlservr; Otros = el resto de la máquina. >80% sostenido es preocupante.', cols: ['Hora', 'SQL %', 'Otros %', 'Libre %'], bad: (c, v) => c === 1 && v > 80,
+    sql: `SELECT TOP 10 CONVERT(varchar(19), DATEADD(ms, rb.ts - si.ms_ticks, GETDATE()), 120), rb.rec.value('(//ProcessUtilization)[1]', 'int'), 100 - rb.rec.value('(//SystemIdle)[1]', 'int') - rb.rec.value('(//ProcessUtilization)[1]', 'int'), rb.rec.value('(//SystemIdle)[1]', 'int')
+FROM (SELECT [timestamp] ts, CONVERT(xml, record) rec FROM sys.dm_os_ring_buffers WHERE ring_buffer_type = 'RING_BUFFER_SCHEDULER_MONITOR' AND record LIKE '%<SystemHealth>%') rb CROSS JOIN sys.dm_os_sys_info si ORDER BY rb.ts DESC` },
+  { title: 'Memoria', hint: 'PLE (segundos que una página vive en caché) bajo 300 o grants pendientes > 0 indican presión de memoria.', cols: ['PLE s', 'Grants pend.', 'SQL usa MB', 'SQL objetivo MB', 'SO total MB', 'SO libre MB'], bad: (c, v) => (c === 0 && v < 300) || (c === 1 && v > 0),
+    sql: `SELECT ${ctr('Page life expectancy')}, ${ctr('Memory Grants Pending')}, ${ctr('Total Server Memory (KB)')} / 1024, ${ctr('Target Server Memory (KB)')} / 1024, m.total_physical_memory_kb / 1024, m.available_physical_memory_kb / 1024 FROM sys.dm_os_sys_memory m` },
+  { title: 'Esperas (acumuladas desde el inicio, sin las benignas)', hint: 'Qué espera más el servidor: PAGEIOLATCH = disco, LCK_M = bloqueos, CXPACKET = paralelismo, SOS_SCHEDULER_YIELD = CPU, WRITELOG = log.', cols: ['Espera', 'Tareas', 'Espera ms', 'Señal ms', '% del total'],
+    sql: `SELECT TOP 15 wait_type, waiting_tasks_count, wait_time_ms, signal_wait_time_ms, CAST(100.0 * wait_time_ms / SUM(wait_time_ms) OVER () AS decimal(5, 1))
+FROM sys.dm_os_wait_stats WHERE wait_time_ms > 0 AND wait_type NOT IN (${WAITS_OK.map(w => `'${w}'`).join(', ')}) ORDER BY wait_time_ms DESC` },
+  { title: 'I/O por archivo (latencia promedio desde el inicio)', hint: 'Más de 20 ms de lectura o escritura es lento; en el log conviene bajo 5 ms.', cols: ['Base', 'Archivo', 'Tipo', 'Lecturas', 'Lat. lect. ms', 'Escrituras', 'Lat. escr. ms'], bad: (c, v) => (c === 4 || c === 6) && v > 20,
+    sql: `SELECT TOP 15 DB_NAME(v.database_id), f.name, f.type_desc, v.num_of_reads, v.io_stall_read_ms / NULLIF(v.num_of_reads, 0), v.num_of_writes, v.io_stall_write_ms / NULLIF(v.num_of_writes, 0)
+FROM sys.dm_io_virtual_file_stats(NULL, NULL) v JOIN sys.master_files f ON f.database_id = v.database_id AND f.file_id = v.file_id ORDER BY v.io_stall DESC` },
+]
+const perf = ref<unknown[][][]>([])
+const cell = (v: unknown) => typeof v === 'number' ? v.toLocaleString() : typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) ? v.replace('T', ' ').slice(0, 19) : s(v)
 const top = ref<Top[]>([])
 const selTop = ref<number | null>(null)
 const TOP_COLS = ['Base', 'Ejec.', 'CPU total ms', 'CPU prom. ms', 'Dur. prom. ms', 'Lecturas', 'Lect. prom.', 'Última', 'Consulta']
@@ -87,7 +105,10 @@ async function load() {
   if (busy.value) return
   busy.value = true
   try {
-    if (tab.value === 'top') {
+    if (tab.value === 'perf') {
+      const rss = await execute(TAB, PERF.map(b => b.sql).join(';'), undefined, undefined, props.profile)
+      perf.value = PERF.map((_, i) => rss[i]?.rows ?? [])
+    } else if (tab.value === 'top') {
       const [rs] = await execute(TAB, topSql(), undefined, undefined, props.profile)
       top.value = (rs?.rows ?? []).map(r => ({ db: s(r[0]), runs: n(r[1]), cpu: n(r[2]), cpuAvg: n(r[3]), durAvg: n(r[4]), reads: n(r[5]), readsAvg: n(r[6]), last: s(r[7]), text: s(r[8]).trim() }))
       selTop.value = null
@@ -160,6 +181,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <button :class="{ on: tab === 'ses' }" @click="tab = 'ses'">Sesiones</button>
         <button :class="{ on: tab === 'blk' }" @click="tab = 'blk'">Bloqueos<span v-if="roots" class="badge">{{ roots }}</span></button>
         <button :class="{ on: tab === 'top' }" @click="tab = 'top'">Top consultas</button>
+        <button :class="{ on: tab === 'perf' }" @click="tab = 'perf'">Rendimiento</button>
       </nav>
       <div v-if="err" class="bad err">{{ err }}</div>
       <div v-if="tab === 'top'" class="grid">
@@ -174,6 +196,18 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
           </tbody>
         </table>
         <div v-if="!topShown.length" class="empty">{{ busy ? 'Cargando…' : 'Sin datos (caché de planes vacía o falta VIEW SERVER STATE)' }}</div>
+      </div>
+      <div v-else-if="tab === 'perf'" class="grid perf">
+        <section v-for="(b, i) in PERF" :key="b.title">
+          <h3>{{ b.title }}</h3><small>{{ b.hint }}</small>
+          <table>
+            <thead><tr><th v-for="c in b.cols" :key="c">{{ c }}</th></tr></thead>
+            <tbody>
+              <tr v-for="(r, j) in perf[i] ?? []" :key="j"><td v-for="(v, c) in r" :key="c" :class="{ num: typeof v === 'number', warn: typeof v === 'number' && b.bad?.(c, v) }">{{ cell(v) }}</td></tr>
+              <tr v-if="!(perf[i] ?? []).length"><td :colspan="b.cols.length"><small>{{ busy ? 'Cargando…' : 'Sin datos (o falta VIEW SERVER STATE)' }}</small></td></tr>
+            </tbody>
+          </table>
+        </section>
       </div>
       <div v-else class="grid">
         <table :style="{ width: total + 'px' }">
@@ -192,15 +226,16 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         </table>
         <div v-if="!shown.length" class="empty">{{ busy ? 'Cargando…' : rows.length ? (tab === 'blk' && !q ? 'Sin bloqueos' : 'Sin coincidencias') : 'No hay otras sesiones de usuario (o falta el permiso VIEW SERVER STATE)' }}</div>
       </div>
-      <div class="detail">
+      <div v-if="tab !== 'perf'" class="detail">
         <pre v-if="detailText != null">{{ detailText || '(sin texto de consulta)' }}</pre>
         <small v-else>Selecciona una fila para ver su consulta.</small>
       </div>
       <footer>
-        <small v-if="tab === 'top'">{{ topShown.length }} consultas · acumulado desde que el plan entró a caché{{ at ? ' · ' + at : '' }}</small>
+        <small v-if="tab === 'perf'">Esperas e I/O son acumulados desde el último reinicio del servicio{{ at ? ' · ' + at : '' }}</small>
+        <small v-else-if="tab === 'top'">{{ topShown.length }} consultas · acumulado desde que el plan entró a caché{{ at ? ' · ' + at : '' }}</small>
         <small v-else>{{ shown.length }} de {{ rows.length }} sesiones{{ at ? ' · ' + at : '' }} · <span class="blocked-k">■</span> bloqueada <span class="blocker-k">■</span> bloquea a otras</small>
         <span class="sp" />
-        <button v-if="tab !== 'top'" class="danger" :disabled="!cur" title="KILL: termina la sesión y revierte su transacción" @click="ask = cur">Terminar sesión…</button>
+        <button v-if="tab === 'ses' || tab === 'blk'" class="danger" :disabled="!cur" title="KILL: termina la sesión y revierte su transacción" @click="ask = cur">Terminar sesión…</button>
       </footer>
     </div>
     <ConfirmDialog
@@ -236,6 +271,11 @@ tr.blocker td:first-child, .blocker-k { color: #f87171; box-shadow: inset 3px 0 
 .blocked-k, .blocker-k { box-shadow: none; }
 tr.on { background: var(--accent-bg); }
 small { color: var(--muted); }
+.perf { padding: 4px 16px 12px; }
+.perf h3 { margin: 12px 0 2px; font-size: 13px; }
+.perf table { table-layout: auto; width: max-content; min-width: 0; margin-top: 4px; }
+.perf td, .perf th { padding-right: 24px; }
+.perf tr { cursor: default; }
 .tabs { display: flex; gap: 4px; padding: 6px 16px 0; border-bottom: 1px solid var(--border); }
 .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 4px 12px; color: var(--muted); }
 .tabs button.on { color: inherit; border-bottom-color: var(--accent); }
