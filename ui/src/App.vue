@@ -39,7 +39,7 @@ import { confirmMode, settings } from './settings'
 import { registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
-import { expand, toPlain, type Snippet } from './snippets'
+import { expand, setVars, toPlain, type Snippet, type Vars } from './snippets'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
@@ -78,14 +78,17 @@ const showMonitor = ref(false)
 
 // snippets propios: lista en memoria (la lee el autocompletado) y guardada en snippets.json
 const snippets = ref<Snippet[]>([])
+const snippetVars = ref<Vars>({})
 const snippetSeed = ref<string | null>(null) // diálogo abierto: texto seleccionado para «nuevo snippet»; null = cerrado
 function openSnippets() {
   const sel = editor.getSelection()
   snippetSeed.value = sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : ''
 }
-function saveSnippetList(list: Snippet[]) {
+function saveSnippetList(list: Snippet[], vars: Vars = snippetVars.value) {
   snippets.value = list
-  saveSnippets(list).catch(() => { /* sin disco: siguen en memoria */ })
+  snippetVars.value = vars
+  setVars(vars)
+  saveSnippets(list, vars).catch(() => { /* sin disco: siguen en memoria */ })
 }
 // inserta en el cursor como snippet de Monaco (marcadores con Tab); con texto seleccionado, ese texto llena el primer $1
 function insertSnippet(sql: string) {
@@ -877,7 +880,7 @@ onMounted(() => {
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   registerSqlProviders(sqlCtx)
   registerUserSnippets(() => snippets.value)
-  loadSnippets().then(l => { snippets.value = l })
+  loadSnippets().then(l => { snippets.value = l.snippets; snippetVars.value = l.vars; setVars(l.vars) })
   registerTabExpand(editor, sqlCtx, () => snippets.value)
   registerInsertHighlight(editor)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
@@ -1051,7 +1054,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
-    <Snippets v-if="snippetSeed !== null" :snippets="snippets" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
+    <Snippets v-if="snippetSeed !== null" :snippets="snippets" :vars="snippetVars" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
     <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />

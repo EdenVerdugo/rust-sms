@@ -1,9 +1,15 @@
 // Snippets propios (fragmentos de SQL con prefijo): lógica pura, se prueba con Node. Se guardan en snippets.json de la carpeta de datos.
-// Sintaxis de las plantillas = la de los snippets de Monaco: $1, ${1:valor} (Tab salta entre ellos); además $DATE = fecha de hoy.
+// Sintaxis de las plantillas = la de los snippets de Monaco: $1, ${1:valor} (Tab salta entre ellos); además $DATE = fecha de hoy, $TIME = hora (hh:mm) y variables propias ($USUARIO…).
 //
 // Se parece al de OrbitariumSQL (prefijo + Tab, insertar en el cursor, abrir en pestaña, $1 con la selección, $DATE).
-// ponytail: sin atajos de teclado que ejecutan ni variables personales (${USUARIO:…}); añadirlos si hacen falta.
+// ponytail: sin atajos de teclado que ejecutan; añadirlos si hacen falta.
 export interface Snippet { id: string; name: string; prefix: string; sql: string }
+/** Variables propias: $NOMBRE en el SQL se cambia por el valor. */
+export type Vars = Record<string, string>
+const VAR_NAME = /^[A-Za-z_]\w*$/
+// ponytail: las variables viven en un módulo (las leen el autocompletado, Tab y el diálogo); pasarlas por parámetro si hay varios archivos de snippets.
+let userVars: Vars = {}
+export const setVars = (v: Vars) => { userVars = v }
 
 export function parseSnippets(raw: string | null): Snippet[] {
   try {
@@ -14,7 +20,30 @@ export function parseSnippets(raw: string | null): Snippet[] {
     return [] // un archivo dañado no impide arrancar
   }
 }
-export const serializeSnippets = (snippets: Snippet[]) => JSON.stringify({ v: 1, snippets })
+export function parseVars(raw: string | null): Vars {
+  try {
+    const v = raw ? JSON.parse(raw)?.vars : null
+    return Object.fromEntries(Object.entries(v ?? {}).filter(([k, x]) => VAR_NAME.test(k) && typeof x === 'string')) as Vars
+  } catch {
+    return {}
+  }
+}
+export const serializeSnippets = (snippets: Snippet[], vars: Vars = {}) => JSON.stringify({ v: 1, snippets, vars })
+
+/** «USUARIO = Eden» por línea → variables; devuelve el error si una línea o un nombre no vale. */
+export function parseVarsText(text: string): Vars | string {
+  const out: Vars = {}
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const i = line.indexOf('=')
+    const name = line.slice(0, i).trim()
+    if (i < 0 || !VAR_NAME.test(name)) return `Línea no válida: «${line.trim()}». Usa NOMBRE = valor.`
+    if (name === 'DATE' || name === 'TIME') return `${name} ya existe (fecha y hora de hoy).`
+    out[name] = line.slice(i + 1).trim()
+  }
+  return out
+}
+export const varsToText = (v: Vars) => Object.entries(v).map(([k, x]) => `${k} = ${x}`).join('\n')
 
 /** null = válido. El prefijo es opcional, sin espacios y único (sin distinguir mayúsculas). */
 export function validate(all: Snippet[], s: Snippet): string | null {
@@ -36,15 +65,20 @@ const pad = (n: number) => String(n).padStart(2, '0')
 export const today = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
 // el texto que se mete dentro de una plantilla no debe interpretarse como sintaxis de snippet
-const esc = (t: string) => t.replace(/[\$}]/g, '\$&')
+const esc = (t: string) => t.replace(/[\\$}]/g, '\\$&')
+const hhmm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`
+/** $DATE, $TIME y las variables propias; un $NOMBRE desconocido se deja (puede ser de Monaco). */
+const subst = (sql: string, now: Date, vars: Vars, fix: (v: string) => string) =>
+  sql.replace(/\$([A-Za-z_]\w*)/g, (m, n: string) => (n === 'DATE' ? today(now) : n === 'TIME' ? hhmm(now) : Object.hasOwn(vars, n) ? fix(vars[n]) : m))
 
 /** Plantilla lista para insertar como snippet de Monaco: $DATE → hoy; con texto seleccionado, el primer tabstop ($1 o ${1:valor}) se llena con él. */
-export function expand(sql: string, selection = '', now = new Date()): string {
-  const out = sql.replace(/\$DATE\b/g, today(now))
+export function expand(sql: string, selection = '', now = new Date(), vars = userVars): string {
+  const out = subst(sql, now, vars, esc)
   return selection ? out.replace(/\$\{1:[^}]*\}|\$1(?!\d)/, () => esc(selection)) : out
 }
 
 /** Texto plano (para abrir en una pestaña): ${1:valor} → valor, $1 y ${1} → nada, $DATE → hoy. */
-export function toPlain(sql: string, now = new Date()): string {
-  return sql.replace(/\$DATE\b/g, today(now)).replace(/\$\{\d+:([^}]*)\}/g, '$1').replace(/\$\{\d+\}|\$\d+/g, '')
+export function toPlain(sql: string, now = new Date(), vars = userVars): string {
+  // primero los marcadores y al final las variables: su valor no debe perder un "$1" literal
+  return subst(sql.replace(/\$\{\d+:([^}]*)\}/g, '$1').replace(/\$\{\d+\}|\$\d+/g, ''), now, vars, v => v)
 }

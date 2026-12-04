@@ -1,11 +1,28 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { filterSnippets, validate, type Snippet } from './snippets'
+import { filterSnippets, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
 
 // Snippets propios: lista a la izquierda y formulario a la derecha. Insertar y abrir en pestaña usan lo que se ve en el formulario
 // (así se prueba antes de guardar).
-const props = defineProps<{ snippets: Snippet[]; seed: string }>() // seed: texto seleccionado en el editor, para «Nuevo» con él
-const emit = defineEmits<{ close: []; save: [list: Snippet[]]; insert: [sql: string]; open: [name: string, sql: string] }>()
+const props = defineProps<{ snippets: Snippet[]; vars: Vars; seed: string }>() // seed: texto seleccionado en el editor, para «Nuevo» con él
+const emit = defineEmits<{ close: []; save: [list: Snippet[], vars?: Vars]; insert: [sql: string]; open: [name: string, sql: string] }>()
+
+// variables propias ($USUARIO…): un «NOMBRE = valor» por línea
+const showVars = ref(false)
+const varsText = ref(varsToText(props.vars))
+const varsErr = ref('')
+// aviso breve de que se guardó
+const ok = ref('')
+let okTimer = 0
+function flash(msg: string) { ok.value = msg; clearTimeout(okTimer); okTimer = window.setTimeout(() => { ok.value = '' }, 2500) }
+function saveVars() {
+  const v = parseVarsText(varsText.value)
+  if (typeof v === 'string') { varsErr.value = v; return }
+  varsErr.value = ''
+  emit('save', props.snippets, v)
+  flash('Variables guardadas')
+  varsText.value = varsToText(v)
+}
 
 const q = ref('')
 const shown = computed(() => filterSnippets(props.snippets, q.value))
@@ -14,8 +31,8 @@ const draft = ref<Snippet>({ id: '', name: '', prefix: '', sql: props.seed })
 const err = ref('')
 const nameInput = ref<HTMLInputElement>()
 
-function pick(s: Snippet) { sel.value = s.id; draft.value = { ...s }; err.value = '' }
-function fresh(sql = '') { sel.value = 'new'; draft.value = { id: '', name: '', prefix: '', sql }; err.value = ''; void nextTick(() => nameInput.value?.focus()) }
+function pick(s: Snippet) { showVars.value = false; sel.value = s.id; draft.value = { ...s }; err.value = '' }
+function fresh(sql = '') { showVars.value = false; sel.value = 'new'; draft.value = { id: '', name: '', prefix: '', sql }; err.value = ''; void nextTick(() => nameInput.value?.focus()) }
 
 function save() {
   const s = { ...draft.value, name: draft.value.name.trim(), prefix: draft.value.prefix.trim(), id: draft.value.id || crypto.randomUUID() }
@@ -25,11 +42,13 @@ function save() {
   emit('save', props.snippets.some(x => x.id === s.id) ? props.snippets.map(x => (x.id === s.id ? s : x)) : [...props.snippets, s])
   sel.value = s.id
   draft.value = s
+  flash('Snippet guardado')
 }
 function remove() {
   emit('save', props.snippets.filter(s => s.id !== draft.value.id))
   sel.value = null
   draft.value = { id: '', name: '', prefix: '', sql: '' }
+  flash('Snippet eliminado')
 }
 
 // en el SQL, Tab escribe una tabulación en vez de pasar el foco
@@ -43,7 +62,7 @@ function onTab(e: KeyboardEvent) {
 const preview = (sql: string) => sql.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
 onMounted(() => { window.addEventListener('keydown', esc); if (props.seed) nameInput.value?.focus() })
-onUnmounted(() => window.removeEventListener('keydown', esc))
+onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okTimer) })
 </script>
 
 <template>
@@ -52,6 +71,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
       <header>
         <h2>Snippets</h2>
         <input v-model="q" placeholder="Buscar por nombre, prefijo o SQL…" />
+        <button :class="showVars ? 'primary' : 'ghost'" title="Variables propias: $NOMBRE en un snippet se cambia por su valor" @click="showVars = !showVars">Variables</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
       <div class="body">
@@ -63,26 +83,33 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
           </div>
           <div v-if="!shown.length" class="empty">{{ snippets.length ? 'Sin coincidencias' : 'Aún no hay snippets' }}</div>
         </div>
-        <form v-if="sel" class="form" @submit.prevent="save">
+        <form v-if="showVars" class="form" @submit.prevent="saveVars">
+          <label class="sqlbox">Variables <textarea v-model="varsText" spellcheck="false" placeholder="USUARIO = L.I. Eden Verdugo" /></label>
+          <small>Una por línea: <code>NOMBRE = valor</code>. Úsalas en un snippet como <code>$NOMBRE</code>. Ya existen <code>$DATE</code> (aaaa-mm-dd) y <code>$TIME</code> (hh:mm).</small>
+          <div v-if="varsErr" class="bad">{{ varsErr }}</div>
+          <div class="acts"><span class="sp" /><span v-if="ok" class="ok">✓ {{ ok }}</span><button class="primary">Guardar variables</button></div>
+        </form>
+        <form v-else-if="sel" class="form" @submit.prevent="save">
           <div class="r2">
             <label class="grow">Nombre <input ref="nameInput" v-model="draft.name" placeholder="p. ej. Buscar duplicados" /></label>
             <label class="pfx">Prefijo <input v-model="draft.prefix" class="mono" placeholder="p. ej. dup" title="Escríbelo en el editor y pulsa Tab o Enter en la sugerencia para expandir el snippet" /></label>
           </div>
           <label class="sqlbox">SQL <textarea v-model="draft.sql" spellcheck="false" placeholder="SELECT * FROM $1" @keydown.tab.prevent="onTab" /></label>
           <small>
-            <code>$1</code>, <code>$2</code>… son marcadores (Tab salta entre ellos); <code>${1:valor}</code> trae un valor por defecto; <code>$DATE</code> es la fecha de hoy (aaaa-mm-dd).
+            <code>$1</code>, <code>$2</code>… son marcadores (Tab salta entre ellos); <code>${1:valor}</code> trae un valor por defecto; <code>$DATE</code> es la fecha de hoy (aaaa-mm-dd), <code>$TIME</code> la hora (hh:mm); en «Variables» defines las tuyas, como <code>$USUARIO</code>.
             Al insertar con texto seleccionado en el editor, <code>$1</code> se llena con esa selección.
           </small>
           <div v-if="err" class="bad">{{ err }}</div>
           <div class="acts">
             <button type="button" class="danger ghost" :disabled="!draft.id" @click="remove">Eliminar</button>
             <span class="sp" />
+            <span v-if="ok" class="ok">✓ {{ ok }}</span>
             <button type="button" :disabled="!draft.sql.trim()" title="Abre el SQL en una pestaña nueva (los marcadores quedan con su valor por defecto)" @click="emit('open', draft.name || 'Snippet', draft.sql)">Abrir en pestaña</button>
             <button type="button" :disabled="!draft.sql.trim()" title="Inserta el SQL en el editor, donde está el cursor" @click="emit('insert', draft.sql)">Insertar en el cursor</button>
             <button class="primary">Guardar</button>
           </div>
         </form>
-        <div v-else class="none">Elige un snippet o crea uno nuevo.</div>
+        <div v-else class="none"><span v-if="ok" class="ok">✓ {{ ok }}</span><span v-else>Elige un snippet o crea uno nuevo.</span></div>
       </div>
     </div>
   </div>
@@ -113,6 +140,7 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .sqlbox { flex: 1; min-height: 0; }
 textarea { flex: 1; min-height: 0; resize: none; padding: 8px; }
 .bad { color: #f87171; }
+.ok { color: #4ade80; font-size: 13px; }
 .acts { display: flex; align-items: center; gap: 8px; }
 .sp { flex: 1; }
 </style>
