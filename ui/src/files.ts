@@ -69,5 +69,13 @@ import { parseSnippets, parseVars, serializeSnippets, type Snippet, type Vars } 
 export const loadSnippets = () => invoke<string | null>('snippets_load').then(r => ({ snippets: parseSnippets(r), vars: parseVars(r) })).catch(() => ({ snippets: [] as Snippet[], vars: {} as Vars }))
 export const saveSnippets = (s: Snippet[], vars: Vars) => invoke<void>('snippets_save', { json: serializeSnippets(s, vars) })
 
-export const loadHistory = () => invoke<string | null>('history_load').then(parseHistory).catch(() => [] as Entry[])
+import { parseBinVars, serializeBinVars, type BinVar } from './binvars'
+export const loadBinVars = () => invoke<string | null>('binvars_load').then(parseBinVars).catch(() => [] as BinVar[])
+export const saveBinVars = (v: BinVar[]) => invoke<void>('binvars_save', { json: serializeBinVars(v) })
+/** Contenido de un archivo como literal `0x…` de T-SQL. */
+export const readHex = (path: string) => invoke<string>('read_hex', { path })
+/** Un archivo cualquiera (imagen, PDF…): sin el filtro de .sql. null = canceló. */
+export const pickAnyFile = async () => { const r = await open({ multiple: false }); return Array.isArray(r) ? (r[0] ?? null) : r }
+
+export const loadHistory =() => invoke<string | null>('history_load').then(parseHistory).catch(() => [] as Entry[])
 export const saveHistory = (e: Entry[]) => invoke<void>('history_save', { json: serializeHistory(e) })

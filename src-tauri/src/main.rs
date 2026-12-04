@@ -535,6 +535,30 @@ async fn snippets_load(app: AppHandle) -> Result<Option<String>, String> {
     load_json(&app, "snippets.json")
 }
 
+/// Variables binarias (nombre + ruta de un archivo; JSON que arma la UI).
+#[tauri::command]
+async fn binvars_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "binvars.json")
+}
+
+#[tauri::command]
+async fn binvars_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "binvars.json", json)
+}
+
+/// Contenido de un archivo como literal binario de T-SQL (`0x…`), para incrustarlo en un INSERT/UPDATE.
+#[tauri::command]
+async fn read_hex(path: String) -> Result<String, String> {
+    use std::fmt::Write;
+    let bytes = std::fs::read(&path).map_err(s)?;
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn snippets_save(app: AppHandle, json: String) -> Result<(), String> {
     save_json(&app, "snippets.json", json)
@@ -648,7 +672,7 @@ fn main() {
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, startup_files, file_association, export_to_file, app_ready
+            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

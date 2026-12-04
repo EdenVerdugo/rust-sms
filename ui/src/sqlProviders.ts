@@ -3,6 +3,7 @@ import { monaco } from './monaco'
 import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, type Item, type Table } from './sql/intellisense.ts'
 import { inCommentOrString } from './sql/lexer.ts'
 import { expand, type Snippet } from './snippets'
+import type { BinVar } from './binvars'
 
 export interface SqlContext {
   /** Base activa de la pestaña ('' si aún no se sabe: no se sugiere nada). */
@@ -119,6 +120,21 @@ export function registerUserSnippets(get: () => Snippet[]) {
           preselect: true,
           range,
         })),
+      }
+    },
+  })
+}
+
+/** Sugiere @Nombre de las variables binarias (local, sin servidor). "@" no es parte de la palabra para Monaco: el rango se arma a mano. */
+export function registerBinVarCompletions(get: () => BinVar[]) {
+  return monaco.languages.registerCompletionItemProvider('sql', {
+    triggerCharacters: ['@'],
+    provideCompletionItems: (model, position) => {
+      const m = /@(\w*)$/.exec(model.getValueInRange({ startLineNumber: position.lineNumber, startColumn: 1, endLineNumber: position.lineNumber, endColumn: position.column }))
+      if (!m) return { suggestions: [] }
+      const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: position.column - m[0].length, endColumn: position.column }
+      return {
+        suggestions: get().map(v => ({ label: '@' + v.name, kind: K.Variable, detail: 'Variable binaria · ' + (v.path.split(/[\\/]/).pop() ?? ''), insertText: '@' + v.name, range })),
       }
     },
   })

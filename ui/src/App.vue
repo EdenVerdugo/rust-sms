@@ -30,15 +30,17 @@ import GridHost from './GridHost.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, loadBinVars, saveBinVars, readHex, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
-import { registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
+import { registerBinVarCompletions, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
+import BinVars from './BinVars.vue'
+import { withDeclares, type BinVar } from './binvars'
 import { expand, setVars, toPlain, type Snippet, type Vars } from './snippets'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
@@ -79,6 +81,21 @@ const showMonitor = ref(false)
 // snippets propios: lista en memoria (la lee el autocompletado) y guardada en snippets.json
 const snippets = ref<Snippet[]>([])
 const snippetVars = ref<Vars>({})
+// variables binarias (@Nombre = archivo): se guardan en binvars.json; al ejecutar se antepone su DECLARE
+const binVars = ref<BinVar[]>([])
+const showBinVars = ref(false)
+function saveBinVarList(list: BinVar[]) {
+  binVars.value = list
+  saveBinVars(list).catch(() => { /* sin disco: siguen en memoria */ })
+}
+function insertBinVar(name: string) {
+  showBinVars.value = false
+  editor.focus()
+  const sel = editor.getSelection()
+  if (sel) editor.executeEdits('binvar', [{ range: sel, text: '@' + name, forceMoveMarkers: true }])
+}
+/** El SQL tal como se manda al servidor: con los DECLARE de las variables binarias que usa. */
+const sqlToSend = (sql: string) => withDeclares(sql, binVars.value, readHex)
 const snippetSeed = ref<string | null>(null) // diálogo abierto: texto seleccionado para «nuevo snippet»; null = cerrado
 function openSnippets() {
   const sel = editor.getSelection()
@@ -614,7 +631,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
     else if (t.db && t.db !== t.applied) { await ex('USE ' + q(t.db)); t.applied = t.db }
     if (withPlan) await ex('SET STATISTICS XML ON')
     if (withStats) await ex('SET STATISTICS IO ON; SET STATISTICS TIME ON')
-    await runQuery(key, sql, onEv, { maxRows: settings.maxRows, db, profile: profileId })
+    await runQuery(key, await sqlToSend(sql), onEv, { maxRows: settings.maxRows, db, profile: profileId })
     if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db, t.server ?? undefined) // el catálogo del autocompletado quedó viejo
     r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
   } catch (e) {
@@ -656,7 +673,7 @@ async function confirmDestructive(sql: string, where: string, t?: Tab): Promise<
 async function countRows(t: Tab, sql: string): Promise<number | null> {
   const timer = setTimeout(() => void cancel(t.id), 5000)
   try {
-    const n = (await execute(t.id, sql, t.db, true))[0]?.rows[0]?.[0]
+    const n = (await execute(t.id, await sqlToSend(sql), t.db, true))[0]?.rows[0]?.[0]
     return n == null ? null : Number(n)
   } catch { return null } finally { clearTimeout(timer) }
 }
@@ -880,6 +897,8 @@ onMounted(() => {
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   registerSqlProviders(sqlCtx)
   registerUserSnippets(() => snippets.value)
+  registerBinVarCompletions(() => binVars.value)
+  loadBinVars().then(v => { binVars.value = v })
   loadSnippets().then(l => { snippets.value = l.snippets; snippetVars.value = l.vars; setVars(l.vars) })
   registerTabExpand(editor, sqlCtx, () => snippets.value)
   registerInsertHighlight(editor)
@@ -977,6 +996,7 @@ const menus = computed(() => {
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
         { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
         { label: 'Snippets…', action: openSnippets },
+        { label: 'Variables binarias (imágenes, archivos)…', action: () => (showBinVars.value = true) },
         { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
         { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
@@ -1015,7 +1035,7 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || snippetSeed !== null || confirmState.value) return
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || snippetSeed !== null || showBinVars.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value
   if (k === 's' && t) saveTab(t, e.shiftKey)
@@ -1054,6 +1074,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
+    <BinVars v-if="showBinVars" :vars="binVars" @close="showBinVars = false; editor.focus()" @save="saveBinVarList" @insert="insertBinVar" />
     <Snippets v-if="snippetSeed !== null" :snippets="snippets" :vars="snippetVars" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
     <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
