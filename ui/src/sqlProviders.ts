@@ -38,7 +38,7 @@ async function catalogForCtx(ctx: SqlContext, db: string, sql: string, skip?: st
 export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, ctx: SqlContext) {
   // filtro local para no meterle latencia al Tab de indentar; el motor decide si de verdad hay snippet
   const looksExpandable = (l: string) =>
-    /\*$/.test(l) || /\bSET$/i.test(l) || /\bINSERT\s+INTO\s+[[\]"\w.]+$/i.test(l) || /\bEXEC(UTE)?\s+[[\]"\w.]+$/i.test(l)
+    /\*$/.test(l) || /\bSET\s*$/i.test(l) || /\bINSERT\s+INTO\s+[[\]"\w.]+\s*$/i.test(l) || /\bEXEC(UTE)?\s+[[\]"\w.]+\s*$/i.test(l) // con espacios al final también (el motor valida)
 
   editor.addCommand(
     monaco.KeyCode.Tab,
@@ -52,8 +52,12 @@ export function registerTabExpand(editor: monaco.editor.IStandaloneCodeEditor, c
       if (!looksExpandable(before) || inCommentOrString(model.getValue(), model.getOffsetAt(pos))) return indent()
 
       try {
-        const sql = model.getValue()
-        const items = complete(sql, model.getOffsetAt(pos), await catalogForCtx(ctx, db, sql))
+        let sql = model.getValue()
+        let off = model.getOffsetAt(pos)
+        // "INSERT INTO tabla|" / "EXEC proc|" / "UPDATE t SET|" pegado al nombre: el motor solo ofrece el snippet con el nombre ya terminado, así que se sondea con un espacio
+        // (si no, el nombre se trata como palabra a medio escribir y no hay snippet: Tab solo indentaba)
+        if (/\b(INSERT\s+INTO|EXEC(UTE)?)\s+[[\]"\w.]+$|\bSET$/i.test(before)) { sql = sql.slice(0, off) + ' ' + sql.slice(off); off++ }
+        const items = complete(sql, off, await catalogForCtx(ctx, db, sql))
         const snip = items.find(i => i.kind === 'snippet')
         if (!snip) return indent()
 

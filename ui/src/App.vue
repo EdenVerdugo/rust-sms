@@ -37,6 +37,7 @@ import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './rec
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
+import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
 import { expand, toPlain, type Snippet } from './snippets'
 
@@ -878,6 +879,7 @@ onMounted(() => {
   registerUserSnippets(() => snippets.value)
   loadSnippets().then(l => { snippets.value = l })
   registerTabExpand(editor, sqlCtx)
+  registerInsertHighlight(editor)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   editor.addCommand(monaco.KeyCode.F5, run)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, showEstimated)
