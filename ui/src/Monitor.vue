@@ -31,6 +31,7 @@ const at = ref('')
 const auto = ref(true)
 const onlyActive = ref(false)
 const q = ref('')
+const maxed = ref(false) // modal maximizado
 const tab = ref<'ses' | 'blk' | 'top' | 'perf' | 'dl'>('ses')
 // Top consultas: sys.dm_exec_query_stats (acumulado desde que el plan entró a caché; se vacía al reiniciar o con DBCC FREEPROCCACHE). Compatible con SQL 2008.
 const SORTS: Record<string, string> = { cpu: 'qs.total_worker_time', cpuAvg: 'qs.total_worker_time / qs.execution_count', reads: 'qs.total_logical_reads', durAvg: 'qs.total_elapsed_time / qs.execution_count', runs: 'qs.execution_count' }
@@ -92,7 +93,6 @@ const cell = (v: unknown) => typeof v === 'number' ? v.toLocaleString() : typeof
 const top = ref<Top[]>([])
 const selTop = ref<number | null>(null)
 const TOP_COLS = ['Base', 'Ejec.', 'CPU total ms', 'CPU prom. ms', 'Dur. prom. ms', 'Lecturas', 'Lect. prom.', 'Última', 'Consulta']
-const TOP_W = [100, 65, 100, 100, 105, 110, 100, 150, 500]
 const topShown = computed(() => {
   const f = q.value.trim().toLowerCase()
   return top.value.filter(r => !f || r.db.toLowerCase().includes(f) || r.text.toLowerCase().includes(f))
@@ -103,28 +103,31 @@ const ask = ref<Row | null>(null)
 
 // columnas redimensionables: se arrastra el borde derecho del encabezado; el ancho de la tabla es la suma (con scroll horizontal si no cabe)
 const COLS = ['Ses.', 'Estado', 'Login', 'Equipo', 'Programa', 'Base', 'Comando', 'Espera', 'Bloq. por', 'Tran.', 'CPU ms', 'Lecturas', 'Tiempo']
-const DEFAULT_W = [85, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80]
-const W_KEY = 'sms.monitor.cols' // los anchos se recuerdan entre sesiones (localStorage puede no estar disponible)
-function loadWidths(): number[] {
+// anchos recordados entre sesiones (localStorage puede no estar disponible); el ancho de la tabla es la suma de las columnas
+function useCols(key: string, def: number[]) {
+  let init = [...def]
   try {
-    const v = JSON.parse(localStorage.getItem(W_KEY) ?? 'null')
-    if (Array.isArray(v) && v.length === DEFAULT_W.length && v.every(x => Number.isFinite(x) && x >= 40)) return v
+    const v = JSON.parse(localStorage.getItem(key) ?? 'null')
+    if (Array.isArray(v) && v.length === def.length && v.every(x => Number.isFinite(x) && x >= 40)) init = v
   } catch { /* sin almacenamiento o dañado: valores por defecto */ }
-  return [...DEFAULT_W]
-}
-const widths = ref(loadWidths())
-const total = computed(() => widths.value.reduce((a, b) => a + b, 0))
-function startResize(i: number, e: PointerEvent) {
-  const x0 = e.clientX, w0 = widths.value[i]
-  const move = (m: PointerEvent) => { widths.value[i] = Math.max(40, w0 + m.clientX - x0) }
-  const up = () => {
-    window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', up)
-    try { localStorage.setItem(W_KEY, JSON.stringify(widths.value)) } catch { /* sin almacenamiento: no se recuerda */ }
+  const w = ref(init)
+  const total = computed(() => w.value.reduce((a, b) => a + b, 0))
+  function start(i: number, e: PointerEvent) {
+    const x0 = e.clientX, w0 = w.value[i]
+    const move = (m: PointerEvent) => { w.value[i] = Math.max(40, w0 + m.clientX - x0) }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      try { localStorage.setItem(key, JSON.stringify(w.value)) } catch { /* sin almacenamiento: no se recuerda */ }
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
   }
-  window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
+  return { w, total, start }
 }
+const { w: widths, total, start: startResize } = useCols('sms.monitor.cols', [85, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80])
+const { w: topW, total: topTotal, start: topResize } = useCols('sms.monitor.top', [100, 65, 100, 100, 105, 110, 100, 150, 500])
+const { w: dlW, total: dlTotal, start: dlResize } = useCols('sms.monitor.dl', [170, 130, 90, 230])
 
 const s = (v: unknown) => (v == null ? '' : String(v))
 const n = (v: unknown) => Number(v) || 0
@@ -199,7 +202,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
 
 <template>
   <div class="overlay" @mousedown.self="emit('close')">
-    <div class="mon" role="dialog" aria-label="Monitor de actividad">
+    <div class="mon" role="dialog" aria-label="Monitor de actividad" :style="maxed ? { width: '98vw', height: '96vh' } : undefined">
       <header>
         <h2>Monitor de actividad</h2>
         <input v-model="q" placeholder="Filtrar por sesión, login, equipo, base, texto…" />
@@ -207,6 +210,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <label v-if="tab === 'ses'" class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
         <label v-if="!manual" class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
         <button class="ghost" :disabled="busy" title="Actualizar" @click="load">⟳</button>
+        <button class="ghost" :title="maxed ? 'Restaurar tamaño' : 'Maximizar'" @click="maxed = !maxed">{{ maxed ? '❐' : '□' }}</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
       <nav class="tabs">
@@ -218,9 +222,9 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       </nav>
       <div v-if="err" class="bad err">{{ err }}</div>
       <div v-if="tab === 'top'" class="grid">
-        <table :style="{ width: TOP_W.reduce((a, b) => a + b, 0) + 'px' }">
-          <colgroup><col v-for="(w, i) in TOP_W" :key="i" :style="{ width: w + 'px' }" /></colgroup>
-          <thead><tr><th v-for="c in TOP_COLS" :key="c">{{ c }}</th></tr></thead>
+        <table :style="{ width: topTotal + 'px' }">
+          <colgroup><col v-for="(w, i) in topW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
+          <thead><tr><th v-for="(c, i) in TOP_COLS" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="topResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in topShown" :key="i" :class="{ on: top.indexOf(r) === selTop }" @click="selTop = top.indexOf(r)">
               <td>{{ r.db }}</td><td class="num">{{ r.runs.toLocaleString() }}</td><td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.cpuAvg.toLocaleString() }}</td>
@@ -231,9 +235,9 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <div v-if="!topShown.length" class="empty">{{ busy ? 'Cargando…' : 'Sin datos (caché de planes vacía o falta VIEW SERVER STATE)' }}</div>
       </div>
       <div v-else-if="tab === 'dl'" class="grid">
-        <table style="width: 620px">
-          <colgroup><col style="width: 170px" /><col style="width: 130px" /><col style="width: 90px" /><col style="width: 230px" /></colgroup>
-          <thead><tr><th>Hora</th><th>Base</th><th>Procesos</th><th>Víctima</th></tr></thead>
+        <table :style="{ width: dlTotal + 'px' }">
+          <colgroup><col v-for="(w, i) in dlW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
+          <thead><tr><th v-for="(c, i) in ['Hora', 'Base', 'Procesos', 'Víctima']" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="dlResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in dl" :key="i" :class="{ on: i === selDl }" @click="selDl = i"><td>{{ r.time }}</td><td>{{ r.db }}</td><td class="num">{{ r.n }}</td><td>{{ r.victim }}</td></tr>
           </tbody>
