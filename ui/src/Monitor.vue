@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { closeTab, execute } from './api'
 import ConfirmDialog from './ConfirmDialog.vue'
+import { DOCS, hint, openDoc, openWait, waitTip } from './glossary'
 
 // Monitor de actividad: sesiones de usuario del servidor (sys.dm_exec_sessions), qué ejecutan, quién bloquea a quién y transacciones abiertas.
 // Pestaña Bloqueos: las mismas filas ordenadas como árbol (bloqueador raíz → bloqueados), sin consulta extra.
@@ -47,16 +48,16 @@ type Top = { db: string; runs: number; cpu: number; cpuAvg: number; durAvg: numb
 // Rendimiento: 4 consultas livianas en un solo lote (CPU, memoria, esperas, I/O). Compatible con SQL 2008. `bad` marca valores preocupantes (columna, valor).
 const WAITS_OK = ['CLR_SEMAPHORE', 'LAZYWRITER_SLEEP', 'RESOURCE_QUEUE', 'SLEEP_TASK', 'SLEEP_SYSTEMTASK', 'SQLTRACE_BUFFER_FLUSH', 'WAITFOR', 'LOGMGR_QUEUE', 'CHECKPOINT_QUEUE', 'REQUEST_FOR_DEADLOCK_SEARCH', 'XE_TIMER_EVENT', 'BROKER_TO_FLUSH', 'BROKER_TASK_STOP', 'CLR_MANUAL_EVENT', 'CLR_AUTO_EVENT', 'DISPATCHER_QUEUE_SEMAPHORE', 'FT_IFTS_SCHEDULER_IDLE_WAIT', 'XE_DISPATCHER_WAIT', 'XE_DISPATCHER_JOIN', 'BROKER_EVENTHANDLER', 'TRACEWRITE', 'FT_IFTSHC_MUTEX', 'SQLTRACE_INCREMENTAL_FLUSH_SLEEP', 'DIRTY_PAGE_POLL', 'ONDEMAND_TASK_QUEUE', 'BROKER_TRANSMITTER', 'SQLTRACE_WAIT_ENTRIES', 'SLEEP_BPOOL_FLUSH', 'SP_SERVER_DIAGNOSTICS_SLEEP', 'HADR_FILESTREAM_IOMGR_IOCOMPLETION', 'BROKER_RECEIVE_WAITFOR', 'WAIT_FOR_RESULTS', 'XE_LIVE_TARGET_TVF', 'SLEEP_DBSTARTUP', 'SLEEP_MASTERDBREADY', 'SLEEP_TEMPDBSTARTUP', 'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP', 'QDS_CLEANUP_STALE_QUERIES_TASK_MAIN_LOOP_SLEEP', 'QDS_SHUTDOWN_QUEUE', 'WAIT_XTP_HOST_WAIT', 'SOS_WORK_DISPATCHER', 'PWAIT_EXTENSIBILITY_CLEANUP_TASK', 'PWAIT_ALL_COMPONENTS_INITIALIZED']
 const ctr = (name: string) => `(SELECT TOP 1 cntr_value FROM sys.dm_os_performance_counters WHERE counter_name LIKE '${name}%')`
-const PERF: { title: string; hint: string; cols: string[]; sql: string; bad?: (c: number, v: number) => boolean }[] = [
-  { title: 'CPU (último minuto de cada muestra)', hint: 'SQL = proceso sqlservr; Otros = el resto de la máquina. >80% sostenido es preocupante.', cols: ['Hora', 'SQL %', 'Otros %', 'Libre %'], bad: (c, v) => c === 1 && v > 80,
+const PERF: { id: 'cpu' | 'mem' | 'wait' | 'io'; doc: string; title: string; hint: string; cols: string[]; sql: string; bad?: (c: number, v: number) => boolean }[] = [
+  { id: 'cpu', doc: DOCS.cpu, title: 'CPU (último minuto de cada muestra)', hint: 'SQL = proceso sqlservr; Otros = el resto de la máquina. >80% sostenido es preocupante.', cols: ['Hora', 'SQL %', 'Otros %', 'Libre %'], bad: (c, v) => c === 1 && v > 80,
     sql: `SELECT TOP 10 CONVERT(varchar(19), DATEADD(ms, rb.ts - si.ms_ticks, GETDATE()), 120), rb.rec.value('(//ProcessUtilization)[1]', 'int'), 100 - rb.rec.value('(//SystemIdle)[1]', 'int') - rb.rec.value('(//ProcessUtilization)[1]', 'int'), rb.rec.value('(//SystemIdle)[1]', 'int')
 FROM (SELECT [timestamp] ts, CONVERT(xml, record) rec FROM sys.dm_os_ring_buffers WHERE ring_buffer_type = 'RING_BUFFER_SCHEDULER_MONITOR' AND record LIKE '%<SystemHealth>%') rb CROSS JOIN sys.dm_os_sys_info si ORDER BY rb.ts DESC` },
-  { title: 'Memoria', hint: 'PLE (segundos que una página vive en caché) bajo 300 o grants pendientes > 0 indican presión de memoria.', cols: ['PLE s', 'Grants pend.', 'SQL usa MB', 'SQL objetivo MB', 'SO total MB', 'SO libre MB'], bad: (c, v) => (c === 0 && v < 300) || (c === 1 && v > 0),
+  { id: 'mem', doc: DOCS.mem, title: 'Memoria', hint: 'PLE (segundos que una página vive en caché) bajo 300 o grants pendientes > 0 indican presión de memoria.', cols: ['PLE s', 'Grants pend.', 'SQL usa MB', 'SQL objetivo MB', 'SO total MB', 'SO libre MB'], bad: (c, v) => (c === 0 && v < 300) || (c === 1 && v > 0),
     sql: `SELECT ${ctr('Page life expectancy')}, ${ctr('Memory Grants Pending')}, ${ctr('Total Server Memory (KB)')} / 1024, ${ctr('Target Server Memory (KB)')} / 1024, m.total_physical_memory_kb / 1024, m.available_physical_memory_kb / 1024 FROM sys.dm_os_sys_memory m` },
-  { title: 'Esperas (acumuladas desde el inicio, sin las benignas)', hint: 'Qué espera más el servidor: PAGEIOLATCH = disco, LCK_M = bloqueos, CXPACKET = paralelismo, SOS_SCHEDULER_YIELD = CPU, WRITELOG = log.', cols: ['Espera', 'Tareas', 'Espera ms', 'Señal ms', '% del total'],
+  { id: 'wait', doc: DOCS.wait, title: 'Esperas (acumuladas desde el inicio, sin las benignas)', hint: 'Qué espera más el servidor: PAGEIOLATCH = disco, LCK_M = bloqueos, CXPACKET = paralelismo, SOS_SCHEDULER_YIELD = CPU, WRITELOG = log.', cols: ['Espera', 'Tareas', 'Espera ms', 'Señal ms', '% del total'],
     sql: `SELECT TOP 15 wait_type, waiting_tasks_count, wait_time_ms, signal_wait_time_ms, CAST(100.0 * wait_time_ms / SUM(wait_time_ms) OVER () AS decimal(5, 1))
 FROM sys.dm_os_wait_stats WHERE wait_time_ms > 0 AND wait_type NOT IN (${WAITS_OK.map(w => `'${w}'`).join(', ')}) ORDER BY wait_time_ms DESC` },
-  { title: 'I/O por archivo (latencia promedio desde el inicio)', hint: 'Más de 20 ms de lectura o escritura es lento; en el log conviene bajo 5 ms.', cols: ['Base', 'Archivo', 'Tipo', 'Lecturas', 'Lat. lect. ms', 'Escrituras', 'Lat. escr. ms'], bad: (c, v) => (c === 4 || c === 6) && v > 20,
+  { id: 'io', doc: DOCS.io, title: 'I/O por archivo (latencia promedio desde el inicio)', hint: 'Más de 20 ms de lectura o escritura es lento; en el log conviene bajo 5 ms.', cols: ['Base', 'Archivo', 'Tipo', 'Lecturas', 'Lat. lect. ms', 'Escrituras', 'Lat. escr. ms'], bad: (c, v) => (c === 4 || c === 6) && v > 20,
     sql: `SELECT TOP 15 DB_NAME(v.database_id), f.name, f.type_desc, v.num_of_reads, v.io_stall_read_ms / NULLIF(v.num_of_reads, 0), v.num_of_writes, v.io_stall_write_ms / NULLIF(v.num_of_writes, 0)
 FROM sys.dm_io_virtual_file_stats(NULL, NULL) v JOIN sys.master_files f ON f.database_id = v.database_id AND f.file_id = v.file_id ORDER BY v.io_stall DESC` },
 ]
@@ -224,7 +225,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <div v-if="tab === 'top'" class="grid">
         <table :style="{ width: topTotal + 'px' }">
           <colgroup><col v-for="(w, i) in topW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
-          <thead><tr><th v-for="(c, i) in TOP_COLS" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="topResize(i, $event)" @click.stop /></th></tr></thead>
+          <thead><tr><th v-for="(c, i) in TOP_COLS" :key="c" :title="hint('top', c)">{{ c }}<span class="rz" @pointerdown.prevent="topResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in topShown" :key="i" :class="{ on: top.indexOf(r) === selTop }" @click="selTop = top.indexOf(r)">
               <td>{{ r.db }}</td><td class="num">{{ r.runs.toLocaleString() }}</td><td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.cpuAvg.toLocaleString() }}</td>
@@ -237,7 +238,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <div v-else-if="tab === 'dl'" class="grid">
         <table :style="{ width: dlTotal + 'px' }">
           <colgroup><col v-for="(w, i) in dlW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
-          <thead><tr><th v-for="(c, i) in ['Hora', 'Base', 'Procesos', 'Víctima']" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="dlResize(i, $event)" @click.stop /></th></tr></thead>
+          <thead><tr><th v-for="(c, i) in ['Hora', 'Base', 'Procesos', 'Víctima']" :key="c" :title="hint('dl', c)">{{ c }}<span class="rz" @pointerdown.prevent="dlResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in dl" :key="i" :class="{ on: i === selDl }" @click="selDl = i"><td>{{ r.time }}</td><td>{{ r.db }}</td><td class="num">{{ r.n }}</td><td>{{ r.victim }}</td></tr>
           </tbody>
@@ -246,11 +247,13 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       </div>
       <div v-else-if="tab === 'perf'" class="grid perf">
         <section v-for="(b, i) in PERF" :key="b.title">
-          <h3>{{ b.title }}</h3><small>{{ b.hint }}</small>
+          <h3>{{ b.title }} <a class="lnk" title="Abrir la documentación de Microsoft" @click="openDoc(b.doc)">documentación ↗</a></h3><small>{{ b.hint }}</small>
           <table>
-            <thead><tr><th v-for="c in b.cols" :key="c">{{ c }}</th></tr></thead>
+            <thead><tr><th v-for="c in b.cols" :key="c" :title="hint(b.id, c)">{{ c }}</th></tr></thead>
             <tbody>
-              <tr v-for="(r, j) in perf[i] ?? []" :key="j"><td v-for="(v, c) in r" :key="c" :class="{ num: typeof v === 'number', warn: typeof v === 'number' && b.bad?.(c, v) }">{{ cell(v) }}</td></tr>
+              <tr v-for="(r, j) in perf[i] ?? []" :key="j"><td v-for="(v, c) in r" :key="c" :class="{ num: typeof v === 'number', warn: typeof v === 'number' && b.bad?.(c, v) }">
+                <a v-if="b.id === 'wait' && c === 0" class="lnk" :title="waitTip(String(v))" @click="openWait(String(v))">{{ cell(v) }}</a><template v-else>{{ cell(v) }}</template>
+              </td></tr>
               <tr v-if="!(perf[i] ?? []).length"><td :colspan="b.cols.length"><small>{{ busy ? 'Cargando…' : 'Sin datos (o falta VIEW SERVER STATE)' }}</small></td></tr>
             </tbody>
           </table>
@@ -260,12 +263,12 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <table :style="{ width: total + 'px' }">
           <colgroup><col v-for="(w, i) in widths" :key="i" :style="{ width: w + 'px' }" /></colgroup>
           <thead>
-            <tr><th v-for="(c, i) in COLS" :key="c">{{ c }}<span class="rz" @pointerdown.prevent="startResize(i, $event)" @click.stop /></th></tr>
+            <tr><th v-for="(c, i) in COLS" :key="c" :title="hint('ses', c)">{{ c }}<span class="rz" @pointerdown.prevent="startResize(i, $event)" @click.stop /></th></tr>
           </thead>
           <tbody>
             <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
               <td :style="tab === 'blk' ? { paddingLeft: 8 + (depth.get(r.id) ?? 0) * 12 + 'px' } : undefined">{{ tab === 'blk' && depth.get(r.id) ? '↳ ' : '' }}{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
-              <td>{{ r.cmd }}</td><td :title="r.wait">{{ r.wait }}<small v-if="r.waitMs"> {{ r.waitMs }} ms</small></td>
+              <td>{{ r.cmd }}</td><td :title="r.wait ? waitTip(r.wait) : ''"><a v-if="r.wait" class="lnk" @click.stop="openWait(r.wait)">{{ r.wait }}</a><small v-if="r.waitMs"> {{ r.waitMs }} ms</small></td>
               <td>{{ r.blockedBy || '' }}</td><td :class="{ warn: r.tran && !r.cmd }" :title="r.tran && !r.cmd ? 'Transacción abierta sin ejecutar nada: puede estar bloqueando' : ''">{{ r.tran || '' }}</td>
               <td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.reads.toLocaleString() }}</td><td class="num">{{ dur(r.ms) }}</td>
             </tr>
@@ -319,6 +322,8 @@ tr.blocker td:first-child, .blocker-k { color: #f87171; box-shadow: inset 3px 0 
 .blocked-k, .blocker-k { box-shadow: none; }
 tr.on { background: var(--accent-bg); }
 small { color: var(--muted); }
+.lnk { color: var(--accent); cursor: pointer; font-weight: 400; font-size: 12px; }
+.lnk:hover { text-decoration: underline; }
 .perf { padding: 4px 16px 12px; }
 .perf h3 { margin: 12px 0 2px; font-size: 13px; }
 .perf table { table-layout: auto; width: max-content; min-width: 0; margin-top: 4px; }
