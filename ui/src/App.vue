@@ -823,6 +823,24 @@ async function openExportQuery() {
 // exporta el result set que se está viendo (lo que hay en memoria, respetando el tope de filas)
 const exporting = ref(false)
 // clic derecho en la pestaña de un resultado: exportar ese result set sin tener que seleccionarlo
+const tabMenu = ref<{ x: number; y: number; id: string } | null>(null)
+async function closeMany(ids: string[]) {
+  for (const id of ids) {
+    if (!tabs.value.some(t => t.id === id)) continue
+    await requestClose(id)
+    if (tabs.value.some(t => t.id === id)) return // canceló: no seguir con las demás
+  }
+}
+const tabItems = (id: string): MenuItem[] => {
+  const ids = tabs.value.map(t => t.id)
+  const i = ids.indexOf(id)
+  return [
+    { label: 'Cerrar', action: () => void requestClose(id) },
+    { label: 'Cerrar otras', disabled: ids.length < 2, action: () => void closeMany(ids.filter(x => x !== id)) },
+    { label: 'Cerrar a la derecha', disabled: i === ids.length - 1, action: () => void closeMany(ids.slice(i + 1)) },
+    { label: 'Cerrar todas', action: () => void closeMany(ids) },
+  ]
+}
 const setMenu = ref<{ x: number; y: number; i: number } | null>(null)
 const setItems = (i: number): MenuItem[] => [
   { label: 'Exportar a CSV…', disabled: exporting.value || !!cur.value?.running, action: () => void doExport('csv', i) },
@@ -895,10 +913,13 @@ onMounted(() => {
  snippetSuggestions: 'top', quickSuggestions: { other: true, comments: false, strings: false },
   })
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
-  registerSqlProviders(sqlCtx)
-  registerUserSnippets(() => snippets.value)
-  registerBinVarCompletions(() => binVars.value)
-  registerBinVarHover(() => binVars.value, p => void openFile(p).catch(e => flash(`No se pudo abrir el archivo: ${e}`)), async p => (await fileStamps([p]))[0]?.size ?? null)
+  // sin liberar los proveedores, cada remontaje (HMR) los duplica y el tooltip sale repetido
+  providers = [
+    registerSqlProviders(sqlCtx),
+    registerUserSnippets(() => snippets.value),
+    registerBinVarCompletions(() => binVars.value),
+  ]
+  providers.push(registerBinVarHover(() => binVars.value, p => void openFile(p).catch(e => flash(`No se pudo abrir el archivo: ${e}`)), async p => (await fileStamps([p]))[0]?.size ?? null))
   loadBinVars().then(v => { binVars.value = v })
   loadSnippets().then(l => { snippets.value = l.snippets; snippetVars.value = l.vars; setVars(l.vars) })
   registerTabExpand(editor, sqlCtx, () => snippets.value)
@@ -933,7 +954,10 @@ onMounted(() => {
   })
 })
 let stopWatching: (() => void) | undefined
+let providers: ({ dispose(): void } | (() => void))[] = []
 onUnmounted(() => {
+  providers.forEach(p => (typeof p === 'function' ? p() : p.dispose()))
+  providers = []
   stopWatching?.()
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('focus', onFocus)
@@ -1112,10 +1136,11 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
       <section>
         <div class="tabs">
-          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" :style="colorOf(t) ? { borderTop: `3px solid ${colorOf(t)}` } : undefined" @mousedown.middle.prevent="requestClose(t.id)">
+          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" :style="colorOf(t) ? { borderTop: `3px solid ${colorOf(t)}` } : undefined" @mousedown.middle.prevent="requestClose(t.id)" @contextmenu.prevent="tabMenu = { x: $event.clientX, y: $event.clientY, id: t.id }">
             {{ t.title }}<span v-if="t.dirty" class="modified" title="Cambios sin guardar">●</span><span class="x" title="Cerrar (Ctrl+W)" @click.stop="requestClose(t.id)">×</span>
           </div>
           <button class="ghost plus" title="Nueva consulta" @click="openTab()">+</button>
+          <ContextMenu v-if="tabMenu" :x="tabMenu.x" :y="tabMenu.y" :items="tabItems(tabMenu.id)" @close="tabMenu = null" />
         </div>
 
         <div class="toolbar">

@@ -282,6 +282,7 @@ const TABLE_KIND: Record<Table['kind'], [string, string]> = {
   View: ['👁️', 'Vista'],
   TableVariable: ['🧮', 'Variable tabla'],
   TempTable: ['🗃️', 'Tabla temporal'],
+  Derived: ['🧩', 'CTE / subconsulta'],
 }
 
 function markdown(h: Hover): string {

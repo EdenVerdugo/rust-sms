@@ -124,3 +124,20 @@ assert.equal(hv('DECLARE @x INT\nSELECT @|x')?.col?.type, 'INT')
 assert.equal(hv('DECLARE @t TABLE (A INT)\nSELECT * FROM @|t')?.table?.cols[0].name, 'A')
 
 console.log('intellisense: ok')
+
+// SELECT ... INTO #tmp: columnas y tipos salen de la lista y de la tabla de origen
+const into = 'SELECT v.Id, v.Total AS Monto, 1 X INTO #t FROM Ventas v;\nSELECT a.Monto FROM (SELECT t.Id FROM #t t) a'
+const hi = hover(into, into.indexOf('t.Id') + 3, cat)
+assert.deepEqual([hi?.kind, hi?.col?.name, hi?.table?.name], ['column', 'Id', '#t'])
+assert.equal(hover(into, into.indexOf('t.Id') + 3, cat)?.col?.type, 'int')
+console.log('into ok')
+
+// CTE y tabla derivada: columnas desde su SELECT
+const cte = 'WITH p AS (SELECT v.Id, v.Total T2 FROM Ventas v), q (X) AS (SELECT p.Id FROM p)\nSELECT * FROM p JOIN (SELECT c.Nombre, ROW_NUMBER() OVER (ORDER BY c.Id) RowNum FROM CatClientes c) a ON 1=1 JOIN q ON 1=1 WHERE p.T2 > 0 AND a.Nombre = q.X'
+const hp = hover(cte, cte.indexOf('p.T2') + 3, cat)
+assert.deepEqual([hp?.col?.name, hp?.col?.type, hp?.table?.kind], ['T2', 'decimal(10,2)', 'Derived'])
+assert.equal(hover(cte, cte.indexOf('a.Nombre') + 3, cat)?.col?.type, 'varchar(50)')
+assert.equal(hover(cte, cte.indexOf('a.Nombre') + 3, cat)?.table?.name, 'a')
+assert.equal(hover(cte, cte.indexOf('q.X') + 2, cat)?.col?.type, 'int') // CTE sobre otro CTE, con lista de columnas
+assert.equal(hover(cte, cte.indexOf('RowNum') + 2, cat)?.col?.name, 'RowNum')
+console.log('cte ok')

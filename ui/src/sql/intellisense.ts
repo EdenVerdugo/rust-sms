@@ -4,7 +4,7 @@
 import { isWordChar, lex, unq, type Tok } from './lexer.ts'
 
 export interface Col { name: string; type: string; nullable: boolean; pk: boolean; identity?: boolean; computed?: boolean }
-export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable'
+export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable' | 'Derived'
 export interface Table { schema: string; name: string; kind: TableKind; cols: Col[] }
 export interface Param { name: string; type: string; out: boolean }
 export interface Routine { schema: string; name: string; kind: 'Procedure' | 'Function'; params: Param[] }
@@ -139,7 +139,7 @@ function bounds(toks: Tok[], cursor: number) {
 
 // ---------- declaraciones locales (variables, tablas @x y #x, parámetros de la rutina) ----------
 
-interface Locals { tables: Table[]; vars: { name: string; type: string; off: number }[] }
+interface Locals { tables: Table[]; vars: { name: string; type: string; off: number }[]; intos: { name: string; items: Tok[][]; tail: Tok[]; names?: string[] }[] }
 
 function extractParen(toks: Tok[], open: number) {
   const inner: Tok[] = []
@@ -192,7 +192,7 @@ function parseCols(toks: Tok[]): Col[] {
 }
 
 export function collectLocals(toks: Tok[]): Locals {
-  const L: Locals = { tables: [], vars: [] }
+  const L: Locals = { tables: [], vars: [], intos: [] }
   try {
     for (let i = 0; i < toks.length; i++) {
       if (kw(toks[i], 'DECLARE')) {
@@ -216,6 +216,45 @@ export function collectLocals(toks: Tok[]): Locals {
           while (idx < toks.length && toks[idx].t !== 'comma' && toks[idx].t !== 'semi' && !(toks[idx].t === 'word' && DECL_STOP.has(toks[idx].u))) idx++
           if (toks[idx]?.t === 'comma') { idx++; continue }
           break
+        }
+        continue
+      }
+      // SELECT lista INTO #nombre FROM ... → las columnas salen de la lista (los tipos se resuelven en withLocals, con el catálogo)
+      if (kw(toks[i], 'INTO') && !kw(toks[i - 1], 'INSERT') && isId(toks[i + 1]) && toks[i + 1].text.startsWith('#')) {
+        let d = 0, sel = -1
+        for (let k = i - 1; k >= 0 && sel < 0; k--) {
+          if (toks[k].t === 'rp') d++
+          else if (toks[k].t === 'lp') { if (d-- === 0) break }
+          else if (d === 0 && kw(toks[k], 'SELECT')) sel = k
+        }
+        if (sel >= 0) {
+          let end = i + 2, dd = 0
+          for (; end < toks.length; end++) {
+            const t = toks[end]
+            if (t.t === 'lp') dd++
+            else if (t.t === 'rp') dd--
+            else if (dd <= 0 && (t.t === 'semi' || t.t === 'go' || (t.t === 'word' && (STMT_START.has(t.u) || t.u === 'CREATE')))) break
+          }
+          let from = sel + 1
+          while (kw(toks[from], 'DISTINCT', 'TOP', 'ALL') || toks[from]?.t === 'num') from++
+          L.intos.push({ name: toks[i + 1].text, items: splitComma(toks.slice(from, i)), tail: toks.slice(i + 2, end) })
+        }
+        continue
+      }
+      // WITH a AS (SELECT ...), b (c1, c2) AS (SELECT ...) → una tabla local por CTE
+      if (kw(toks[i], 'WITH') && isId(toks[i + 1])) {
+        let k = i + 1
+        while (isId(toks[k])) {
+          const name = unq(toks[k++])
+          let names: string[] | undefined
+          if (toks[k]?.t === 'lp') { const e = extractParen(toks, k); names = splitComma(e.inner).map(g => unq(g[0])); k = e.after }
+          if (!kw(toks[k], 'AS') || toks[k + 1]?.t !== 'lp') break
+          const e = extractParen(toks, k + 1)
+          const sp = selectParts(e.inner)
+          if (sp) L.intos.push({ name, ...sp, names })
+          k = e.after
+          if (toks[k]?.t === 'comma') k++
+          else break
         }
         continue
       }
@@ -269,7 +308,49 @@ export function collectLocals(toks: Tok[]): Locals {
   return L
 }
 
-const withLocals = (cat: Catalog, loc: Locals): Catalog => (loc.tables.length ? { ...cat, tables: [...cat.tables, ...loc.tables] } : cat)
+/** Lista de columnas y resto (desde el FROM) de un SELECT; null si no hay SELECT. */
+function selectParts(t: Tok[]) {
+  const s = t.findIndex(x => kw(x, 'SELECT'))
+  if (s < 0) return null
+  let d = 0, f = t.length
+  for (let k = s + 1; k < t.length; k++) {
+    if (t[k].t === 'lp') d++
+    else if (t[k].t === 'rp') d--
+    else if (d === 0 && kw(t[k], 'FROM')) { f = k; break }
+  }
+  let from = s + 1
+  while (kw(t[from], 'DISTINCT', 'TOP', 'ALL') || t[from]?.t === 'num') from++ // ponytail: TOP (n) con paréntesis no se salta
+  return { items: splitComma(t.slice(from, f)), tail: t.slice(f) }
+}
+
+/** Columnas de un SELECT ... INTO #tmp: nombre = alias o última parte; tipo tomado de la tabla de origen cuando es una columna directa. */
+function intoTable(x: Locals['intos'][number], cat: Catalog): Table {
+  const refs = inScope(x.tail, cat)
+  const cols: Col[] = []
+  const src = (q: string | null, n: string) => (q ? refs.filter(r => eq(r.alias ?? r.table.name, q)) : refs).flatMap(r => r.table.cols).find(c => eq(c.name, n))
+  for (const g of x.items) {
+    const last = g[g.length - 1]
+    if (last?.t === 'star') {
+      const q = g.length === 3 && isId(g[0]) ? unq(g[0]) : null
+      for (const r of refs) if (!q || eq(r.alias ?? r.table.name, q)) cols.push(...r.table.cols)
+    } else if (isId(last)) {
+      const pv = g[g.length - 2]
+      const core = kw(pv, 'AS') ? g.slice(0, -2) : pv && ['word', 'ident', 'rp', 'num', 'str', 'var'].includes(pv.t) ? g.slice(0, -1) : g // quita el alias
+      const direct = core.length === 1 || (core.length === 3 && core[1].t === 'dot')
+      const c = direct && isId(core[core.length - 1]) ? src(core.length === 3 ? unq(core[0]) : null, unq(core[core.length - 1])) : undefined
+      cols.push({ name: unq(last), type: c?.type ?? '', nullable: c?.nullable ?? true, pk: false })
+    }
+  }
+  if (x.names) x.names.forEach((n, i) => { if (cols[i]) cols[i] = { ...cols[i], name: n } })
+  return { schema: '', name: x.name, kind: x.name.startsWith('#') ? 'TempTable' : 'Derived', cols }
+}
+
+const withLocals = (cat: Catalog, loc: Locals): Catalog => {
+  // en orden: un CTE puede leer de otro anterior o de una #temp
+  const out = { ...cat, tables: [...cat.tables, ...loc.tables] }
+  for (const x of loc.intos) if (!out.tables.some(t => eq(t.name, x.name))) out.tables.push(intoTable(x, out))
+  return out
+}
 
 // ---------- tablas en alcance ----------
 
@@ -291,6 +372,16 @@ function inScope(stmt: Tok[], cat: Catalog): Ref[] {
     if (!kw(stmt[i], ...TABLE_CLAUSE)) continue
     let j = i + 1
     for (;;) {
+      // tabla derivada: FROM (SELECT ...) [AS] alias
+      if (stmt[j]?.t === 'lp' && kw(stmt[j + 1], 'SELECT')) {
+        const e = extractParen(stmt, j)
+        let k = e.after
+        if (kw(stmt[k], 'AS')) k++
+        const sp = selectParts(e.inner)
+        if (sp && isId(stmt[k])) out.push({ table: intoTable({ name: unq(stmt[k]), ...sp }, cat), alias: unq(stmt[k]) })
+        if (kw(stmt[i], 'FROM') && stmt[k + 1]?.t === 'comma') { j = k + 2; continue }
+        break
+      }
       const r = readTableRef(stmt, j)
       if (!r) break
       const table = findTable(cat, r.name.parts)
