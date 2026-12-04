@@ -31,7 +31,7 @@ const at = ref('')
 const auto = ref(true)
 const onlyActive = ref(false)
 const q = ref('')
-const tab = ref<'ses' | 'blk' | 'top' | 'perf'>('ses')
+const tab = ref<'ses' | 'blk' | 'top' | 'perf' | 'dl'>('ses')
 // Top consultas: sys.dm_exec_query_stats (acumulado desde que el plan entró a caché; se vacía al reiniciar o con DBCC FREEPROCCACHE). Compatible con SQL 2008.
 const SORTS: Record<string, string> = { cpu: 'qs.total_worker_time', cpuAvg: 'qs.total_worker_time / qs.execution_count', reads: 'qs.total_logical_reads', durAvg: 'qs.total_elapsed_time / qs.execution_count', runs: 'qs.execution_count' }
 const SORT_LABEL: Record<string, string> = { cpu: 'CPU total', cpuAvg: 'CPU promedio', reads: 'Lecturas totales', durAvg: 'Duración promedio', runs: 'Ejecuciones' }
@@ -59,6 +59,34 @@ FROM sys.dm_os_wait_stats WHERE wait_time_ms > 0 AND wait_type NOT IN (${WAITS_O
     sql: `SELECT TOP 15 DB_NAME(v.database_id), f.name, f.type_desc, v.num_of_reads, v.io_stall_read_ms / NULLIF(v.num_of_reads, 0), v.num_of_writes, v.io_stall_write_ms / NULLIF(v.num_of_writes, 0)
 FROM sys.dm_io_virtual_file_stats(NULL, NULL) v JOIN sys.master_files f ON f.database_id = v.database_id AND f.file_id = v.file_id ORDER BY v.io_stall DESC` },
 ]
+// Deadlocks: reportes xml_deadlock_report de la sesión system_health (ring_buffer: SQL 2008+, se pierde al reiniciar y guarda solo los recientes).
+const DL_SQL = `SELECT TOP 20 DATEADD(mi, DATEDIFF(mi, GETUTCDATE(), GETDATE()), x.e.value('@timestamp', 'datetime')), CONVERT(nvarchar(max), x.e.query('(data/value/*)[1]'))
+FROM (SELECT CAST(t.target_data AS xml) td FROM sys.dm_xe_session_targets t JOIN sys.dm_xe_sessions x ON x.address = t.event_session_address WHERE x.name = 'system_health' AND t.target_name = 'ring_buffer') r
+CROSS APPLY r.td.nodes('RingBufferTarget/event[@name="xml_deadlock_report"]') x(e) ORDER BY 1 DESC`
+type Dl = { time: string; db: string; n: number; victim: string; text: string }
+function parseDl(time: unknown, xml: string): Dl {
+  const d = new DOMParser().parseFromString(xml, 'text/xml')
+  const at = (e: Element, a: string) => e.getAttribute(a) ?? ''
+  const procs = [...d.getElementsByTagName('process')]
+  const spid = new Map(procs.map(p => [at(p, 'id'), at(p, 'spid') || at(p, 'id')]))
+  const vic = [...d.getElementsByTagName('victimProcess')].map(v => at(v, 'id'))
+  const who = (p: Element) => `${at(p, 'loginname')} @ ${at(p, 'hostname')} (${at(p, 'clientapp') || 'sin programa'})`
+  const lines: string[] = []
+  for (const p of procs) {
+    const sql = (p.getElementsByTagName('inputbuf')[0]?.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 600)
+    lines.push(`${vic.includes(at(p, 'id')) ? '✗ VÍCTIMA' : '✓ sobrevive'} · sesión ${spid.get(at(p, 'id'))} · ${who(p)} · base ${at(p, 'currentdbname')} · ${at(p, 'isolationlevel')}`,
+      `  espera ${at(p, 'waitresource')} (${at(p, 'lockMode')}) ${at(p, 'waittime')} ms`, '  ' + sql, '')
+  }
+  for (const r of [...(d.getElementsByTagName('resource-list')[0]?.children ?? [])]) {
+    const ids = (tag: string) => [...r.getElementsByTagName(tag)].map(o => `${spid.get(at(o, 'id')) ?? at(o, 'id')} (${at(o, 'mode')})`).join(', ')
+    lines.push(`${r.tagName} ${at(r, 'objectname') || at(r, 'dbid')} ${at(r, 'indexname')}: dueña de ${ids('owner')} → espera ${ids('waiter')}`)
+  }
+  const v = procs.find(p => vic.includes(at(p, 'id')))
+  return { time: cell(time).slice(0, 19), db: procs[0] ? at(procs[0], 'currentdbname') : '', n: procs.length, victim: v ? `${spid.get(at(v, 'id'))} · ${at(v, 'loginname')}` : '', text: procs.length ? lines.join('\n') : xml }
+}
+const dl = ref<Dl[]>([])
+const selDl = ref<number | null>(null)
+const manual = computed(() => tab.value === 'top' || tab.value === 'dl') // sin refresco automático: acumulados / consultas más caras
 const perf = ref<unknown[][][]>([])
 const cell = (v: unknown) => typeof v === 'number' ? v.toLocaleString() : typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) ? v.replace('T', ' ').slice(0, 19) : s(v)
 const top = ref<Top[]>([])
@@ -69,7 +97,7 @@ const topShown = computed(() => {
   const f = q.value.trim().toLowerCase()
   return top.value.filter(r => !f || r.db.toLowerCase().includes(f) || r.text.toLowerCase().includes(f))
 })
-const detailText = computed(() => tab.value === 'top' ? (selTop.value == null ? null : top.value[selTop.value]?.text ?? null) : cur.value ? cur.value.text : null)
+const detailText = computed(() => tab.value === 'dl' ? (selDl.value == null ? null : dl.value[selDl.value]?.text ?? null) : tab.value === 'top' ? (selTop.value == null ? null : top.value[selTop.value]?.text ?? null) : cur.value ? cur.value.text : null)
 const sel = ref<number | null>(null)
 const ask = ref<Row | null>(null)
 
@@ -108,6 +136,10 @@ async function load() {
     if (tab.value === 'perf') {
       const rss = await execute(TAB, PERF.map(b => b.sql).join(';'), undefined, undefined, props.profile)
       perf.value = PERF.map((_, i) => rss[i]?.rows ?? [])
+    } else if (tab.value === 'dl') {
+      const [rs] = await execute(TAB, DL_SQL, undefined, undefined, props.profile)
+      dl.value = (rs?.rows ?? []).map(r => parseDl(r[0], s(r[1])))
+      selDl.value = null
     } else if (tab.value === 'top') {
       const [rs] = await execute(TAB, topSql(), undefined, undefined, props.profile)
       top.value = (rs?.rows ?? []).map(r => ({ db: s(r[0]), runs: n(r[1]), cpu: n(r[2]), cpuAvg: n(r[3]), durAvg: n(r[4]), reads: n(r[5]), readsAvg: n(r[6]), last: s(r[7]), text: s(r[8]).trim() }))
@@ -160,7 +192,7 @@ watch([tab, sort], () => void load())
 onMounted(() => {
   window.addEventListener('keydown', esc)
   void load()
-  timer = setInterval(() => auto.value && tab.value !== 'top' && !ask.value && void load(), 5000)
+  timer = setInterval(() => auto.value && !manual.value && !ask.value && void load(), 5000)
 })
 onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(timer); void closeTab(TAB) })
 </script>
@@ -173,7 +205,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <input v-model="q" placeholder="Filtrar por sesión, login, equipo, base, texto…" />
         <select v-if="tab === 'top'" v-model="sort" title="Ordenar por"><option v-for="(l, k) in SORT_LABEL" :key="k" :value="k">{{ l }}</option></select>
         <label v-if="tab === 'ses'" class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
-        <label v-if="tab !== 'top'" class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
+        <label v-if="!manual" class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
         <button class="ghost" :disabled="busy" title="Actualizar" @click="load">⟳</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
@@ -182,6 +214,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <button :class="{ on: tab === 'blk' }" @click="tab = 'blk'">Bloqueos<span v-if="roots" class="badge">{{ roots }}</span></button>
         <button :class="{ on: tab === 'top' }" @click="tab = 'top'">Top consultas</button>
         <button :class="{ on: tab === 'perf' }" @click="tab = 'perf'">Rendimiento</button>
+        <button :class="{ on: tab === 'dl' }" @click="tab = 'dl'">Deadlocks</button>
       </nav>
       <div v-if="err" class="bad err">{{ err }}</div>
       <div v-if="tab === 'top'" class="grid">
@@ -196,6 +229,16 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
           </tbody>
         </table>
         <div v-if="!topShown.length" class="empty">{{ busy ? 'Cargando…' : 'Sin datos (caché de planes vacía o falta VIEW SERVER STATE)' }}</div>
+      </div>
+      <div v-else-if="tab === 'dl'" class="grid">
+        <table style="width: 620px">
+          <colgroup><col style="width: 170px" /><col style="width: 130px" /><col style="width: 90px" /><col style="width: 230px" /></colgroup>
+          <thead><tr><th>Hora</th><th>Base</th><th>Procesos</th><th>Víctima</th></tr></thead>
+          <tbody>
+            <tr v-for="(r, i) in dl" :key="i" :class="{ on: i === selDl }" @click="selDl = i"><td>{{ r.time }}</td><td>{{ r.db }}</td><td class="num">{{ r.n }}</td><td>{{ r.victim }}</td></tr>
+          </tbody>
+        </table>
+        <div v-if="!dl.length" class="empty">{{ busy ? 'Cargando…' : 'Sin deadlocks registrados (system_health guarda solo los recientes y se vacía al reiniciar; requiere VIEW SERVER STATE)' }}</div>
       </div>
       <div v-else-if="tab === 'perf'" class="grid perf">
         <section v-for="(b, i) in PERF" :key="b.title">
@@ -232,6 +275,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       </div>
       <footer>
         <small v-if="tab === 'perf'">Esperas e I/O son acumulados desde el último reinicio del servicio{{ at ? ' · ' + at : '' }}</small>
+        <small v-else-if="tab === 'dl'">{{ dl.length }} deadlocks recientes de system_health{{ at ? ' · ' + at : '' }}</small>
         <small v-else-if="tab === 'top'">{{ topShown.length }} consultas · acumulado desde que el plan entró a caché{{ at ? ' · ' + at : '' }}</small>
         <small v-else>{{ shown.length }} de {{ rows.length }} sesiones{{ at ? ' · ' + at : '' }} · <span class="blocked-k">■</span> bloqueada <span class="blocker-k">■</span> bloquea a otras</small>
         <span class="sp" />
