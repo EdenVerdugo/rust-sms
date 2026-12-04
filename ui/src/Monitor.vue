@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { closeTab, execute } from './api'
 import ConfirmDialog from './ConfirmDialog.vue'
-import { DOCS, hint, openDoc, openWait, waitTip } from './glossary'
+import { DOCS, hint, openDoc, openWait, waitAdvice, waitTip } from './glossary'
 
 // Monitor de actividad: sesiones de usuario del servidor (sys.dm_exec_sessions), qué ejecutan, quién bloquea a quién y transacciones abiertas.
 // Pestaña Bloqueos: las mismas filas ordenadas como árbol (bloqueador raíz → bloqueados), sin consulta extra.
@@ -96,7 +96,7 @@ const selTop = ref<number | null>(null)
 const TOP_COLS = ['Base', 'Ejec.', 'CPU total ms', 'CPU prom. ms', 'Dur. prom. ms', 'Lecturas', 'Lect. prom.', 'Última', 'Consulta']
 const topShown = computed(() => {
   const f = q.value.trim().toLowerCase()
-  return top.value.filter(r => !f || r.db.toLowerCase().includes(f) || r.text.toLowerCase().includes(f))
+  return topSort.sort(top.value.filter(r => !f || r.db.toLowerCase().includes(f) || r.text.toLowerCase().includes(f)), (r, i) => r[TOP_KEYS[i]])
 })
 const detailText = computed(() => tab.value === 'dl' ? (selDl.value == null ? null : dl.value[selDl.value]?.text ?? null) : tab.value === 'top' ? (selTop.value == null ? null : top.value[selTop.value]?.text ?? null) : cur.value ? cur.value.text : null)
 const sel = ref<number | null>(null)
@@ -129,6 +129,53 @@ function useCols(key: string, def: number[]) {
 const { w: widths, total, start: startResize } = useCols('sms.monitor.cols', [85, 90, 120, 120, 150, 110, 100, 130, 75, 55, 80, 90, 80])
 const { w: topW, total: topTotal, start: topResize } = useCols('sms.monitor.top', [100, 65, 100, 100, 105, 110, 100, 150, 500])
 const { w: dlW, total: dlTotal, start: dlResize } = useCols('sms.monitor.dl', [170, 130, 90, 230])
+
+// orden por columna: clic en el encabezado alterna ascendente → descendente → sin orden (el original); números como números, textos con orden natural
+function useSort() {
+  const col = ref(-1), asc = ref(true)
+  const click = (i: number) => { if (col.value !== i) { col.value = i; asc.value = true } else if (asc.value) asc.value = false; else col.value = -1 }
+  const mark = (i: number) => (col.value === i ? (asc.value ? ' ▲' : ' ▼') : '')
+  function sort<T>(rows: T[], get: (r: T, i: number) => unknown): T[] {
+    if (col.value < 0) return rows
+    const k = col.value, d = asc.value ? 1 : -1
+    return [...rows].sort((a, b) => {
+      const x = get(a, k) ?? -1, y = get(b, k) ?? -1
+      return d * (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true }))
+    })
+  }
+  return { click, mark, sort }
+}
+const sesSort = useSort(), topSort = useSort(), dlSort = useSort()
+// Diagnóstico: reglas simples sobre los datos ya cargados de Rendimiento (umbrales orientativos, no un veredicto).
+const diag = computed(() => {
+  const [cpu = [], mem = [], waits = [], io = []] = perf.value
+  if (!cpu.length && !mem.length && !waits.length && !io.length) return []
+  const out: { warn: boolean; text: string }[] = []
+  const num = (v: unknown) => Number(v) || 0
+  if (cpu.length && cpu.some(r => num(r[1]) + num(r[3]) > 0)) { // sin datos (SQL y libre en 0, p. ej. en Linux) no se opina
+    const avg = (c: number) => Math.round(cpu.reduce((a, r) => a + num(r[c]), 0) / cpu.length)
+    if (avg(1) >= 80) out.push({ warn: true, text: `CPU de SQL Server alta: ${avg(1)}% de promedio en las últimas ${cpu.length} muestras. Revisa Top consultas ordenado por CPU.` })
+    if (avg(2) >= 30) out.push({ warn: true, text: `Otros procesos usan ${avg(2)}% de CPU en promedio: algo más compite con SQL Server en esa máquina.` })
+  }
+  const m = mem[0]
+  if (m) {
+    if (num(m[0]) < 300) out.push({ warn: true, text: `PLE bajo (${num(m[0]).toLocaleString()} s): presión de memoria o consultas que leen demasiado. Revisa la memoria máxima de SQL Server y Top consultas por lecturas.` })
+    if (num(m[1]) > 0) out.push({ warn: true, text: `${num(m[1])} consulta(s) esperando una concesión de memoria (grants pendientes). Busca ordenamientos / hash enormes en Top consultas.` })
+    if (num(m[4]) && num(m[5]) / num(m[4]) < 0.05) out.push({ warn: true, text: `Al sistema operativo le queda poca memoria libre (${num(m[5]).toLocaleString()} MB de ${num(m[4]).toLocaleString()} MB): revisa max server memory.` })
+  }
+  for (const r of waits.slice(0, 5)) {
+    const pct = num(r[4]), a = waitAdvice(s(r[0]))
+    if (pct >= 10 && a) out.push({ warn: false, text: `${s(r[0])} es el ${pct}% de las esperas. ${a}` })
+  }
+  const slow = io.filter(r => num(r[4]) > 20 || num(r[6]) > (s(r[2]) === 'LOG' ? 5 : 20)).slice(0, 3)
+  for (const r of slow) out.push({ warn: true, text: `I/O lento en ${s(r[0])} / ${s(r[1])}: lectura ${r[4] ?? '-'} ms, escritura ${r[6] ?? '-'} ms (umbral 20 ms; escritura del log 5 ms).` })
+  if (!out.length) out.push({ warn: false, text: 'Sin hallazgos con los umbrales actuales. Esperas e I/O son acumulados: un problema puntual de hoy puede quedar diluido.' })
+  return out
+})
+const perfSort = [useSort(), useSort(), useSort(), useSort()] // uno por bloque de Rendimiento
+const SES_KEYS = ['id', 'status', 'login', 'host', 'app', 'db', 'cmd', 'wait', 'blockedBy', 'tran', 'cpu', 'reads', 'ms'] as const
+const TOP_KEYS = ['db', 'runs', 'cpu', 'cpuAvg', 'durAvg', 'reads', 'readsAvg', 'last', 'text'] as const
+const DL_KEYS = ['time', 'db', 'n', 'victim'] as const
 
 const s = (v: unknown) => (v == null ? '' : String(v))
 const n = (v: unknown) => Number(v) || 0
@@ -173,10 +220,12 @@ const roots = computed(() => chains.value.filter(c => !c.d && !c.r.blockedBy).le
 const shown = computed(() => {
   const f = q.value.trim().toLowerCase()
   const base = tab.value === 'blk' ? chains.value.map(c => c.r) : rows.value
-  return base.filter(r =>
+  const out = base.filter(r =>
     (tab.value === 'blk' || !onlyActive.value || r.cmd || r.tran || r.blockedBy || blockers.value.has(r.id)) &&
     (!f || [r.id, r.login, r.host, r.app, r.db, r.cmd, r.wait, r.text].some(x => String(x).toLowerCase().includes(f))))
+  return tab.value === 'ses' ? sesSort.sort(out, (r, i) => r[SES_KEYS[i]]) : out // en Bloqueos el orden es el del árbol
 })
+const dlShown = computed(() => dlSort.sort(dl.value, (r, i) => r[DL_KEYS[i]]))
 const cur = computed(() => rows.value.find(r => r.id === sel.value) ?? null)
 const dur = (ms: number | null) => (ms == null ? '' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} s`)
 
@@ -225,7 +274,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <div v-if="tab === 'top'" class="grid">
         <table :style="{ width: topTotal + 'px' }">
           <colgroup><col v-for="(w, i) in topW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
-          <thead><tr><th v-for="(c, i) in TOP_COLS" :key="c" :title="hint('top', c)">{{ c }}<span class="rz" @pointerdown.prevent="topResize(i, $event)" @click.stop /></th></tr></thead>
+          <thead><tr><th v-for="(c, i) in TOP_COLS" :key="c" class="sortable" :title="hint('top', c)" @click="topSort.click(i)">{{ c }}{{ topSort.mark(i) }}<span class="rz" @pointerdown.prevent="topResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in topShown" :key="i" :class="{ on: top.indexOf(r) === selTop }" @click="selTop = top.indexOf(r)">
               <td>{{ r.db }}</td><td class="num">{{ r.runs.toLocaleString() }}</td><td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.cpuAvg.toLocaleString() }}</td>
@@ -238,20 +287,24 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <div v-else-if="tab === 'dl'" class="grid">
         <table :style="{ width: dlTotal + 'px' }">
           <colgroup><col v-for="(w, i) in dlW" :key="i" :style="{ width: w + 'px' }" /></colgroup>
-          <thead><tr><th v-for="(c, i) in ['Hora', 'Base', 'Procesos', 'Víctima']" :key="c" :title="hint('dl', c)">{{ c }}<span class="rz" @pointerdown.prevent="dlResize(i, $event)" @click.stop /></th></tr></thead>
+          <thead><tr><th v-for="(c, i) in ['Hora', 'Base', 'Procesos', 'Víctima']" :key="c" class="sortable" :title="hint('dl', c)" @click="dlSort.click(i)">{{ c }}{{ dlSort.mark(i) }}<span class="rz" @pointerdown.prevent="dlResize(i, $event)" @click.stop /></th></tr></thead>
           <tbody>
-            <tr v-for="(r, i) in dl" :key="i" :class="{ on: i === selDl }" @click="selDl = i"><td>{{ r.time }}</td><td>{{ r.db }}</td><td class="num">{{ r.n }}</td><td>{{ r.victim }}</td></tr>
+            <tr v-for="(r, i) in dlShown" :key="i" :class="{ on: dl.indexOf(r) === selDl }" @click="selDl = dl.indexOf(r)"><td>{{ r.time }}</td><td>{{ r.db }}</td><td class="num">{{ r.n }}</td><td>{{ r.victim }}</td></tr>
           </tbody>
         </table>
         <div v-if="!dl.length" class="empty">{{ busy ? 'Cargando…' : 'Sin deadlocks registrados (system_health guarda solo los recientes y se vacía al reiniciar; requiere VIEW SERVER STATE)' }}</div>
       </div>
       <div v-else-if="tab === 'perf'" class="grid perf">
+        <section v-if="diag.length" class="diag">
+          <h3>Diagnóstico <small>(orientativo, según umbrales fijos)</small></h3>
+          <ul><li v-for="(d, i) in diag" :key="i" :class="{ warn: d.warn }">{{ d.warn ? '⚠' : 'ℹ' }} {{ d.text }}</li></ul>
+        </section>
         <section v-for="(b, i) in PERF" :key="b.title">
           <h3>{{ b.title }} <a class="lnk" title="Abrir la documentación de Microsoft" @click="openDoc(b.doc)">documentación ↗</a></h3><small>{{ b.hint }}</small>
           <table>
-            <thead><tr><th v-for="c in b.cols" :key="c" :title="hint(b.id, c)">{{ c }}</th></tr></thead>
+            <thead><tr><th v-for="(c, ci) in b.cols" :key="c" class="sortable" :title="hint(b.id, c)" @click="perfSort[i].click(ci)">{{ c }}{{ perfSort[i].mark(ci) }}</th></tr></thead>
             <tbody>
-              <tr v-for="(r, j) in perf[i] ?? []" :key="j"><td v-for="(v, c) in r" :key="c" :class="{ num: typeof v === 'number', warn: typeof v === 'number' && b.bad?.(c, v) }">
+              <tr v-for="(r, j) in perfSort[i].sort(perf[i] ?? [], (x, c) => x[c])" :key="j"><td v-for="(v, c) in r" :key="c" :class="{ num: typeof v === 'number', warn: typeof v === 'number' && b.bad?.(c, v) }">
                 <a v-if="b.id === 'wait' && c === 0" class="lnk" :title="waitTip(String(v))" @click="openWait(String(v))">{{ cell(v) }}</a><template v-else>{{ cell(v) }}</template>
               </td></tr>
               <tr v-if="!(perf[i] ?? []).length"><td :colspan="b.cols.length"><small>{{ busy ? 'Cargando…' : 'Sin datos (o falta VIEW SERVER STATE)' }}</small></td></tr>
@@ -263,7 +316,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
         <table :style="{ width: total + 'px' }">
           <colgroup><col v-for="(w, i) in widths" :key="i" :style="{ width: w + 'px' }" /></colgroup>
           <thead>
-            <tr><th v-for="(c, i) in COLS" :key="c" :title="hint('ses', c)">{{ c }}<span class="rz" @pointerdown.prevent="startResize(i, $event)" @click.stop /></th></tr>
+            <tr><th v-for="(c, i) in COLS" :key="c" :class="{ sortable: tab === 'ses' }" :title="hint('ses', c)" @click="tab === 'ses' && sesSort.click(i)">{{ c }}{{ tab === 'ses' ? sesSort.mark(i) : '' }}<span class="rz" @pointerdown.prevent="startResize(i, $event)" @click.stop /></th></tr>
           </thead>
           <tbody>
             <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
@@ -322,6 +375,11 @@ tr.blocker td:first-child, .blocker-k { color: #f87171; box-shadow: inset 3px 0 
 .blocked-k, .blocker-k { box-shadow: none; }
 tr.on { background: var(--accent-bg); }
 small { color: var(--muted); }
+.diag ul { margin: 4px 0 0; padding: 0; list-style: none; font-size: 12.5px; }
+.diag li { padding: 3px 0; }
+.diag li.warn { color: #facc15; }
+.sortable { cursor: pointer; user-select: none; }
+.sortable:hover { color: var(--accent); }
 .lnk { color: var(--accent); cursor: pointer; font-weight: 400; font-size: 12px; }
 .lnk:hover { text-decoration: underline; }
 .perf { padding: 4px 16px 12px; }

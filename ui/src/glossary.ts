@@ -43,8 +43,26 @@ const PREFIX: [string, string][] = [
   ['SLEEP_', 'Tarea interna dormida o en arranque. Normalmente inofensiva.'],
 ]
 
+// Qué hacer, por espera (exacta o por prefijo). Solo para las que tienen una acción concreta.
+const ADVICE: Record<string, string> = {
+  SOS_SCHEDULER_YIELD: 'No implica CPU al 100% todo el tiempo: confírmalo con SQL % sostenido y revisa Top consultas por CPU. Optimiza las más caras (índices faltantes, scans, conversiones implícitas, parameter sniffing, estadísticas). Revisa el plan de energía de Windows (Alto rendimiento) y, en VM, la sobreasignación de CPU. Más núcleos solo después de optimizar.',
+  CXPACKET: 'Ajusta MAXDOP y Cost Threshold for Parallelism (el 5 por defecto es bajo; 25-50 es común), actualiza estadísticas y revisa consultas con planes paralelos innecesarios.',
+  CXCONSUMER: 'Normalmente inofensivo; si domina, ajusta MAXDOP y Cost Threshold for Parallelism.',
+  WRITELOG: 'Revisa la latencia de escritura del log (ideal menos de 5 ms): disco rápido y dedicado para el log; agrupa transacciones pequeñas en lotes.',
+  ASYNC_NETWORK_IO: 'El cliente tarda en leer: revisa la aplicación (procesa fila por fila, trae demasiadas filas o columnas) y la red.',
+  RESOURCE_SEMAPHORE: 'Presión de memoria por grants: busca en Top consultas ordenamientos / hash grandes, actualiza estadísticas y revisa max server memory.',
+  THREADPOOL: 'Urgente: busca bloqueos masivos (pestaña Bloqueos) y exceso de conexiones. Subir max worker threads solo como último recurso.',
+  MSQL_XP: 'Revisa qué procedimiento extendido se ejecuta (xp_cmdshell…) y cuánto tarda el programa externo.',
+  OLEDB: 'Revisa servidores vinculados y consultas remotas; trae menos datos del servidor remoto.',
+  LATCH_EX: 'Consulta sys.dm_os_latch_stats para ver la clase de latch dominante.',
+  LCK_M_: 'Hay bloqueos: abre la pestaña Bloqueos. Acorta transacciones, evita transacciones abiertas sin actividad, indexa los UPDATE / DELETE y considera RCSI (READ_COMMITTED_SNAPSHOT).',
+  PAGEIOLATCH_: 'Mira la latencia de I/O por archivo, busca índices faltantes (scans grandes) y revisa si falta memoria (PLE bajo).',
+  PAGELATCH_: 'Si es tempdb: varios archivos de datos del mismo tamaño. Si es una tabla con inserciones concurrentes: revisa la clave del índice (todas caen en la última página).',
+}
+export const waitAdvice = (type: string) => ADVICE[type] ?? Object.entries(ADVICE).find(([p]) => p.endsWith('_') && type.startsWith(p))?.[1] ?? ''
+
 export const waitHelp = (type: string) => WAITS[type] ?? PREFIX.find(([p]) => type.startsWith(p))?.[1] ?? 'Sin descripción local: abre la página para ver qué significa.'
-export const waitTip = (type: string) => `${type}\n${waitHelp(type)}\n\nClic: abrir la documentación (SQLskills).`
+export const waitTip = (type: string) => `${type}\n${waitHelp(type)}${waitAdvice(type) ? '\n\nQué hacer: ' + waitAdvice(type) : ''}\n\nClic: abrir la documentación (SQLskills).`
 /** Abre la página de la espera en la biblioteca de SQLskills; el tipo viene del servidor, por eso se codifica. */
 export const openWait = (type: string) => openUrl(`https://www.sqlskills.com/help/waits/${encodeURIComponent(type)}/`).catch(() => {})
 export const openDoc = (url: string) => openUrl(url).catch(() => {})
