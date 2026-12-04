@@ -4,6 +4,7 @@ import { closeTab, execute } from './api'
 import ConfirmDialog from './ConfirmDialog.vue'
 
 // Monitor de actividad: sesiones de usuario del servidor (sys.dm_exec_sessions), qué ejecutan, quién bloquea a quién y transacciones abiertas.
+// Pestaña Bloqueos: las mismas filas ordenadas como árbol (bloqueador raíz → bloqueados), sin consulta extra.
 // Corre en una conexión propia. Sin el permiso VIEW SERVER STATE el servidor solo muestra la sesión propia.
 const props = defineProps<{ profile?: string }>() // servidor a monitorear (vacío = el activo)
 const emit = defineEmits<{ close: [] }>()
@@ -30,6 +31,7 @@ const at = ref('')
 const auto = ref(true)
 const onlyActive = ref(false)
 const q = ref('')
+const tab = ref<'ses' | 'blk'>('ses')
 const sel = ref<number | null>(null)
 const ask = ref<Row | null>(null)
 
@@ -73,10 +75,23 @@ async function load() {
 }
 
 const blockers = computed(() => new Set(rows.value.filter(r => r.blockedBy).map(r => r.blockedBy)))
+// cadenas de bloqueo: raíz = bloquea a otras sin estar bloqueada (o su bloqueador no está en la lista); `seen` evita ciclos (deadlock)
+const chains = computed(() => {
+  const byId = new Map(rows.value.map(r => [r.id, r]))
+  const kids = new Map<number, Row[]>()
+  for (const r of rows.value) if (r.blockedBy) kids.set(r.blockedBy, [...(kids.get(r.blockedBy) ?? []), r])
+  const out: { r: Row; d: number }[] = [], seen = new Set<number>()
+  const walk = (r: Row, d: number) => { if (seen.has(r.id)) return; seen.add(r.id); out.push({ r, d }); (kids.get(r.id) ?? []).forEach(k => walk(k, d + 1)) }
+  rows.value.filter(r => (!r.blockedBy || !byId.has(r.blockedBy)) && (kids.has(r.id) || r.blockedBy)).forEach(r => walk(r, 0))
+  return out
+})
+const depth = computed(() => new Map(chains.value.map(c => [c.r.id, c.d])))
+const roots = computed(() => chains.value.filter(c => !c.d && !c.r.blockedBy).length)
 const shown = computed(() => {
   const f = q.value.trim().toLowerCase()
-  return rows.value.filter(r =>
-    (!onlyActive.value || r.cmd || r.tran || r.blockedBy || blockers.value.has(r.id)) &&
+  const base = tab.value === 'blk' ? chains.value.map(c => c.r) : rows.value
+  return base.filter(r =>
+    (tab.value === 'blk' || !onlyActive.value || r.cmd || r.tran || r.blockedBy || blockers.value.has(r.id)) &&
     (!f || [r.id, r.login, r.host, r.app, r.db, r.cmd, r.wait, r.text].some(x => String(x).toLowerCase().includes(f))))
 })
 const cur = computed(() => rows.value.find(r => r.id === sel.value) ?? null)
@@ -108,11 +123,15 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
       <header>
         <h2>Monitor de actividad</h2>
         <input v-model="q" placeholder="Filtrar por sesión, login, equipo, base, texto…" />
-        <label class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
+        <label v-if="tab === 'ses'" class="chk"><input v-model="onlyActive" type="checkbox" /> Solo con actividad</label>
         <label class="chk"><input v-model="auto" type="checkbox" /> Cada 5 s</label>
         <button class="ghost" :disabled="busy" title="Actualizar" @click="load">⟳</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
+      <nav class="tabs">
+        <button :class="{ on: tab === 'ses' }" @click="tab = 'ses'">Sesiones</button>
+        <button :class="{ on: tab === 'blk' }" @click="tab = 'blk'">Bloqueos<span v-if="roots" class="badge">{{ roots }}</span></button>
+      </nav>
       <div v-if="err" class="bad err">{{ err }}</div>
       <div class="grid">
         <table :style="{ width: total + 'px' }">
@@ -122,14 +141,14 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
           </thead>
           <tbody>
             <tr v-for="r in shown" :key="r.id" :class="{ on: r.id === sel, blocked: r.blockedBy, blocker: blockers.has(r.id) && !r.blockedBy }" @click="sel = r.id">
-              <td>{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
+              <td :style="tab === 'blk' ? { paddingLeft: 8 + (depth.get(r.id) ?? 0) * 14 + 'px' } : undefined">{{ tab === 'blk' && depth.get(r.id) ? '↳ ' : '' }}{{ r.id }}</td><td>{{ r.status }}</td><td>{{ r.login }}</td><td>{{ r.host }}</td><td class="app" :title="r.app">{{ r.app }}</td><td>{{ r.db }}</td>
               <td>{{ r.cmd }}</td><td :title="r.wait">{{ r.wait }}<small v-if="r.waitMs"> {{ r.waitMs }} ms</small></td>
               <td>{{ r.blockedBy || '' }}</td><td :class="{ warn: r.tran && !r.cmd }" :title="r.tran && !r.cmd ? 'Transacción abierta sin ejecutar nada: puede estar bloqueando' : ''">{{ r.tran || '' }}</td>
               <td class="num">{{ r.cpu.toLocaleString() }}</td><td class="num">{{ r.reads.toLocaleString() }}</td><td class="num">{{ dur(r.ms) }}</td>
             </tr>
           </tbody>
         </table>
-        <div v-if="!shown.length" class="empty">{{ busy ? 'Cargando…' : rows.length ? 'Sin coincidencias' : 'No hay otras sesiones de usuario (o falta el permiso VIEW SERVER STATE)' }}</div>
+        <div v-if="!shown.length" class="empty">{{ busy ? 'Cargando…' : rows.length ? (tab === 'blk' && !q ? 'Sin bloqueos' : 'Sin coincidencias') : 'No hay otras sesiones de usuario (o falta el permiso VIEW SERVER STATE)' }}</div>
       </div>
       <div class="detail">
         <pre v-if="cur">{{ cur.text || '(sin texto de consulta)' }}</pre>
@@ -174,6 +193,10 @@ tr.blocker td:first-child, .blocker-k { color: #f87171; box-shadow: inset 3px 0 
 .blocked-k, .blocker-k { box-shadow: none; }
 tr.on { background: var(--accent-bg); }
 small { color: var(--muted); }
+.tabs { display: flex; gap: 4px; padding: 6px 16px 0; border-bottom: 1px solid var(--border); }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 4px 12px; color: var(--muted); }
+.tabs button.on { color: inherit; border-bottom-color: var(--accent); }
+.badge { margin-left: 6px; padding: 0 6px; border-radius: 8px; background: #f87171; color: #fff; font-size: 11px; }
 .empty { position: absolute; inset: 40px 0 0; display: grid; place-items: center; color: var(--muted); }
 .detail { flex: 1 1 28%; min-height: 0; overflow: auto; padding: 8px 16px; border-top: 1px solid var(--border); background: var(--bg); }
 pre { margin: 0; font: 13px Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
