@@ -36,6 +36,7 @@ import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
+import { monacoTheme, watchTheme } from './themes'
 import { registerBinVarCompletions, registerBinVarHover, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
@@ -173,6 +174,7 @@ const toggleFold = (id: string) => { if (!folded.delete(id)) folded.add(id) }
 const colorOf = (t: { server?: string | null }) => (t.server ? extra.value.find(p => p.id === t.server) : undefined)?.color ?? profile.value?.color // color del servidor al que apunta la pestaña
 const tabProfile = computed(() => (cur.value?.server ? extra.value.find(p => p.id === cur.value!.server) : undefined) ?? profile.value) // el servidor de la pestaña actual
 const dbsBy = ref<Record<string, string[]>>({}) // bases de cada servidor (las informa su explorador)
+const isSysDb = (d: string) => ['master', 'model', 'msdb', 'tempdb'].includes(d.toLowerCase())
 const dbs = computed(() => dbsBy.value[cur.value?.server ?? primaryId.value] ?? [])
 const showAddServer = ref(false)
 const explorers = new Map<string, { openSearch: () => void }>()
@@ -900,12 +902,9 @@ async function switchConn() {
 
 onMounted(() => {
   loadHistory().then(h => { history.value = h })
-  monaco.editor.defineTheme('sms-dark', {
-    base: 'vs-dark', inherit: true, rules: [],
-    colors: { 'editor.background': '#1a1c20', 'editorGutter.background': '#1a1c20', 'editor.lineHighlightBackground': '#21252b' },
-  })
+  watchTheme(() => monaco.editor.setTheme(monacoTheme()))
   editor = monaco.editor.create(host.value!, {
-    theme: 'sms-dark', automaticLayout: true, minimap: { enabled: false }, fontSize: settings.fontSize,
+    theme: monacoTheme(), automaticLayout: true, minimap: { enabled: false }, fontSize: settings.fontSize,
     fontFamily: "'Cascadia Code', Consolas, monospace", padding: { top: 8 }, scrollBeyondLastLine: false,
     dropIntoEditor: { enabled: true },
     // sugerencias solo del catálogo (no palabras del texto), Tab acepta y los snippets van arriba
@@ -1153,7 +1152,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </select>
           <select v-if="cur && !cur.multi" v-model="cur.db" :disabled="!connected || cur.running" title="Base de datos" @change="changeDb">
             <option v-if="!cur.db" value="">(base actual)</option>
-            <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
+            <option v-for="d in dbs.filter(d => !isSysDb(d))" :key="d" :value="d">{{ d }}</option>
+            <optgroup label="Sistema"><option v-for="d in dbs.filter(isSysDb)" :key="d" :value="d">{{ d }}</option></optgroup>
           </select>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running || !!cur?.multi" title="Ejecuta la consulta de nuevo y la escribe a un archivo CSV o JSON, sin el tope de filas" @click="openExportQuery">Exportar consulta…</button>
           <button class="ghost" :disabled="!connected || cur?.lang !== 'sql' || cur?.running || !!cur?.multi" title="Muestra el plan de ejecución estimado sin ejecutar la consulta (Ctrl+L)" @click="showEstimated">Plan estimado</button>
@@ -1297,13 +1297,13 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .sets small, .muted { margin-left: 4px; color: var(--muted); }
 .msgs { flex: 1; padding: 10px 14px; overflow: auto; font: 13px/1.6 Consolas, monospace; white-space: pre-wrap; user-select: text; }
 .msgs .bad { color: var(--danger); }
-.msgs .warn { color: #e5c07b; }
+.msgs .warn { color: var(--warn-fg); }
 .msg { flex: 1; margin: 0; padding: 16px; overflow: auto; color: var(--muted); font: 13px Consolas, monospace; white-space: pre-wrap; }
 .msg.bad { color: var(--danger); }
 
 .status { display: flex; align-items: center; gap: 18px; height: 24px; padding: 0 12px; background: var(--accent); color: #fff; font-size: 12px; }
 .status .bad { font-weight: 600; }
-.status .tran { padding: 0 8px; border-radius: 3px; background: #facc15; color: #000; font-weight: 600; }
+.status .tran { padding: 0 8px; border-radius: 3px; background: var(--warn-fg); color: #000; font-weight: 600; }
 .status .dot { background: #fff; }
 .status .dot.off { background: #ffffff80; }
 </style>

@@ -60,7 +60,7 @@ onUnmounted(() => window.removeEventListener('keydown', key))
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .hist { display: flex; flex-direction: column; width: min(900px, 94vw); height: min(600px, 88vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 16px; white-space: nowrap; }
@@ -71,7 +71,7 @@ header input { flex: 1; min-width: 0; }
 .row.on { background: var(--accent-bg); }
 .sql { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 13px Consolas, monospace; }
 small { color: var(--muted); }
-.bad { color: #f87171; }
+.bad { color: var(--bad-fg); }
 .detail { flex: 1 1 45%; min-height: 0; overflow: auto; padding: 8px 16px; border-top: 1px solid var(--border); background: var(--bg); }
 pre { margin: 0 0 6px; font: 13px Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
 .empty { flex: 1; display: grid; place-items: center; color: var(--muted); }

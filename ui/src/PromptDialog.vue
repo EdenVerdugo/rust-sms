@@ -24,7 +24,7 @@ onMounted(() => { input.value?.focus(); input.value?.select() })
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; background: var(--overlay); }
 .dialog { width: min(380px, 92vw); padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 h2 { margin: 0 0 12px; font-size: 16px; }
 label { display: block; margin-bottom: 4px; color: var(--muted); }

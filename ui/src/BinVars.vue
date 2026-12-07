@@ -102,7 +102,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dlg { display: flex; flex-direction: column; width: min(720px, 94vw); max-height: 88vh; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 16px; }
@@ -110,8 +110,8 @@ h2 { margin: 0; font-size: 16px; }
 .body { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; overflow: auto; }
 small { color: var(--muted); line-height: 1.5; }
 .bar { display: flex; align-items: center; gap: 12px; }
-.ok { color: #4ade80; font-size: 13px; }
-.bad { color: #f87171; font-size: 13px; }
+.ok { color: var(--ok-fg); font-size: 13px; }
+.bad { color: var(--bad-fg); font-size: 13px; }
 .edit { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; }
 label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .mono { font: 13px Consolas, monospace; }
@@ -123,6 +123,6 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .nm { flex: 0 0 auto; }
 .file { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; color: var(--muted); }
 .sz { font-size: 12px; color: var(--muted); white-space: nowrap; }
-.sz.warn { color: #fbbf24; }
+.sz.warn { color: var(--warn-fg); }
 .none { padding: 16px; color: var(--muted); text-align: center; }
 </style>

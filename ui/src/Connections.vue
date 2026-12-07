@@ -178,10 +178,10 @@ onMounted(() => refresh())
 </template>
 
 <style scoped>
-.upd { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 1; display: flex; align-items: center; gap: 14px; padding: 8px 8px 8px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); box-shadow: 0 6px 24px #0008; }
-.screen { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(circle at 30% 20%, #232a36, var(--bg) 60%); }
-.card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #0008; overflow: hidden; }
-aside { width: 280px; display: flex; flex-direction: column; background: #1c1f24; border-right: 1px solid var(--border); }
+.upd { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 1; display: flex; align-items: center; gap: 14px; padding: 8px 8px 8px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); box-shadow: 0 6px 24px var(--overlay); }
+.screen { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(circle at 30% 20%, var(--panel2), var(--bg) 60%); }
+.card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px var(--overlay); overflow: hidden; }
+aside { width: 280px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
 .brand { display: flex; gap: 10px; align-items: center; padding: 16px; }
 .brand small { display: block; color: var(--muted); }
 .logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 700; font-size: 11px; }
@@ -206,10 +206,10 @@ label input { color: var(--text); font-size: 13px; }
 .sw { width: 20px; height: 20px; padding: 0; border: 2px solid var(--border); border-radius: 50%; cursor: pointer; }
 .sw.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel) inset; }
 .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
-.okmsg { padding: 8px 10px; border-radius: 5px; background: #14352a; color: #7ee2a8; word-break: break-word; }
+.okmsg { padding: 8px 10px; border-radius: 5px; background: var(--ok-bg); color: var(--ok-fg); word-break: break-word; }
 .actions button + button { margin-left: 8px; }
-.err { padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
-.warn { padding: 8px 10px; border-radius: 5px; background: #3b3220; color: #e5c07b; font-size: 12px; line-height: 1.5; }
+.err { padding: 8px 10px; border-radius: 5px; background: var(--err-bg); color: var(--danger); white-space: pre-wrap; }
+.warn { padding: 8px 10px; border-radius: 5px; background: var(--warn-bg); color: var(--warn-fg); font-size: 12px; line-height: 1.5; }
 .actions { display: flex; align-items: center; margin-top: auto; }
 .sp { flex: 1; }
 </style>

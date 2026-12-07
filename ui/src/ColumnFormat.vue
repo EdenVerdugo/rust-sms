@@ -56,7 +56,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dialog { display: flex; flex-direction: column; gap: 12px; width: min(400px, 92vw); padding: 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 h2 { margin: 0; font-size: 15px; word-break: break-all; }
 .tabs { display: flex; gap: 6px; }

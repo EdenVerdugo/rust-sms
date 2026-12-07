@@ -4,6 +4,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { closeTab, execute, listProfiles, type Profile } from './api'
 import DbPicker from './DbPicker.vue'
 import { monaco } from './monaco'
+import { monacoTheme } from './themes'
 import type { Target } from './multi'
 import { buildSnapshot, diffSchemas, schemaSql, type DiffItem } from './schemacmp'
 
@@ -125,7 +126,7 @@ const esc = (e: KeyboardEvent) => e.key === 'Escape' && !confirming.value && !ap
 onMounted(async () => {
   window.addEventListener('keydown', esc)
   profiles.value = (await listProfiles()).profiles
-  const opts = { readOnly: true, automaticLayout: true, minimap: { enabled: false }, fontSize: 12.5, scrollBeyondLastLine: false, theme: 'sms-dark' }
+  const opts = { readOnly: true, automaticLayout: true, minimap: { enabled: false }, fontSize: 12.5, scrollBeyondLastLine: false, theme: monacoTheme() }
   diffEd = monaco.editor.createDiffEditor(box.value!, { ...opts, renderSideBySide: true, originalEditable: false })
   scriptEd = monaco.editor.create(scriptBox.value!, { ...opts, language: 'sql' })
 })
@@ -211,7 +212,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .sc { position: relative; display: flex; flex-direction: column; width: min(1400px, 98vw); height: min(900px, 96vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 16px; }
@@ -220,15 +221,15 @@ h2 { margin: 0; font-size: 16px; }
 .pickers { display: grid; grid-template-columns: 1fr auto 1fr auto; gap: 12px; align-items: end; padding: 12px 16px; }
 .swap { padding: 4px 10px; font-size: 16px; }
 .line { padding: 0 16px 6px; }
-.err { margin: 0 16px 8px; padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
+.err { margin: 0 16px 8px; padding: 8px 10px; border-radius: 5px; background: var(--err-bg); color: var(--danger); white-space: pre-wrap; }
 .empty { padding: 40px; text-align: center; color: var(--muted); }
 .body { flex: 1; min-height: 0; display: flex; border-top: 1px solid var(--border); }
 .list { flex: none; width: 420px; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
 .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .chip { padding: 1px 8px; border-radius: 10px; font-size: 11px; }
-.chip.c, .badge.create { background: #14352a; color: #7ee2a8; }
+.chip.c, .badge.create { background: var(--ok-bg); color: var(--ok-fg); }
 .chip.a, .badge.alter { background: var(--accent-bg); color: var(--accent); }
-.chip.d, .badge.drop { background: #3a1f22; color: #f4a1a1; }
+.chip.d, .badge.drop { background: var(--err-bg); color: var(--del-fg); }
 .rows { flex: 1; overflow: auto; }
 .row { display: flex; align-items: center; gap: 8px; padding: 4px 10px; cursor: pointer; border-bottom: 1px solid var(--border); }
 .row:hover { background: var(--hover); }
@@ -242,9 +243,9 @@ h2 { margin: 0; font-size: 16px; }
 .detail { margin: 0; padding: 6px 10px 6px 28px; max-height: 110px; overflow: auto; font: 12px/1.5 Consolas, monospace; border-bottom: 1px solid var(--border); }
 .ed { flex: 1; min-height: 0; }
 .log { max-height: 120px; overflow: auto; padding: 6px 16px; border-top: 1px solid var(--border); font: 12px/1.5 Consolas, monospace; }
-.log .ok { color: #7ee2a8; } .log .bad, .bad { color: var(--danger); }
+.log .ok { color: var(--ok-fg); } .log .bad, .bad { color: var(--danger); }
 footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
-.confirm { position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; background: #0008; border-radius: 10px; }
+.confirm { position: absolute; inset: 0; z-index: 5; display: grid; place-items: center; background: var(--overlay); border-radius: 10px; }
 .box { width: min(460px, 92%); padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
 .box h3 { margin: 0 0 8px; }
 .box p { margin: 6px 0; line-height: 1.45; }

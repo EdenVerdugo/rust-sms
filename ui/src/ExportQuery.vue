@@ -85,7 +85,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearInterval(ti
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dialog { display: flex; flex-direction: column; gap: 12px; width: min(520px, 92vw); padding: 18px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 h2 { margin: 0; font-size: 16px; }
 .sql { margin: 0; max-height: 120px; overflow: auto; padding: 8px 10px; border-radius: 5px; background: var(--bg); font: 12px/1.5 Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }

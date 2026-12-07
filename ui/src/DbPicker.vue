@@ -82,5 +82,5 @@ onMounted(() => { if (pid.value) void load() })
 select { width: 100%; }
 .pw { display: flex; gap: 6px; }
 .pw input { flex: 1; min-width: 0; }
-.err { padding: 6px 8px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; font-size: 12px; max-height: 120px; overflow: auto; }
+.err { padding: 6px 8px; border-radius: 5px; background: var(--err-bg); color: var(--danger); white-space: pre-wrap; font-size: 12px; max-height: 120px; overflow: auto; }
 </style>

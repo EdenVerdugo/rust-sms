@@ -117,29 +117,29 @@ const links = computed(() =>
 .meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 14px; color: var(--muted); }
 .meta b { color: var(--fg, inherit); }
 .q { font: 12px Consolas, monospace; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; flex: 1; }
-.warn { color: #e2b340; }
+.warn { color: var(--warn-fg); }
 .note { margin-top: 6px; padding: 4px 10px; border-radius: 6px; }
-.note.ok { background: #14352a; color: #7ee2a8; }
-.note.bad { background: #3a1f22; color: #f4a1a1; }
+.note.ok { background: var(--ok-bg); color: var(--ok-fg); }
+.note.bad { background: var(--err-bg); color: var(--del-fg); }
 .note button { margin-left: 8px; }
 .body { flex: 1; min-height: 0; display: flex; }
 .canvas { flex: 1; min-width: 0; overflow: auto; padding: 14px; }
 .board { position: relative; }
 svg { position: absolute; left: 0; top: 0; pointer-events: none; }
-.link { fill: none; stroke: #5b6b86; stroke-linejoin: round; opacity: 0.8; }
+.link { fill: none; stroke: var(--link); stroke-linejoin: round; opacity: 0.8; }
 .card { position: absolute; box-sizing: border-box; padding: 6px 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 6px; background: var(--panel2); cursor: pointer; font-size: 12px; }
-.card:hover { border-color: #4a515c; }
+.card:hover { border-color: var(--border-hi); }
 .card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.card.warm { border-left: 3px solid #e2b340; }
+.card.warm { border-left: 3px solid var(--warn-fg); }
 .card.hot { border-left: 3px solid #f06b6b; }
 .name { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .obj, .rows { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
 .cost { position: relative; height: 14px; margin: 2px 0; }
 .bar { position: absolute; left: 0; top: 2px; bottom: 2px; border-radius: 2px; background: var(--accent-bg); }
-.hot .bar { background: #6b2b2b; }
-.warm .bar { background: #5c4a14; }
+.hot .bar { background: var(--hot-bg); }
+.warm .bar { background: var(--chg-bg); }
 .cost b { position: relative; padding-left: 4px; font-size: 11px; }
-.wm { color: #e2b340; font-style: normal; }
+.wm { color: var(--warn-fg); font-style: normal; }
 .hsplit { flex: none; height: 5px; cursor: row-resize; background: var(--border); }
 .hsplit:hover { background: var(--accent); }
 .vsplit { flex: none; width: 5px; cursor: col-resize; background: var(--border); }

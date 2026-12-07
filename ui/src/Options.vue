@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref } from 'vue'
 import { fileAssociation } from './files'
 import { getVersion } from '@tauri-apps/api/app'
 import { resetSettings, settings } from './settings'
+import { THEMES } from './themes'
 import { checkNow } from './updates'
 
 const emit = defineEmits<{ close: [] }>()
@@ -78,6 +79,16 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
       </section>
 
       <section>
+        <h3>Apariencia</h3>
+        <label>
+          Tema
+          <select v-model="settings.theme">
+            <option v-for="(t, id) in THEMES" :key="id" :value="id">{{ t.label }}</option>
+          </select>
+        </label>
+      </section>
+
+      <section>
         <h3>Editor</h3>
         <label>
           Tamaño de fuente
@@ -119,7 +130,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
 </template>
 
 <style scoped>
-.overlay { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; background: #0009; }
+.overlay { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; background: var(--overlay); }
 .dialog { width: min(520px, 92vw); max-height: 90vh; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px 4px; }
 h2 { margin: 0; font-size: 17px; }

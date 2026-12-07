@@ -4,6 +4,8 @@ const KEY = 'settings'
 const defaults = {
   /** Tope de filas leídas por consulta (0 = sin límite). Protege la memoria con resultados enormes. */
   maxRows: 200_000,
+  /** Tema de color (ver themes.ts). */
+  theme: 'dark',
   /** Tamaño de fuente del editor SQL. */
   fontSize: 14,
   /** Pedir confirmación antes de ejecutar sentencias que modifican o borran (DELETE, UPDATE, DROP, TRUNCATE, MERGE). */

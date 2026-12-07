@@ -10,6 +10,11 @@
   --danger: #f2786b;
   --ok: #4cc38a;
   --hover: #2b3038;
+  --border-hi: #4a515c; --accent-hover: #6aa0ff; --overlay: #0009;
+  --err-bg: #3a1f1f; --ok-bg: #14352a; --warn-bg: #3b3220; --chg-bg: #5c4a14; --hot-bg: #6b2b2b;
+  --ok-fg: #7ee2a8; --bad-fg: #f87171; --del-fg: #f4a1a1; --warn-fg: #e2b340;
+  --scroll: #3a3f48; --scroll-hi: #4b525d; --hit: #7a5a00; --stripe: #ffffff08; --link: #5b6b86;
+  --tag-a: #9cdcfe; --tag-b: #dcdcaa; --tag-c: #c586c0;
 }
 
 * { box-sizing: border-box; }
@@ -21,20 +26,20 @@ button, input, select {
 }
 input:focus, select:focus { border-color: var(--accent); }
 button { cursor: pointer; }
-button:hover:not(:disabled) { background: var(--hover); border-color: #4a515c; }
+button:hover:not(:disabled) { background: var(--hover); border-color: var(--border-hi); }
 button:disabled { opacity: 0.45; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-button.primary:hover:not(:disabled) { background: #6aa0ff; border-color: #6aa0ff; }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 button.danger { color: var(--danger); }
 button.ghost { background: transparent; border-color: transparent; }
 button.ghost:hover:not(:disabled) { background: var(--hover); border-color: transparent; }
 input[type='checkbox'] { accent-color: var(--accent); }
 
 ::-webkit-scrollbar { width: 12px; height: 12px; }
-::-webkit-scrollbar-thumb { background: #3a3f48; border: 3px solid var(--bg); border-radius: 8px; }
-::-webkit-scrollbar-thumb:hover { background: #4b525d; }
+::-webkit-scrollbar-thumb { background: var(--scroll); border: 3px solid var(--bg); border-radius: 8px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-hi); }
 ::-webkit-scrollbar-corner { background: var(--bg); }
-.search-hit { background: #7a5a00; border-radius: 2px; }
+.search-hit { background: var(--hit); border-radius: 2px; }
 
 /* INSERT: con el cursor en una columna o en un valor se ilumina su pareja (ver insertHighlight.ts) */
 .insert-column-highlight { background-color: color-mix(in srgb, var(--accent) 35%, transparent); border-radius: 2px; }

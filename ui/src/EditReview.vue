@@ -32,15 +32,15 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 65; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 65; display: grid; place-items: center; background: var(--overlay); }
 .dlg { display: flex; flex-direction: column; width: min(760px, 94vw); max-height: 86vh; padding: 16px 20px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 h2 { margin: 0 0 8px; font-size: 16px; }
 .sum { margin: 0 0 4px; }
 .sum b { margin-right: 10px; }
 .sum .del { color: var(--danger); }
-.sum .ins { color: #7ee2a8; }
+.sum .ins { color: var(--ok-fg); }
 .note { margin: 0 0 10px; color: var(--muted); line-height: 1.45; }
 pre { flex: 1; min-height: 80px; margin: 0; padding: 10px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font: 12px/1.5 Consolas, monospace; white-space: pre-wrap; word-break: break-word; user-select: text; }
-.err { margin-top: 10px; padding: 8px 10px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; }
+.err { margin-top: 10px; padding: 8px 10px; border-radius: 5px; background: var(--err-bg); color: var(--danger); white-space: pre-wrap; }
 footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 </style>

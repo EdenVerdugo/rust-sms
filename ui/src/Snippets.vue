@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { pickJsonOpen, pickJsonSave, readTextFile, writeTextFile } from './files'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { filterSnippets, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
+import { exportSnippets, filterSnippets, mergeImport, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
 
 // Snippets propios: lista a la izquierda y formulario a la derecha. Insertar y abrir en pestaña usan lo que se ve en el formulario
 // (así se prueba antes de guardar).
@@ -22,6 +23,27 @@ function saveVars() {
   emit('save', props.snippets, v)
   flash('Variables guardadas')
   varsText.value = varsToText(v)
+}
+
+// importar / exportar a un archivo .json (mismo formato que snippets.json)
+async function exportFile() {
+  try {
+    const path = await pickJsonSave('snippets.json')
+    if (!path) return
+    await writeTextFile(path, exportSnippets(props.snippets, props.vars), 'utf-8')
+    flash(`Exportados ${props.snippets.length} snippets`)
+  } catch (e) { err.value = String(e); sel.value ||= 'new' }
+}
+async function importFile() {
+  try {
+    const path = await pickJsonOpen()
+    if (!path) return
+    const r = mergeImport(props.snippets, props.vars, (await readTextFile(path)).text)
+    if (!r) { err.value = 'El archivo no tiene snippets válidos.'; sel.value ||= 'new'; return }
+    emit('save', r.list, r.vars)
+    varsText.value = varsToText(r.vars)
+    flash(`Importados ${r.added}` + (r.skipped ? `, ${r.skipped} repetidos omitidos` : '') + (r.noPrefix ? `, ${r.noPrefix} sin prefijo (ya en uso)` : '') + (r.addedVars ? `, ${r.addedVars} variables` : ''))
+  } catch (e) { err.value = String(e); sel.value ||= 'new' }
 }
 
 const q = ref('')
@@ -71,6 +93,8 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
       <header>
         <h2>Snippets</h2>
         <input v-model="q" placeholder="Buscar por nombre, prefijo o SQL…" />
+        <button class="ghost" title="Importa snippets desde un archivo .json" @click="importFile">Importar</button>
+        <button class="ghost" :disabled="!snippets.length" title="Guarda todos los snippets y variables en un archivo .json" @click="exportFile">Exportar</button>
         <button :class="showVars ? 'primary' : 'ghost'" title="Variables propias: $NOMBRE en un snippet se cambia por su valor" @click="showVars = !showVars">Variables</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
@@ -116,7 +140,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dlg { display: flex; flex-direction: column; width: min(980px, 94vw); height: min(620px, 88vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 16px; }
@@ -139,8 +163,8 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .mono, textarea { font: 13px Consolas, monospace; }
 .sqlbox { flex: 1; min-height: 0; }
 textarea { flex: 1; min-height: 0; resize: none; padding: 8px; }
-.bad { color: #f87171; }
-.ok { color: #4ade80; font-size: 13px; }
+.bad { color: var(--bad-fg); }
+.ok { color: var(--ok-fg); font-size: 13px; }
 .acts { display: flex; align-items: center; gap: 8px; }
 .sp { flex: 1; }
 </style>

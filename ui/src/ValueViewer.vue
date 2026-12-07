@@ -168,7 +168,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dialog { display: flex; flex-direction: column; width: min(960px, 94vw); height: min(720px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; overflow: hidden; }
 header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
 .ttl { display: flex; flex-direction: column; min-width: 0; }
@@ -179,10 +179,10 @@ header { display: flex; align-items: center; justify-content: space-between; gap
 .sep { width: 1px; height: 18px; margin: 0 6px; background: var(--border); }
 .sp { flex: 1; }
 .zoom { min-width: 56px; text-align: center; color: var(--muted); font-size: 12px; }
-.note { padding: 8px 14px; background: #3b3220; color: #e5c07b; font-size: 12px; line-height: 1.5; }
+.note { padding: 8px 14px; background: var(--warn-bg); color: var(--warn-fg); font-size: 12px; line-height: 1.5; }
 .busy { color: var(--muted); }
 .body { flex: 1; min-height: 0; overflow: auto; background: var(--bg); }
-.preview { display: grid; place-items: center; min-height: 100%; padding: 12px; background-color: #14161a; background-image: linear-gradient(45deg, #1d2025 25%, transparent 25%, transparent 75%, #1d2025 75%), linear-gradient(45deg, #1d2025 25%, transparent 25%, transparent 75%, #1d2025 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
+.preview { display: grid; place-items: center; min-height: 100%; padding: 12px; background-color: var(--bg); background-image: linear-gradient(45deg, var(--panel) 25%, transparent 25%, transparent 75%, var(--panel) 75%), linear-gradient(45deg, var(--panel) 25%, transparent 25%, transparent 75%, var(--panel) 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
 .preview.pdf { display: block; padding: 0; height: 100%; background: none; }
 .preview iframe { width: 100%; height: 100%; border: 0; background: #fff; }
 .preview img { display: block; image-rendering: auto; }

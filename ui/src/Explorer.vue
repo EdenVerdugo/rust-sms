@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { execute } from './api'
 import { getCatalog, invalidate } from './catalog'
 import ContextMenu from './ContextMenu.vue'
@@ -352,7 +352,7 @@ onUnmounted(() => window.removeEventListener('mousedown', closeMenu))
 function dragText(n: N) {
   if (n.kind === 'db') return q(n.db)
   if (n.kind === 'col') return q(n.name!)
-  if (n.kind === 'folder') return ''
+  if (n.kind === 'folder' || n.kind === 'sec') return ''
   return `${q(n.schema!)}.${q(n.name!)}`
 }
 // Arrastre propio con el mouse (no el HTML5): el WebView debe dejar el drag-drop nativo activo para poder soltar archivos
@@ -401,6 +401,12 @@ const hit = (n: N) => {
 }
 const vis = (n: N): boolean => hit(n) || kids(n).some(vis)
 
+// bases de sistema agrupadas en un nodo plegable (cerrado por defecto) al final de la lista
+const SYSTEM = ['master', 'model', 'msdb', 'tempdb']
+const sysGroup = reactive(node({ label: 'Bases de sistema', kind: 'sec', db: '', loaded: true, open: localStorage.getItem('explorer:sysopen') === '1' }))
+watch(() => sysGroup.open, v => { try { localStorage.setItem('explorer:sysopen', v ? '1' : '0') } catch { /* sin almacenamiento */ } })
+const isSys = (n: N) => SYSTEM.includes(n.db.toLowerCase())
+
 const flat = computed(() => {
   const out: { n: N; d: number }[] = []
   const walk = (l: N[], d: number, parentHit: boolean) =>
@@ -410,7 +416,13 @@ const flat = computed(() => {
       const auto = !!f.value && !hit(n) && kids(n).some(vis) // abre solo los ancestros de coincidencias
       if (n.open || auto) walk(kids(n), d + 1, !!f.value && hit(n))
     })
-  walk(roots.value, 0, !f.value)
+  walk(roots.value.filter(d => !isSys(d)), 0, !f.value)
+  const sys = roots.value.filter(isSys)
+  sysGroup.children = sys
+  if (sys.length && (!f.value || sys.some(vis))) {
+    out.push({ n: sysGroup, d: 0 })
+    if (sysGroup.open || f.value) walk(sys, 1, !f.value)
+  }
   return out
 })
 
@@ -517,9 +529,9 @@ defineExpose({ openSearch: () => roots.value.length && (searching.value = { db: 
 .node { position: absolute; left: 0; right: 0; height: 22px; line-height: 22px; cursor: pointer; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .node:hover { background: var(--hover); }
 .arrow { display: inline-block; width: 14px; }
-.tag { display: inline-block; min-width: 16px; margin-right: 4px; font-size: 10px; text-align: center; color: #9cdcfe; }
-.tag.proc, .tag.func { color: #dcdcaa; }
-.tag.view { color: #c586c0; }
+.tag { display: inline-block; min-width: 16px; margin-right: 4px; font-size: 10px; text-align: center; color: var(--tag-a); }
+.tag.proc, .tag.func { color: var(--tag-b); }
+.tag.view { color: var(--tag-c); }
 .cnt { margin-left: 6px; color: var(--muted); }
 .fil { margin-left: 8px; padding: 0 6px; border-radius: 8px; background: var(--accent-bg); color: var(--accent); font-size: 11px; }
 .tag.sec { display: none; }

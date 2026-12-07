@@ -113,7 +113,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); void closeTab('_
 </template>
 
 <style scoped>
-.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: #0009; }
+.overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--overlay); }
 .dlg { display: flex; flex-direction: column; width: min(560px, 94vw); max-height: 86vh; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px #000a; }
 header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 0; }
 h2 { margin: 0; font-size: 16px; }
@@ -128,7 +128,7 @@ h2 { margin: 0; font-size: 16px; }
 .db:hover { background: var(--hover); }
 .pw { display: flex; gap: 8px; margin: 4px 0; }
 .pw input { flex: 1; }
-.err { margin: 4px 0; padding: 6px 8px; border-radius: 5px; background: #3a1f1f; color: var(--danger); white-space: pre-wrap; font-size: 12px; }
+.err { margin: 4px 0; padding: 6px 8px; border-radius: 5px; background: var(--err-bg); color: var(--danger); white-space: pre-wrap; font-size: 12px; }
 .muted, .empty { color: var(--muted); }
 .empty { padding: 20px; text-align: center; }
 footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }

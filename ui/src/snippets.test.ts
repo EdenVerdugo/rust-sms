@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas de los snippets propios. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { expand, filterSnippets, parseSnippets, parseVars, parseVarsText, serializeSnippets, toPlain, today, validate, varsToText, type Snippet } from './snippets.ts'
+import { exportSnippets, mergeImport, expand, filterSnippets, parseSnippets, parseVars, parseVarsText, serializeSnippets, toPlain, today, validate, varsToText, type Snippet } from './snippets.ts'
 
 const d = new Date(2026, 11, 2) // 2 de diciembre de 2026
 assert.equal(today(d), '2026-12-02')
@@ -50,3 +50,19 @@ assert.deepEqual(parseSnippets('{no es json'), [])
 assert.deepEqual(parseSnippets(null), [])
 
 console.log('snippets: ok')
+
+// importar / exportar
+{
+  const own: Snippet[] = [{ id: 'a', name: 'Uno', prefix: 'u', sql: 'SELECT 1' }]
+  const file = exportSnippets([
+    { id: 'x', name: 'Uno', prefix: 'u', sql: 'SELECT 1' }, // repetido
+    { id: 'y', name: 'Otro', prefix: 'U', sql: 'SELECT 2' }, // prefijo en uso
+    { id: 'z', name: 'Tres', prefix: 't', sql: 'SELECT 3' },
+  ], { USUARIO: 'Eden' })
+  const r = mergeImport(own, { OTRA: 'x' }, file)!
+  assert.deepEqual([r.added, r.skipped, r.noPrefix, r.addedVars], [2, 1, 1, 1])
+  assert.equal(r.list.length, 3)
+  assert.equal(r.list[1].prefix, '')
+  assert.deepEqual(r.vars, { OTRA: 'x', USUARIO: 'Eden' })
+  assert.equal(mergeImport(own, {}, 'basura'), null)
+}

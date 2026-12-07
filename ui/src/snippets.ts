@@ -30,6 +30,29 @@ export function parseVars(raw: string | null): Vars {
 }
 export const serializeSnippets = (snippets: Snippet[], vars: Vars = {}) => JSON.stringify({ v: 1, snippets, vars })
 
+export const exportSnippets = (snippets: Snippet[], vars: Vars) => JSON.stringify({ v: 1, snippets, vars }, null, 2)
+
+/**
+ * Une los snippets de un archivo a los existentes. Los que ya están (mismo nombre y SQL) se omiten; si el prefijo lo usa otro snippet,
+ * se importa sin prefijo. Variables: solo las que no existen. null = el archivo no es de snippets.
+ */
+export function mergeImport(own: Snippet[], vars: Vars, raw: string) {
+  const inc = parseSnippets(raw)
+  const incVars = parseVars(raw)
+  if (!inc.length && !Object.keys(incVars).length) return null
+  const list = [...own]
+  let added = 0, skipped = 0, noPrefix = 0
+  for (const s of inc) {
+    if (list.some(o => o.name === s.name && o.sql === s.sql)) { skipped++; continue }
+    const clash = s.prefix && list.some(o => o.prefix.toLowerCase() === s.prefix.toLowerCase())
+    if (clash) noPrefix++
+    list.push({ ...s, id: crypto.randomUUID(), prefix: clash ? '' : s.prefix })
+    added++
+  }
+  const newVars = Object.fromEntries(Object.entries(incVars).filter(([k]) => !Object.hasOwn(vars, k)))
+  return { list, vars: { ...vars, ...newVars }, added, skipped, noPrefix, addedVars: Object.keys(newVars).length }
+}
+
 /** «USUARIO = Eden» por línea → variables; devuelve el error si una línea o un nombre no vale. */
 export function parseVarsText(text: string): Vars | string {
   const out: Vars = {}

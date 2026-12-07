@@ -881,14 +881,14 @@ function fit(i: number) {
 .stats .sm.on { border-color: var(--accent); background: var(--accent-bg); }
 .ro { cursor: help; }
 .ed { cursor: cell; }
-.chg { background: #5c4a14 !important; color: #fff; }
+.chg { background: var(--chg-bg) !important; color: var(--text); }
 .newrows { position: relative; }
 .nr { display: flex; height: 24px; }
 .nr > div { padding: 0 8px; box-sizing: border-box; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-.nr > .rn { color: #7ee2a8; text-align: center; }
+.nr > .rn { color: var(--ok-fg); text-align: center; }
 .nr.done > div:not(.rn) { color: var(--muted); }
 .nr .ph { color: var(--muted); font-style: italic; }
-.nr .ro { background: #ffffff08; cursor: not-allowed; }
+.nr .ro { background: var(--stripe); cursor: not-allowed; }
 .nr .chg { font-style: normal; }
 .del > div:not(.rn) { text-decoration: line-through; opacity: 0.45; }
 .cellinput { width: 100%; height: 22px; margin: 0; padding: 0 4px; box-sizing: border-box; font: inherit; border: 1px solid var(--accent); border-radius: 3px; background: var(--bg); color: var(--text); user-select: text; }
@@ -900,13 +900,13 @@ function fit(i: number) {
 .head > div.fmt { text-decoration: underline dotted; text-underline-offset: 3px; }
 .rn { position: sticky; left: 0; z-index: 2; background: var(--panel2); color: var(--muted); text-align: right; cursor: pointer; }
 .head > .rn { z-index: 4; }
-.rn.on, .head > div.on { background: var(--accent-bg); color: #fff; }
+.rn.on, .head > div.on { background: var(--accent-bg); color: var(--text); }
 .sel { background: var(--accent-bg); }
 .srt { position: absolute; right: 8px; top: 0; bottom: 0; padding: 0 2px; background: var(--panel2); color: var(--muted); font-size: 10px; cursor: pointer; opacity: 0; }
 .head > div:hover .srt, .srt.act { opacity: 1; }
 .srt.act { color: var(--accent); }
 .rz { position: absolute; right: 0; top: 0; bottom: 0; width: 6px; cursor: col-resize; }
 .rz:hover { background: var(--accent); }
-.alt > div:not(.rn):not(.sel) { background: #ffffff06; }
+.alt > div:not(.rn):not(.sel) { background: var(--stripe); }
 .null { color: var(--muted); font-style: italic; }
 </style>
