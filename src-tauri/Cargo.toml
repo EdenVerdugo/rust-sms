@@ -20,3 +20,5 @@ tauri-plugin-single-instance = "2"
 # contraseñas en el almacén del SO (Credential Manager en Windows)
 keyring = { version = "3", features = ["windows-native"] }
 tauri-plugin-updater = "2"
+# recuerda tamaño, posición y maximizado de la ventana
+tauri-plugin-window-state = "2"
