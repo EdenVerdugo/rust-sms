@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SqlBox from './SqlBox.vue'
 import { pickJsonOpen, pickJsonSave, readTextFile, writeTextFile } from './files'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { exportSnippets, filterSnippets, mergeImport, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
@@ -46,6 +47,7 @@ async function importFile() {
   } catch (e) { err.value = String(e); sel.value ||= 'new' }
 }
 
+const maxed = ref(false) // modal maximizado
 const q = ref('')
 const shown = computed(() => filterSnippets(props.snippets, q.value))
 const sel = ref<string | null>(props.seed ? 'new' : null) // id, 'new' o nada
@@ -73,14 +75,6 @@ function remove() {
   flash('Snippet eliminado')
 }
 
-// en el SQL, Tab escribe una tabulación en vez de pasar el foco
-function onTab(e: KeyboardEvent) {
-  const el = e.target as HTMLTextAreaElement
-  const { selectionStart: a, selectionEnd: b } = el
-  draft.value.sql = draft.value.sql.slice(0, a) + '\t' + draft.value.sql.slice(b)
-  void nextTick(() => el.setSelectionRange(a + 1, a + 1))
-}
-
 const preview = (sql: string) => sql.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
 onMounted(() => { window.addEventListener('keydown', esc); if (props.seed) nameInput.value?.focus() })
@@ -89,13 +83,14 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
 
 <template>
   <div class="overlay" @mousedown.self="emit('close')">
-    <div class="dlg" role="dialog" aria-label="Snippets">
+    <div class="dlg" role="dialog" aria-label="Snippets" :style="maxed ? { width: '98vw', height: '96vh' } : undefined">
       <header>
         <h2>Snippets</h2>
         <input v-model="q" placeholder="Buscar por nombre, prefijo o SQL…" />
         <button class="ghost" title="Importa snippets desde un archivo .json" @click="importFile">Importar</button>
         <button class="ghost" :disabled="!snippets.length" title="Guarda todos los snippets y variables en un archivo .json" @click="exportFile">Exportar</button>
         <button :class="showVars ? 'primary' : 'ghost'" title="Variables propias: $NOMBRE en un snippet se cambia por su valor" @click="showVars = !showVars">Variables</button>
+        <button class="ghost" :title="maxed ? 'Restaurar tamaño' : 'Maximizar'" @click="maxed = !maxed">{{ maxed ? '❐' : '□' }}</button>
         <button class="ghost" title="Cerrar (Esc)" @click="emit('close')">×</button>
       </header>
       <div class="body">
@@ -118,7 +113,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okT
             <label class="grow">Nombre <input ref="nameInput" v-model="draft.name" placeholder="p. ej. Buscar duplicados" /></label>
             <label class="pfx">Prefijo <input v-model="draft.prefix" class="mono" placeholder="p. ej. dup" title="Escríbelo en el editor y pulsa Tab o Enter en la sugerencia para expandir el snippet" /></label>
           </div>
-          <label class="sqlbox">SQL <textarea v-model="draft.sql" spellcheck="false" placeholder="SELECT * FROM $1" @keydown.tab.prevent="onTab" /></label>
+          <div class="sqlbox"><span>SQL</span><SqlBox v-model="draft.sql" placeholder="SELECT * FROM $1" /></div>
           <small>
             <code>$1</code>, <code>$2</code>… son marcadores (Tab salta entre ellos); <code>${1:valor}</code> trae un valor por defecto; <code>$DATE</code> es la fecha de hoy (aaaa-mm-dd), <code>$TIME</code> la hora (hh:mm); en «Variables» defines las tuyas, como <code>$USUARIO</code>.
             Al insertar con texto seleccionado en el editor, <code>$1</code> se llena con esa selección.
@@ -161,7 +156,7 @@ label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .grow { flex: 1; }
 .pfx { width: 130px; }
 .mono, textarea { font: 13px Consolas, monospace; }
-.sqlbox { flex: 1; min-height: 0; }
+.sqlbox { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 textarea { flex: 1; min-height: 0; resize: none; padding: 8px; }
 .bad { color: var(--bad-fg); }
 .ok { color: var(--ok-fg); font-size: 13px; }

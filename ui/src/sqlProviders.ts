@@ -312,7 +312,7 @@ function markdown(h: Hover): string {
   if (h.table) {
     const t = h.table
     const [icon, label] = TABLE_KIND[t.kind]
-    const title = head(icon, t.schema ? `${t.schema}.${t.name}` : t.name, label)
+    const title = head(icon, t.schema ? `${t.schema}.${t.name}` : t.name, t.synonym ? `Sinónimo → ${t.synonym}` : label)
     if (!t.cols.length) return `${title}Sin columnas.`
     const rows = t.cols.slice(0, MAX_ROWS).map(c => `| ${c.pk ? '🔑 ' : ''}${cell(c.name)} | \`${c.type}\` | ${c.nullable ? '' : 'NOT NULL'} |`)
     return `${title}| Columna | Tipo | |\n|:---|:---|:---|\n${rows.join('\n')}${more(t.cols.length)}`

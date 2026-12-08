@@ -40,10 +40,46 @@ LEFT JOIN ${q(db)}.sys.types ty ON ty.user_type_id = p.user_type_id
 WHERE o.type IN ('P', 'FN', 'IF', 'TF') AND o.is_ms_shipped = 0
 ORDER BY s.name, o.name, p.parameter_id`
 
-async function load(db: string, profile?: string): Promise<Catalog> {
+const synonymsSql = (db: string) => `
+SELECT s.name, sn.name, sn.base_object_name FROM ${q(db)}.sys.synonyms sn JOIN ${q(db)}.sys.schemas s ON s.schema_id = sn.schema_id`
+
+/** «[base].[esquema].[objeto]» → partes sin corchetes (los nombres pueden llevar puntos dentro de corchetes). */
+export const nameParts = (n: string) => [...n.matchAll(/\[((?:[^\]]|\]\])+)\]|([^.[\]]+)/g)].map(m => (m[1] ?? m[2]).replace(/\]\]/g, ']'))
+
+/** Sinónimos como tablas con las columnas del objeto al que apuntan (en esta base u otra del servidor). Si no se pueden resolver, quedan sin columnas. */
+async function synonymTables(db: string, profile: string | undefined, own: Table[], rows: Value[][]): Promise<Table[]> {
+  const out: Table[] = []
+  for (const [schema, name, base] of rows) {
+    const parts = nameParts(String(base))
+    let cols: Col[] = []
+    try {
+      if (parts.length === 3 || parts.length === 2) { // 4 partes = servidor vinculado: no se lee
+        const [tdb, ts, to] = parts.length === 3 ? parts : [db, ...parts]
+        const src = tdb.toLowerCase() === db.toLowerCase() ? own : (await plain(tdb, profile)).tables
+        cols = src.find(t => t.name.toLowerCase() === to.toLowerCase() && t.schema.toLowerCase() === ts.toLowerCase())?.cols ?? []
+      }
+    } catch { /* base inaccesible */ }
+    out.push({ schema: String(schema), name: String(name), kind: 'Table', cols, synonym: parts.join('.') })
+  }
+  return out
+}
+
+// catálogo de otra base solo para resolver sinónimos: sin sus propios sinónimos (evita ciclos A → B → A que se esperarían entre sí)
+const plainCache = new Map<string, { at: number; p: Promise<Catalog> }>()
+function plain(db: string, profile?: string) {
+  const key = keyOf(db, profile), hit = plainCache.get(key)
+  if (hit && Date.now() - hit.at < TTL) return hit.p
+  const p = load(db, profile, false)
+  plainCache.set(key, { at: Date.now(), p })
+  p.catch(() => plainCache.delete(key))
+  return p
+}
+
+async function load(db: string, profile?: string, withSynonyms = true): Promise<Catalog> {
   const tab = profile ? `${TAB}::${profile}` : TAB
   const [t] = await execute(tab, tablesSql(db), undefined, undefined, profile)
   const [r] = await execute(tab, routinesSql(db), undefined, undefined, profile)
+  const [sy] = !withSynonyms ? [undefined] : await execute(tab, synonymsSql(db), undefined, undefined, profile).catch(() => [undefined]) // sin permiso sobre sys.synonyms: sin sinónimos
 
   const tables: Table[] = []
   let cur: Table | undefined
@@ -68,6 +104,7 @@ async function load(db: string, profile?: string): Promise<Catalog> {
       rc.params.push(p)
     }
   }
+  tables.push(...(await synonymTables(db, profile, tables, sy?.rows ?? [])))
   return { tables, routines, databases: [] } // las bases las pone quien llama (ya las tiene el explorador)
 }
 
@@ -88,6 +125,6 @@ export function getCatalog(db: string, profile?: string): Promise<Catalog> {
 
 /** Fuerza la relectura (tras DDL o al refrescar el explorador). Sin argumento: todas las bases. */
 export function invalidate(db?: string, profile?: string) {
-  if (db) cache.delete(keyOf(db, profile))
-  else cache.clear()
+  if (db) { cache.delete(keyOf(db, profile)); plainCache.delete(keyOf(db, profile)) }
+  else { cache.clear(); plainCache.clear() }
 }

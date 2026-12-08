@@ -5,7 +5,7 @@ import { isWordChar, lex, unq, type Tok } from './lexer.ts'
 
 export interface Col { name: string; type: string; nullable: boolean; pk: boolean; identity?: boolean; computed?: boolean }
 export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable' | 'Derived'
-export interface Table { schema: string; name: string; kind: TableKind; cols: Col[] }
+export interface Table { schema: string; name: string; kind: TableKind; cols: Col[]; /** sinónimo: objeto al que apunta (base.esquema.objeto) */ synonym?: string }
 export interface Param { name: string; type: string; out: boolean }
 export interface Routine { schema: string; name: string; kind: 'Procedure' | 'Function'; params: Param[] }
 export interface Catalog { tables: Table[]; routines: Routine[]; databases: string[] }
