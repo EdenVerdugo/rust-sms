@@ -745,6 +745,27 @@ function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: n
   return true
 }
 
+/** Nombres de tabla de FROM/JOIN/UPDATE/INSERT INTO que no existen en el catálogo (mismas reglas que el tooltip «No existe»). */
+export function missingTables(sql: string, base: Catalog): { s: number; e: number; full: string }[] {
+  if (!base.tables.length) return []
+  const toks = lex(sql), out: { s: number; e: number; full: string }[] = []
+  for (let i = 0; i < toks.length; i++) {
+    if (!kw(toks[i], ...TABLE_CLAUSE)) continue
+    for (let j = i + 1; ;) {
+      const r = readTableRef(toks, j)
+      if (!r) break
+      if (!findTable(base, r.name.parts)) { // posible: se confirma con las mismas reglas del tooltip (locales, alias, TRIM, etc.)
+        const last = toks[r.name.at[r.name.at.length - 1]]
+        const h = hover(sql, last.s, base)
+        if (h?.kind === 'missing') out.push({ s: h.s, e: h.e, full: h.full ?? h.name })
+      }
+      if (kw(toks[i], 'FROM') && toks[r.next]?.t === 'comma') { j = r.next + 1; continue }
+      break
+    }
+  }
+  return out
+}
+
 export function hover(sql: string, off: number, base: Catalog): Hover | null {
   const toks = lex(sql)
   const loc = collectLocals(toks)

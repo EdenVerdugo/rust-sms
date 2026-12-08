@@ -37,6 +37,8 @@ import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './rec
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { monacoTheme, watchTheme } from './themes'
+import { applyNolint, explain, lint } from './sql/lint'
+import { missingTables } from './sql/intellisense'
 import { registerBinVarCompletions, registerBinVarHover, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
@@ -911,6 +913,36 @@ onMounted(() => {
     wordBasedSuggestions: 'off', tabCompletion: 'on', acceptSuggestionOnEnter: 'off', // Enter solo salta de línea; Tab acepta
  snippetSuggestions: 'top', quickSuggestions: { other: true, comments: false, strings: false },
   })
+  // linter: subrayados con la explicación en el tooltip; se recalcula 400 ms después de dejar de escribir y al cambiar de pestaña
+  const SEV = { error: monaco.MarkerSeverity.Error, warning: monaco.MarkerSeverity.Warning, info: monaco.MarkerSeverity.Hint }
+  let lintTimer = 0
+  const mark = (m: monaco.editor.ITextModel, ds: { rule: string; level: 'error' | 'warning' | 'info'; s: number; e: number; message: string }[]) =>
+    monaco.editor.setModelMarkers(m, 'lint', ds.map(d => {
+      const a = m.getPositionAt(d.s), z = m.getPositionAt(d.e)
+      return { severity: SEV[d.level], message: d.message, source: 'lint', code: d.rule, startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: z.lineNumber, endColumn: z.column }
+    }))
+  const runLint = async () => {
+    const m = editor.getModel()
+    if (!m) return
+    const on = settings.lint && m.getLanguageId() === 'sql' && m.getValueLength() < 500_000
+    if (!on) { mark(m, []); return }
+    const text = m.getValue()
+    const ds = lint(text, settings.lintOff)
+    mark(m, ds)
+    // tablas inexistentes: necesitan el catálogo de la base de la pestaña (asíncrono; sin conexión o sin catálogo simplemente no se avisa)
+    const db = cur.value?.db
+    if (!db || settings.lintOff.includes('tabla-inexistente')) return
+    try {
+      const cat = await getCatalog(db, cur.value?.server ?? undefined)
+      if (editor.getModel() !== m || m.getValue() !== text) return // cambió mientras cargaba: el siguiente ciclo lo recalcula
+      const miss = missingTables(text, cat).map(x => ({ rule: 'tabla-inexistente', level: 'error' as const, s: x.s, e: x.e, message: explain('tabla-inexistente', `«${x.full}» en la base «${db}»`) }))
+      if (miss.length) mark(m, [...ds, ...applyNolint(text, miss)])
+    } catch { /* catálogo no disponible */ }
+  }
+  editor.onDidChangeModelContent(() => { clearTimeout(lintTimer); lintTimer = window.setTimeout(() => void runLint(), 400) })
+  editor.onDidChangeModel(() => void runLint())
+  watch(() => [settings.lint, settings.lintOff, cur.value?.db, cur.value?.server], () => void runLint())
+  void runLint()
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   // sin liberar los proveedores, cada remontaje (HMR) los duplica y el tooltip sale repetido
   providers = [

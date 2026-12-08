@@ -4,6 +4,10 @@ const KEY = 'settings'
 const defaults = {
   /** Tope de filas leídas por consulta (0 = sin límite). Protege la memoria con resultados enormes. */
   maxRows: 200_000,
+  /** Revisión de código (subrayados en el editor, ver sql/lint.ts). */
+  lint: true,
+  /** Reglas desactivadas (ids). Se reemplaza el arreglo entero al cambiarlo: los valores por defecto no se comparten. */
+  lintOff: [] as string[],
   /** Tema de color (ver themes.ts). */
   theme: 'dark',
   /** Tamaño de fuente del editor SQL. */
@@ -21,6 +25,7 @@ function load() {
     if (saved.confirmMode === 'off') saved.confirmDestructive = false
     if (saved.confirmMode === 'unfiltered') saved.confirmOnlyUnfiltered = true
     delete saved.confirmMode
+    if (!Array.isArray(saved.lintOff)) delete saved.lintOff
     return { ...defaults, ...saved }
   } catch {
     return { ...defaults } // sin almacenamiento o JSON dañado

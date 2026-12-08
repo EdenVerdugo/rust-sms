@@ -1,0 +1,233 @@
+// Linter de T-SQL: reglas sobre los tokens del lexer (sin parser completo). Cada diagnóstico lleva su explicación;
+// el editor lo muestra subrayado y, al pasar el cursor, con el motivo y cómo corregirlo.
+// Silenciar: `-- nolint` (todo) o `-- nolint: regla1, regla2` en la misma línea o en la anterior; o desactivar la regla en Opciones.
+// ponytail: heurísticas sobre tokens, no un análisis semántico; ante la duda una regla calla. Mejorar si hay falsos positivos reales.
+import { lex, type Tok } from './lexer.ts'
+
+export type Level = 'error' | 'warning' | 'info'
+export interface Rule { id: string; level: Level; title: string; why: string }
+export interface Diag { rule: string; level: Level; s: number; e: number; message: string }
+
+export const RULES: Rule[] = [
+  { id: 'update-sin-where', level: 'error', title: 'UPDATE sin WHERE', why: 'Modifica todas las filas de la tabla. Agrega un WHERE (o un JOIN que filtre); si de verdad quieres actualizar todo, silénciala en esa línea.' },
+  { id: 'delete-sin-where', level: 'error', title: 'DELETE sin WHERE', why: 'Borra todas las filas de la tabla. Agrega un WHERE (o un JOIN que filtre); si de verdad quieres vaciarla, silénciala en esa línea.' },
+  { id: 'igual-null', level: 'error', title: 'Comparación con NULL usando = o <>', why: '«col = NULL» nunca es verdadero (da UNKNOWN), así que el filtro no devuelve filas. Usa IS NULL o IS NOT NULL.' },
+  { id: 'begin-tran-sin-cierre', level: 'error', title: 'BEGIN TRAN sin COMMIT ni ROLLBACK', why: 'Si la rutina termina sin cerrar la transacción, queda abierta y bloquea a otros usuarios. Agrega COMMIT y ROLLBACK (idealmente dentro de TRY/CATCH).' },
+  { id: 'select-star', level: 'warning', title: 'SELECT *', why: 'Trae columnas que quizá no usas y se rompe o cambia si la tabla cambia. Escribe las columnas que necesitas. (Solo se revisa dentro de procedimientos, funciones, vistas y triggers.)' },
+  { id: 'nolock', level: 'warning', title: 'NOLOCK / READ UNCOMMITTED', why: 'Permite lecturas sucias: puede devolver datos no confirmados, filas repetidas o faltantes. Considera READ_COMMITTED_SNAPSHOT o un índice adecuado.' },
+  { id: 'insert-sin-columnas', level: 'warning', title: 'INSERT sin lista de columnas', why: 'Depende del orden de las columnas de la tabla: si alguien agrega o reordena una, el INSERT falla o guarda datos en la columna equivocada. Escribe INSERT INTO tabla (col1, col2…).' },
+  { id: 'set-nocount', level: 'warning', title: 'Procedimiento sin SET NOCOUNT ON', why: 'Cada sentencia envía al cliente el mensaje «n filas afectadas»; con SET NOCOUNT ON al inicio se evita ese tráfico y ciertos errores en aplicaciones.' },
+  { id: 'funcion-en-columna', level: 'warning', title: 'Función sobre una columna en WHERE / JOIN', why: 'Aplicar una función a la columna (YEAR(col), CONVERT(col), ISNULL(col…), UPPER(col)…) impide usar el índice y recorre toda la tabla. Cómo corregirlo: ISNULL(col, 0) = 0 → (col = 0 OR col IS NULL); YEAR(col) = 2026 → col >= \'2026-01-01\' AND col < \'2027-01-01\'; pasa la función al otro lado (col = UPPER(@x)). Las comparaciones con <> o != no se avisan: ahí no hay índice que usar.' },
+  { id: 'tabla-inexistente', level: 'error', title: 'La tabla no existe en el servidor', why: 'No hay ninguna tabla, vista ni sinónimo con ese nombre en la base elegida de la pestaña: la sentencia fallará con «Invalid object name». Revisa el nombre, la base de la barra superior o el servidor de la pestaña. (Se revisa contra el catálogo de la base; si está recién creada, refresca el explorador.)' },
+  { id: 'identity', level: 'warning', title: '@@IDENTITY', why: 'Devuelve el último identity generado en la sesión, aunque venga de un trigger. Usa SCOPE_IDENTITY() o la cláusula OUTPUT.' },
+  { id: 'exec-dinamico', level: 'warning', title: 'EXEC (cadena) dinámico', why: 'Concatenar texto en SQL dinámico abre la puerta a inyección y no reutiliza planes. Usa sp_executesql con parámetros.' },
+  { id: 'tipo-sin-longitud', level: 'warning', title: 'Tipo de texto sin longitud', why: 'VARCHAR/CHAR sin (n) vale 1 carácter al declarar y 30 al convertir (CAST/CONVERT): recorta los datos en silencio. Indica la longitud, p. ej. VARCHAR(50) o VARCHAR(MAX).' },
+  { id: 'like-comodin-inicial', level: 'warning', title: 'LIKE que empieza con %', why: 'Un comodín al inicio impide usar el índice y recorre toda la tabla. Si es inevitable, valora un índice de texto completo.' },
+  { id: 'cursor', level: 'info', title: 'Cursor', why: 'Los cursores procesan fila por fila y suelen ser mucho más lentos que una sentencia basada en conjuntos (UPDATE/INSERT … SELECT).' },
+  { id: 'order-by-numero', level: 'info', title: 'ORDER BY con número de columna', why: 'Ordenar por posición se rompe si cambias la lista del SELECT. Usa el nombre o el alias de la columna.' },
+  { id: 'union-all', level: 'info', title: 'UNION sin ALL', why: 'UNION elimina duplicados y para eso ordena o agrupa todo el resultado. Si no hay duplicados o no importan, UNION ALL es más rápido.' },
+  { id: 'prefijo-sp', level: 'info', title: 'Nombre que empieza con sp_', why: 'SQL Server busca primero los sp_ en master (más lento) y se confunde con los procedimientos de sistema. Usa otro prefijo, como usp_ o ninguno.' },
+]
+const rule = Object.fromEntries(RULES.map(r => [r.id, r]))
+
+/** Texto del tooltip de una regla; `detail` (opcional) va entre el título y la explicación. */
+export function explain(id: string, detail = '') {
+  const r = rule[id]
+  return `${r.title}${detail ? `\n${detail}` : ''}\n\n${r.why}\n\nPara silenciarla en esta línea: -- nolint: ${id}`
+}
+
+const W = (t: Tok | undefined, ...n: string[]) => t?.t === 'word' && n.includes(t.u)
+const isName = (t: Tok | undefined) => !!t && (t.t === 'ident' || t.t === 'word' || t.t === 'var')
+// una sentencia nueva (en el nivel 0) corta la búsqueda del WHERE de un UPDATE/DELETE
+const STOP = new Set(['SELECT', 'INSERT', 'DELETE', 'UPDATE', 'EXEC', 'EXECUTE', 'DECLARE', 'IF', 'WHILE', 'BEGIN', 'PRINT', 'RETURN', 'MERGE', 'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'COMMIT', 'ROLLBACK', 'THROW', 'RAISERROR', 'SET', 'OPEN', 'FETCH', 'CLOSE', 'DEALLOCATE', 'USE', 'WAITFOR', 'GOTO', 'BREAK', 'CONTINUE'])
+const SARG_FUNCS = new Set(['YEAR', 'MONTH', 'DAY', 'DATEPART', 'DATEDIFF', 'DATEADD', 'CONVERT', 'CAST', 'ISNULL', 'COALESCE', 'UPPER', 'LOWER', 'LTRIM', 'RTRIM', 'TRIM', 'LEFT', 'RIGHT', 'SUBSTRING', 'REPLACE', 'LEN', 'FORMAT', 'ABS', 'ROUND'])
+const FIRST_ARG_SKIP = new Set(['DATEPART', 'DATEDIFF', 'DATEADD', 'CONVERT']) // el primer argumento es una parte de fecha o un tipo
+const CLAUSES = new Set(['SELECT', 'FROM', 'WHERE', 'ON', 'HAVING', 'SET', 'VALUES', 'JOIN', 'GROUP', 'ORDER'])
+const TEXT_TYPES = new Set(['VARCHAR', 'NVARCHAR', 'CHAR', 'NCHAR', 'VARBINARY', 'BINARY'])
+
+/** Índice del paréntesis que cierra al de `open`. */
+function closeOf(t: Tok[], open: number) {
+  let d = 0
+  for (let i = open; i < t.length; i++) {
+    if (t[i].t === 'lp') d++
+    else if (t[i].t === 'rp' && --d === 0) return i
+  }
+  return t.length - 1
+}
+
+/** ¿Entre `from` y el fin de la sentencia hay un WHERE o un JOIN a nivel 0? */
+function filtered(t: Tok[], from: number) {
+  let depth = 0, cases = 0
+  for (let k = from; k < t.length; k++) {
+    const x = t[k]
+    if (x.t === 'lp') depth++
+    else if (x.t === 'rp') { if (--depth < 0) break }
+    else if (depth === 0) {
+      if (x.t === 'semi' || x.t === 'go') break
+      if (x.t !== 'word') continue
+      if (x.u === 'CASE') cases++
+      else if (x.u === 'END') { if (cases-- === 0) break }
+      else if (x.u === 'ELSE' && cases === 0) break
+      else if (x.u === 'WHERE' || x.u === 'JOIN') return true
+      else if (STOP.has(x.u)) break
+    }
+  }
+  return false
+}
+
+/** Nombre (con puntos) que empieza en i: devuelve el índice siguiente y el último token, o null. */
+function readName(t: Tok[], i: number) {
+  if (!isName(t[i])) return null
+  let last = i
+  while (t[last + 1]?.t === 'dot' && isName(t[last + 2])) last += 2
+  return { first: t[i], last: t[last], next: last + 1 }
+}
+
+const temp = (n: Tok) => n.text.startsWith('#') || n.t === 'var'
+
+export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
+  const t = lex(sql)
+  const out: Diag[] = []
+  const off = new Set(disabled)
+  const add = (id: string, s: number, e: number) => {
+    if (off.has(id)) return
+    const r = rule[id]
+    out.push({ rule: id, level: r.level, s, e, message: explain(id) })
+  }
+
+  // ¿hay una rutina (o vista) en el texto? Algunas reglas solo tienen sentido ahí.
+  const routine = t.some((x, i) => W(x, 'CREATE', 'ALTER') && (W(t[i + 1], 'PROC', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'VIEW') || (W(t[i + 1], 'OR') && W(t[i + 2], 'ALTER'))))
+  const closes = t.some(x => W(x, 'COMMIT', 'ROLLBACK'))
+  const nocount = t.some((x, i) => W(x, 'SET') && W(t[i + 1], 'NOCOUNT') && W(t[i + 2], 'ON'))
+
+  // pila de cláusulas para saber si estamos en WHERE/ON/HAVING/ORDER BY (los paréntesis restauran la cláusula de fuera)
+  let clause = '', cl: string[] = []
+
+  for (let i = 0; i < t.length; i++) {
+    const x = t[i], p = t[i - 1], n = t[i + 1]
+    if (x.t === 'lp') { cl.push(clause); continue }
+    if (x.t === 'rp') { clause = cl.pop() ?? ''; continue }
+
+    if (x.t === 'var') { if (x.text.toUpperCase() === '@@IDENTITY') add('identity', x.s, x.e); continue }
+    if (x.t === 'str') { if (W(p, 'LIKE') && x.text.startsWith("'%")) add('like-comodin-inicial', x.s, x.e); continue }
+    if (x.t === 'num') { if (clause === 'ORDER' && (W(p, 'BY') || p?.t === 'comma')) add('order-by-numero', x.s, x.e); continue }
+
+    if (x.t === 'star') {
+      // lista del SELECT: tras SELECT/DISTINCT/ALL, TOP n, coma o «alias.»; no COUNT(*), no a * b, no EXISTS (SELECT *)
+      const top = p?.t === 'num' && W(t[i - 2], 'TOP')
+      const topPar = p?.t === 'rp' && (() => { let d = 0; for (let k = i - 1; k >= 0; k--) { if (t[k].t === 'rp') d++; else if (t[k].t === 'lp' && --d === 0) return W(t[k - 1], 'TOP') } return false })()
+      if (routine && (W(p, 'SELECT', 'DISTINCT', 'ALL') || top || topPar || p?.t === 'comma' || p?.t === 'dot')) {
+        let d = 0, exists = false
+        for (let k = i - 1; k >= 0; k--) { // ¿el paréntesis que lo envuelve es de un EXISTS?
+          if (t[k].t === 'rp') d++
+          else if (t[k].t === 'lp' && d-- === 0) { exists = W(t[k - 1], 'EXISTS'); break }
+        }
+        if (!exists) add('select-star', x.s, x.e)
+      }
+      continue
+    }
+
+    if (x.t !== 'word') continue
+    if (CLAUSES.has(x.u)) clause = x.u
+
+    switch (x.u) {
+      case 'UPDATE': {
+        let j = i + 1
+        if (W(t[j], 'TOP') && t[j + 1]?.t === 'lp') j = closeOf(t, j + 1) + 1
+        const nm = isName(t[j]) && !W(t[j], 'SET') ? readName(t, j) : null
+        if (!nm || temp(nm.first)) break
+        let k = nm.next
+        if (W(t[k], 'WITH') && t[k + 1]?.t === 'lp') k = closeOf(t, k + 1) + 1
+        if (W(t[k], 'SET') && !filtered(t, k + 1)) add('update-sin-where', x.s, nm.last.e)
+        break
+      }
+      case 'DELETE': {
+        if (W(p, 'ON', 'FOR', 'AFTER', 'OF', 'THEN') || p?.t === 'comma') break // evento de trigger, ON DELETE CASCADE, MERGE
+        let j = i + 1
+        if (W(t[j], 'TOP') && t[j + 1]?.t === 'lp') j = closeOf(t, j + 1) + 1
+        if (W(t[j], 'FROM')) j++
+        const nm = isName(t[j]) && !W(t[j], 'WHERE') ? readName(t, j) : null
+        if (!nm || temp(nm.first)) break
+        if (!filtered(t, nm.next)) add('delete-sin-where', x.s, nm.last.e)
+        break
+      }
+      case 'INSERT': {
+        let j = i + 1
+        if (W(t[j], 'INTO')) j++
+        const nm = readName(t, j)
+        if (!nm || temp(nm.first) || W(t[j], 'AS')) break
+        let k = nm.next
+        if (W(t[k], 'WITH') && t[k + 1]?.t === 'lp') k = closeOf(t, k + 1) + 1
+        if (W(t[k], 'SELECT', 'VALUES', 'EXEC', 'EXECUTE')) add('insert-sin-columnas', x.s, nm.last.e)
+        break
+      }
+      case 'NULL': {
+        // «= NULL» / «<> NULL» en una condición (WHERE, ON, HAVING, IF, WHILE, CASE WHEN), no en SET/SELECT @x =/DECLARE
+        const op = p?.t === 'op' && (p.text === '=' || p.text === '>' || p.text === '<') ? p : n?.t === 'op' && n.text === '=' ? n : null
+        if (!op) break
+        for (let k = i - 1; k >= 0; k--) {
+          const y = t[k]
+          if (y.t === 'rp') { let d = 0; for (; k >= 0; k--) { if (t[k].t === 'rp') d++; else if (t[k].t === 'lp' && --d === 0) break } continue }
+          if (y.t === 'go' || y.t === 'semi') break
+          if (W(y, 'WHERE', 'ON', 'HAVING', 'WHEN', 'IF', 'WHILE')) { add('igual-null', x.s, x.e); break }
+          if (W(y, 'SET', 'SELECT', 'DECLARE', 'VALUES', 'INSERT', 'DEFAULT', 'THEN', 'ELSE', 'RETURN', 'EXEC', 'EXECUTE', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'PROC', 'PROCEDURE', 'FUNCTION')) break
+        }
+        break
+      }
+      case 'NOLOCK': case 'READUNCOMMITTED': add('nolock', x.s, x.e); break
+      case 'READ': if (W(n, 'UNCOMMITTED')) add('nolock', x.s, n!.e); break
+      case 'EXEC': case 'EXECUTE': if (n?.t === 'lp') add('exec-dinamico', x.s, x.e); break
+      case 'UNION': if (!W(n, 'ALL')) add('union-all', x.s, x.e); break
+      case 'CURSOR': if (W(t[i - 2], 'DECLARE')) add('cursor', x.s, x.e); break
+      case 'BEGIN': {
+        if (routine && W(n, 'TRAN', 'TRANSACTION') && !closes) add('begin-tran-sin-cierre', x.s, n!.e)
+        break
+      }
+      case 'CREATE': case 'ALTER': {
+        let j = i + 1
+        if (W(t[j], 'OR') && W(t[j + 1], 'ALTER')) j += 2
+        if (!W(t[j], 'PROC', 'PROCEDURE')) break
+        const nm = readName(t, j + 1)
+        if (!nm) break
+        if (!nocount) add('set-nocount', t[j].s, nm.last.e)
+        if (/^\[?sp_/i.test(nm.last.text)) add('prefijo-sp', nm.last.s, nm.last.e)
+        break
+      }
+      default:
+        if (TEXT_TYPES.has(x.u) && n?.t !== 'lp' && !(p?.t === 'dot')) add('tipo-sin-longitud', x.s, x.e)
+        else if (SARG_FUNCS.has(x.u) && n?.t === 'lp' && (clause === 'WHERE' || clause === 'ON' || clause === 'HAVING') && p?.t !== 'dot') {
+          const close = closeOf(t, i + 1)
+          let skipTo = -1 // tras AS (CAST) o la primera coma (partes de fecha / tipo de CONVERT) no hay columnas
+          if (FIRST_ARG_SKIP.has(x.u)) { let d = 0; for (let k = i + 2; k < close; k++) { if (t[k].t === 'lp') d++; else if (t[k].t === 'rp') d--; else if (d === 0 && t[k].t === 'comma') { skipTo = k; break } } }
+          let col = false
+          for (let k = skipTo >= 0 ? skipTo + 1 : i + 2; k < close && !col; k++) {
+            const y = t[k]
+            if ((W(y, 'AS') && x.u === 'CAST') || W(y, 'SELECT')) break // CAST(col AS tipo): el tipo no cuenta; una subconsulta es otro asunto
+            col = y.t === 'ident' || (y.t === 'word' && t[k + 1]?.t !== 'lp' && !/^(NULL|AS|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IS|IN|DISTINCT|ALL|TOP|BOTH|LEADING|TRAILING|FROM)$/.test(y.u))
+          }
+          const ne = (a?: Tok, b?: Tok) => a?.t === 'op' && b?.t === 'op' && ((a.text === '<' && b.text === '>') || (a.text === '!' && b.text === '='))
+          if (col && !ne(t[close + 1], t[close + 2]) && !ne(t[i - 2], p)) add('funcion-en-columna', x.s, x.e) // «<>» no usa índice: no hay nada que mejorar
+        }
+    }
+  }
+
+  return applyNolint(sql, out)
+}
+
+/** «-- nolint» en la línea (o sola en la anterior) silencia: todo, o las reglas que liste. */
+export function applyNolint<T extends { rule: string; s: number }>(sql: string, out: T[]): T[] {
+  if (out.length && /nolint/i.test(sql)) {
+    const lines = sql.split(/\r?\n/)
+    const starts: number[] = []
+    let acc = 0
+    for (const l of lines) { starts.push(acc); acc += l.length + (sql[acc + l.length] === '\r' ? 2 : 1) }
+    const lineOf = (off: number) => { let lo = 0, hi = starts.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= off) lo = m; else hi = m - 1 } return lo }
+    const silences = (line: number, id: string) => {
+      const m = /--\s*nolint(?::\s*([\w\-,\s]+))?/i.exec(lines[line] ?? '')
+      if (!m) return false
+      return !m[1] || m[1].split(',').map(s => s.trim().toLowerCase()).includes(id)
+    }
+    return out.filter(d => { const l = lineOf(d.s); return !(silences(l, d.rule) || (l > 0 && /^\s*--/.test(lines[l - 1]) && silences(l - 1, d.rule))) })
+  }
+  return out
+}

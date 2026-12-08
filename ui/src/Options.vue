@@ -4,6 +4,8 @@ import { fileAssociation } from './files'
 import { getVersion } from '@tauri-apps/api/app'
 import { resetSettings, settings } from './settings'
 import { THEMES } from './themes'
+import { RULES } from './sql/lint'
+import LintRules from './LintRules.vue'
 import { checkNow } from './updates'
 
 const emit = defineEmits<{ close: [] }>()
@@ -15,6 +17,8 @@ const clamp = (v: unknown, min: number, max: number, def: number) => {
 }
 const onRows = (e: Event) => (settings.maxRows = clamp((e.target as HTMLInputElement).value, 0, 50_000_000, 200_000))
 const onFont = (e: Event) => (settings.fontSize = clamp((e.target as HTMLInputElement).value, 10, 28, 14))
+
+const showLint = ref(false)
 
 // registro de la app para abrir archivos .sql (solo Windows)
 const registered = ref(false)
@@ -96,6 +100,15 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         </label>
       </section>
 
+      <section>
+        <h3>Revisión de código (linter)</h3>
+        <div class="row">
+          <span>{{ settings.lint ? `Activada · ${RULES.length - settings.lintOff.length} de ${RULES.length} reglas` : 'Desactivada' }}</span>
+          <button @click="showLint = true">Configurar reglas…</button>
+        </div>
+        <small>Subraya en el editor el código dudoso (UPDATE sin WHERE, SELECT *, tablas inexistentes…) con la explicación en el tooltip.</small>
+      </section>
+
       <section v-if="assocAvailable">
         <h3>Archivos .sql</h3>
         <div class="row">
@@ -120,6 +133,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         <small>Al abrir la app se busca sola una vez.</small>
       </section>
 
+      <LintRules v-if="showLint" @close="showLint = false" />
       <footer>
         <button class="ghost" @click="resetSettings">Restablecer valores</button>
         <span class="sp" />

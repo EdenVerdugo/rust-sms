@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Prueba de humo del autocompletado y el hover. Ejecutar: npm test (Node con type stripping, sin frameworks).
 import assert from 'node:assert/strict'
-import { aliasFor, complete, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
+import { aliasFor, complete, missingTables, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
 import { inCommentOrString } from './lexer.ts'
 
 const col = (name: string, type: string, nullable = true, pk = false): Col => ({ name, type, nullable, pk })
@@ -155,4 +155,15 @@ console.log('cte ok')
   assert.equal(h('SELECT * FROM #t', '#t'), null)
   assert.equal(h('UPDATE v SET v.Total = 1 FROM dbo.Ventas v', 'v SET'), null) // alias de UPDATE
   assert.equal(h('INSERT INTO dbo.Fantasma (A) SELECT 1', 'Fantasma')?.kind, 'missing') // con lista de columnas
+}
+
+// missingTables: todas las tablas ausentes del texto
+{
+  const m = (sql: string) => missingTables(sql, cat).map(x => x.full)
+  assert.deepEqual(m('SELECT * FROM dbo.Ventas v JOIN dbo.Fantasma f ON f.Id = v.Id; DELETE FROM dbo.Otra WHERE 1 = 1'), ['dbo.Fantasma', 'dbo.Otra'])
+  assert.deepEqual(m('SELECT * FROM dbo.Ventas, dbo.Nada'), ['dbo.Nada'])
+  assert.deepEqual(m('UPDATE v SET v.Total = 1 FROM dbo.Ventas v'), [])
+  assert.deepEqual(m('SELECT * INTO #t FROM dbo.Ventas; SELECT * FROM #t'), [])
+  assert.deepEqual(m('WITH c AS (SELECT 1 AS x) SELECT * FROM c'), [])
+  assert.deepEqual(m('SELECT * FROM Otra.dbo.Nada'), [])
 }
