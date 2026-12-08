@@ -42,7 +42,7 @@ import { hover, missingTables, nameAt, type Catalog } from './sql/intellisense'
 import { loadDefinition, loadTableDdl } from './ddl'
 import { scriptCreateTable } from './scriptgen'
 import { nameParts } from './catalog'
-import { registerBinVarCompletions, registerBinVarHover, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
+import { registerBinVarCompletions, registerBinVarHover, registerFormatter, registerLintActions, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
 import BinVars from './BinVars.vue'
@@ -897,7 +897,19 @@ function onConnected(p: Profile) {
   void restoreServers()
 }
 
+/** ¿Seguir? Si alguna pestaña tiene una transacción abierta, avisa que se revertirá. */
+async function confirmOpenTrans(action: string) {
+  const open = tabs.value.filter(t => t.tran > 0)
+  if (!open.length) return true
+  const names = open.map(t => `«${t.title}» (@@TRANCOUNT = ${t.tran})`).join(', ')
+  return (await ask('Transacciones abiertas', `${open.length === 1 ? 'Esta pestaña tiene' : 'Estas pestañas tienen'} una transacción sin confirmar: ${names}. Al continuar se revierte (ROLLBACK).`, [
+    { label: 'Cancelar', value: 'cancel', focus: true },
+    { label: `${action} y revertir`, value: 'go', danger: true },
+  ])) === 'go'
+}
+
 async function switchConn() {
+  if (!(await confirmOpenTrans('Cambiar conexión'))) return
   await disconnect()
   invalidate()
   profile.value = null
@@ -952,6 +964,8 @@ onMounted(() => {
     registerSqlProviders(sqlCtx),
     registerUserSnippets(() => snippets.value),
     registerBinVarCompletions(() => binVars.value),
+    registerLintActions(() => settings.lintOff),
+    registerFormatter(msg => flash(msg)),
   ]
   providers.push(registerBinVarHover(() => binVars.value, p => void openFile(p).catch(e => flash(`No se pudo abrir el archivo: ${e}`)), async p => (await fileStamps([p]))[0]?.size ?? null))
   loadBinVars().then(v => { binVars.value = v })
@@ -967,7 +981,11 @@ onMounted(() => {
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, run)
   window.addEventListener('keydown', onKey, true)
   // al cerrar la ventana se guarda la sesión antes de salir
-  getCurrentWindow().onCloseRequested(() => flushSession()).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
+  getCurrentWindow().onCloseRequested(async e => {
+    // transacciones sin confirmar: al cerrar la ventana se revierten, así que se pregunta antes
+    if (!(await confirmOpenTrans('Cerrar la aplicación'))) { e.preventDefault(); return }
+    await flushSession()
+  }).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
   window.addEventListener('focus', onFocus)
   // archivos de Windows soltados sobre la ventana
   getCurrentWebview().onDragDropEvent(e => {
@@ -1042,6 +1060,9 @@ const menus = computed(() => {
         { label: 'Ejecutar', hint: 'F5', disabled: !idle, action: run },
         { label: 'Cancelar', disabled: !t?.running, action: cancelCur },
         { label: 'Ejecutar en varios servidores…', disabled: !sqlOk || !!t?.running, action: openTargets },
+        { sep: true },
+        { label: 'Formatear SQL (selección o todo)', hint: 'Shift+Alt+F', disabled: t?.lang !== 'sql', action: () => void editor.getAction(editor.getSelection()?.isEmpty() === false ? 'editor.action.formatSelection' : 'editor.action.formatDocument')?.run() },
+        { label: 'Ir a la definición del objeto', hint: 'F2', disabled: !sqlOk, action: () => void goToDefinition() },
         { sep: true },
         { label: 'Plan de ejecución estimado', hint: 'Ctrl+L', disabled: !idle || !!t?.multi, action: showEstimated },
         { label: (actualPlan.value ? '✓ ' : '') + 'Incluir plan de ejecución real', hint: 'Ctrl+M', action: () => (actualPlan.value = !actualPlan.value) },

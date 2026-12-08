@@ -2,6 +2,8 @@
 import { monaco } from './monaco'
 import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, type Item, type Table } from './sql/intellisense.ts'
 import { inCommentOrString } from './sql/lexer.ts'
+import { lint, nolintEdit } from './sql/lint.ts'
+import { formatSql } from './sql/format.ts'
 import { expand, type Snippet } from './snippets'
 import type { BinVar } from './binvars'
 import { humanSize } from './binary'
@@ -320,4 +322,47 @@ function markdown(h: Hover, db = ''): string {
     return `${title}| Columna | Tipo | |\n|:---|:---|:---|\n${rows.join('\n')}${more(t.cols.length)}`
   }
   return ''
+}
+
+// ---------- linter: correcciones automáticas (Ctrl+.) y formateador (Shift+Alt+F) ----------
+
+/** Correcciones de un clic para los subrayados del linter, más «Silenciar la regla en esta línea». */
+export function registerLintActions(disabled: () => readonly string[]) {
+  return monaco.languages.registerCodeActionProvider('sql', {
+    provideCodeActions(model, _range, context) {
+      const text = model.getValue()
+      const ds = lint(text, disabled())
+      const toRange = (e: { s: number; e: number }) => {
+        const a = model.getPositionAt(e.s), b = model.getPositionAt(e.e)
+        return new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)
+      }
+      const act = (title: string, edits: { s: number; e: number; text: string }[], marker: monaco.editor.IMarkerData, preferred = false): monaco.languages.CodeAction => ({
+        title, kind: 'quickfix', isPreferred: preferred, diagnostics: [marker],
+        edit: { edits: edits.map(e => ({ resource: model.uri, versionId: model.getVersionId(), textEdit: { range: toRange(e), text: e.text } })) },
+      })
+      const actions: monaco.languages.CodeAction[] = []
+      for (const marker of context.markers) {
+        if (marker.source !== 'lint' || typeof marker.code !== 'string') continue
+        const start = model.getOffsetAt({ lineNumber: marker.startLineNumber, column: marker.startColumn })
+        ds.find(d => d.rule === marker.code && d.s === start)?.fixes?.forEach((f, i) => actions.push(act(f.title, f.edits, marker, i === 0)))
+        const sil = nolintEdit(text, start, marker.code)
+        if (sil) actions.push(act(`Silenciar «${marker.code}» en esta línea`, [sil], marker))
+      }
+      return { actions, dispose() { /* nada que liberar */ } }
+    },
+  }, { providedCodeActionKinds: ['quickfix'] })
+}
+
+/** Formatear documento o selección. Si el texto no se puede interpretar se avisa con `onError` (Monaco no muestra nada por sí solo). */
+export function registerFormatter(onError: (msg: string) => void) {
+  const run = (sql: string) => { try { return formatSql(sql) } catch (e) { onError(`No se pudo formatear: ${e instanceof Error ? e.message.split('\n')[0] : e}`); return null } }
+  const doc = monaco.languages.registerDocumentFormattingEditProvider('sql', {
+    displayName: 'T-SQL (sql-formatter)',
+    provideDocumentFormattingEdits: model => { const t = run(model.getValue()); return t === null ? [] : [{ range: model.getFullModelRange(), text: t }] },
+  })
+  const sel = monaco.languages.registerDocumentRangeFormattingEditProvider('sql', {
+    displayName: 'T-SQL (sql-formatter)',
+    provideDocumentRangeFormattingEdits: (model, range) => { const t = run(model.getValueInRange(range)); return t === null ? [] : [{ range, text: t }] },
+  })
+  return () => { doc.dispose(); sel.dispose() }
 }

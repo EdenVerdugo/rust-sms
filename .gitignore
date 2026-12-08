@@ -4,3 +4,4 @@ node_modules/
 dist/
 *.local
 src-tauri/gen/
+scripts/e2e/*.png

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas del linter de T-SQL. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { lint, RULES } from './lint.ts'
+import { lint, nolintEdit, RULES } from './lint.ts'
 
 const ids = (sql: string, off: string[] = []) => lint(sql, off).map(d => d.rule)
 const has = (sql: string, id: string) => assert.ok(ids(sql).includes(id), `debería avisar ${id}: ${sql}`)
@@ -118,4 +118,39 @@ assert.equal(new Set(RULES.map(r => r.id)).size, RULES.length)
 not('SELECT 1 FROM t WHERE ISNULL(a, 0) <> ISNULL(b, 0)', 'funcion-en-columna')
 not('SELECT 1 FROM t WHERE ISNULL(a, 0) != 1', 'funcion-en-columna')
 has('SELECT 1 FROM t WHERE ISNULL(a, 0) = 0', 'funcion-en-columna')
+
+
+// correcciones automáticas: se aplican los cambios del primer arreglo y se compara el texto resultante
+{
+  const apply = (sql: string, rule: string, pick = 0) => {
+    const d = lint(sql).find(x => x.rule === rule)
+    assert.ok(d?.fixes?.[pick], `sin arreglo para ${rule}: ${sql}`)
+    return [...d!.fixes![pick].edits].sort((a, b) => b.s - a.s).reduce((s, e) => s.slice(0, e.s) + e.text + s.slice(e.e), sql)
+  }
+  assert.equal(apply('SELECT * FROM t WHERE a = NULL', 'igual-null'), 'SELECT * FROM t WHERE a IS NULL')
+  assert.equal(apply('SELECT * FROM t WHERE a <> NULL AND b = 1', 'igual-null'), 'SELECT * FROM t WHERE a IS NOT NULL AND b = 1')
+  assert.equal(apply('SELECT * FROM t WHERE a != NULL', 'igual-null'), 'SELECT * FROM t WHERE a IS NOT NULL')
+  assert.equal(apply('SELECT 1 UNION SELECT 2', 'union-all'), 'SELECT 1 UNION ALL SELECT 2')
+  assert.equal(apply('SELECT a FROM t WITH (NOLOCK) WHERE b = 1', 'nolock'), 'SELECT a FROM t WHERE b = 1')
+  assert.equal(apply('SELECT a FROM t (NOLOCK)', 'nolock'), 'SELECT a FROM t')
+  assert.equal(apply('SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED', 'nolock'), 'SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+  assert.equal(apply('SELECT @@IDENTITY', 'identity'), 'SELECT SCOPE_IDENTITY()')
+  assert.equal(apply('DECLARE @a VARCHAR', 'tipo-sin-longitud'), 'DECLARE @a VARCHAR(50)')
+  assert.equal(apply('DECLARE @a VARCHAR', 'tipo-sin-longitud', 1), 'DECLARE @a VARCHAR(MAX)')
+  assert.equal(apply('SELECT CAST(a AS CHAR) FROM t', 'tipo-sin-longitud'), 'SELECT CAST(a AS CHAR(50)) FROM t')
+  assert.equal(apply('CREATE PROCEDURE dbo.p AS SELECT 1', 'set-nocount'), 'CREATE PROCEDURE dbo.p AS\n    SET NOCOUNT ON; SELECT 1')
+  assert.equal(apply('CREATE PROCEDURE dbo.p @x AS INT, @y INT AS BEGIN SELECT 1 END', 'set-nocount'), 'CREATE PROCEDURE dbo.p @x AS INT, @y INT AS BEGIN\n        SET NOCOUNT ON; SELECT 1 END')
+  assert.equal(apply('SELECT 1 FROM t WHERE ISNULL(a, 0) = 0', 'funcion-en-columna'), 'SELECT 1 FROM t WHERE (a = 0 OR a IS NULL)')
+  assert.equal(apply('SELECT 1 FROM t WHERE ISNULL(t.a, 0) = 1 AND b = 2', 'funcion-en-columna'), 'SELECT 1 FROM t WHERE t.a = 1 AND b = 2')
+  assert.equal(apply("SELECT 1 FROM t WHERE ISNULL(a, '') = ''", 'funcion-en-columna'), "SELECT 1 FROM t WHERE (a = '' OR a IS NULL)")
+  assert.equal(lint('SELECT 1 FROM t WHERE YEAR(a) = 2026').find(d => d.rule === 'funcion-en-columna')?.fixes, undefined) // sin arreglo automático
+}
+
+// silenciar desde el arreglo: agrega el comentario o amplía la lista
+{
+  const ap = (sql: string, at: number, id: string) => { const e = nolintEdit(sql, at, id); return e ? sql.slice(0, e.s) + e.text + sql.slice(e.e) : null }
+  assert.equal(ap('SELECT 1\nDELETE FROM t\nSELECT 2', 12, 'delete-sin-where'), 'SELECT 1\nDELETE FROM t -- nolint: delete-sin-where\nSELECT 2')
+  assert.equal(ap('DELETE FROM t -- nolint: nolock\r\nSELECT 2', 3, 'delete-sin-where'), 'DELETE FROM t -- nolint: nolock, delete-sin-where\r\nSELECT 2')
+  assert.equal(ap('DELETE FROM t -- nolint', 3, 'delete-sin-where'), null)
+}
 console.log('lint: ok')

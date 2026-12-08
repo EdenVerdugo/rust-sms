@@ -6,7 +6,9 @@ import { lex, type Tok } from './lexer.ts'
 
 export type Level = 'error' | 'warning' | 'info'
 export interface Rule { id: string; level: Level; title: string; why: string }
-export interface Diag { rule: string; level: Level; s: number; e: number; message: string }
+/** Arreglo de un clic (Ctrl+. en el editor): cambios de texto sobre desplazamientos del script. */
+export interface Fix { title: string; edits: { s: number; e: number; text: string }[] }
+export interface Diag { rule: string; level: Level; s: number; e: number; message: string; fixes?: Fix[] }
 
 export const RULES: Rule[] = [
   { id: 'update-sin-where', level: 'error', title: 'UPDATE sin WHERE', why: 'Modifica todas las filas de la tabla. Agrega un WHERE (o un JOIN que filtre); si de verdad quieres actualizar todo, silénciala en esa línea.' },
@@ -89,11 +91,12 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
   const t = lex(sql)
   const out: Diag[] = []
   const off = new Set(disabled)
-  const add = (id: string, s: number, e: number) => {
+  const add = (id: string, s: number, e: number, fixes?: Fix[]) => {
     if (off.has(id)) return
     const r = rule[id]
-    out.push({ rule: id, level: r.level, s, e, message: explain(id) })
+    out.push({ rule: id, level: r.level, s, e, message: explain(id), ...(fixes?.length ? { fixes } : {}) })
   }
+  const fix = (title: string, ...edits: Fix['edits']): Fix[] => [{ title, edits }]
 
   // ¿hay una rutina (o vista) en el texto? Algunas reglas solo tienen sentido ahí.
   const routine = t.some((x, i) => W(x, 'CREATE', 'ALTER') && (W(t[i + 1], 'PROC', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'VIEW') || (W(t[i + 1], 'OR') && W(t[i + 2], 'ALTER'))))
@@ -108,7 +111,7 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
     if (x.t === 'lp') { cl.push(clause); continue }
     if (x.t === 'rp') { clause = cl.pop() ?? ''; continue }
 
-    if (x.t === 'var') { if (x.text.toUpperCase() === '@@IDENTITY') add('identity', x.s, x.e); continue }
+    if (x.t === 'var') { if (x.text.toUpperCase() === '@@IDENTITY') add('identity', x.s, x.e, fix('Usar SCOPE_IDENTITY()', { s: x.s, e: x.e, text: 'SCOPE_IDENTITY()' })); continue }
     if (x.t === 'str') { if (W(p, 'LIKE') && x.text.startsWith("'%")) add('like-comodin-inicial', x.s, x.e); continue }
     if (x.t === 'num') { if (clause === 'ORDER' && (W(p, 'BY') || p?.t === 'comma')) add('order-by-numero', x.s, x.e); continue }
 
@@ -169,15 +172,31 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
           const y = t[k]
           if (y.t === 'rp') { let d = 0; for (; k >= 0; k--) { if (t[k].t === 'rp') d++; else if (t[k].t === 'lp' && --d === 0) break } continue }
           if (y.t === 'go' || y.t === 'semi') break
-          if (W(y, 'WHERE', 'ON', 'HAVING', 'WHEN', 'IF', 'WHILE')) { add('igual-null', x.s, x.e); break }
+          if (W(y, 'WHERE', 'ON', 'HAVING', 'WHEN', 'IF', 'WHILE')) {
+            const p2 = t[i - 2]
+            const neg = op === p && p2?.t === 'op' && ((p2.text === '<' && p.text === '>') || (p2.text === '!' && p.text === '='))
+            const eq = op === p && p.text === '=' && !(p2?.t === 'op' && ['<', '>', '!'].includes(p2.text))
+            add('igual-null', x.s, x.e, neg || eq ? fix(neg ? 'Usar IS NOT NULL' : 'Usar IS NULL', { s: neg ? p2!.s : p!.s, e: x.e, text: neg ? 'IS NOT NULL' : 'IS NULL' }) : undefined)
+            break
+          }
           if (W(y, 'SET', 'SELECT', 'DECLARE', 'VALUES', 'INSERT', 'DEFAULT', 'THEN', 'ELSE', 'RETURN', 'EXEC', 'EXECUTE', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'PROC', 'PROCEDURE', 'FUNCTION')) break
         }
         break
       }
-      case 'NOLOCK': case 'READUNCOMMITTED': add('nolock', x.s, x.e); break
-      case 'READ': if (W(n, 'UNCOMMITTED')) add('nolock', x.s, n!.e); break
+      case 'NOLOCK': case 'READUNCOMMITTED': {
+        // «WITH (NOLOCK)» o «(NOLOCK)» sola: se quita la sugerencia de tabla con los espacios que la preceden
+        let fixes: Fix[] | undefined
+        if (p?.t === 'lp' && n?.t === 'rp') {
+          let s0 = W(t[i - 2], 'WITH') ? t[i - 2].s : p.s
+          while (s0 > 0 && (sql[s0 - 1] === ' ' || sql[s0 - 1] === '\t')) s0--
+          fixes = fix(`Quitar ${x.text}`, { s: s0, e: n.e, text: '' })
+        }
+        add('nolock', x.s, x.e, fixes)
+        break
+      }
+      case 'READ': if (W(n, 'UNCOMMITTED')) add('nolock', x.s, n!.e, fix('Usar READ COMMITTED', { s: x.s, e: n!.e, text: 'READ COMMITTED' })); break
       case 'EXEC': case 'EXECUTE': if (n?.t === 'lp') add('exec-dinamico', x.s, x.e); break
-      case 'UNION': if (!W(n, 'ALL')) add('union-all', x.s, x.e); break
+      case 'UNION': if (!W(n, 'ALL')) add('union-all', x.s, x.e, fix('Usar UNION ALL', { s: x.e, e: x.e, text: ' ALL' })); break
       case 'CURSOR': if (W(t[i - 2], 'DECLARE')) add('cursor', x.s, x.e); break
       case 'BEGIN': {
         if (routine && W(n, 'TRAN', 'TRANSACTION') && !closes) add('begin-tran-sin-cierre', x.s, n!.e)
@@ -189,12 +208,25 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
         if (!W(t[j], 'PROC', 'PROCEDURE')) break
         const nm = readName(t, j + 1)
         if (!nm) break
-        if (!nocount) add('set-nocount', t[j].s, nm.last.e)
+        if (!nocount) {
+          // tras el AS del encabezado (o tras el BEGIN que le sigue); los AS de los parámetros («@p AS int») no cuentan
+          let d = 0, at = -1
+          for (let k = nm.next; k < t.length; k++) {
+            if (t[k].t === 'lp') d++
+            else if (t[k].t === 'rp') d--
+            else if (d === 0 && W(t[k], 'AS') && t[k - 1]?.t !== 'var' && !W(t[k - 1], 'WITH')) { at = k; break }
+          }
+          const begin = at >= 0 && W(t[at + 1], 'BEGIN')
+          add('set-nocount', t[j].s, nm.last.e, at < 0 ? undefined : fix('Agregar SET NOCOUNT ON', { s: t[at + (begin ? 1 : 0)].e, e: t[at + (begin ? 1 : 0)].e, text: begin ? '\n        SET NOCOUNT ON;' : '\n    SET NOCOUNT ON;' }))
+        }
         if (/^\[?sp_/i.test(nm.last.text)) add('prefijo-sp', nm.last.s, nm.last.e)
         break
       }
       default:
-        if (TEXT_TYPES.has(x.u) && n?.t !== 'lp' && !(p?.t === 'dot')) add('tipo-sin-longitud', x.s, x.e)
+        if (TEXT_TYPES.has(x.u) && n?.t !== 'lp' && !(p?.t === 'dot')) {
+          const sizes = /^(N?VAR|VARBINARY)/.test(x.u) ? ['50', 'MAX'] : ['50']
+          add('tipo-sin-longitud', x.s, x.e, sizes.map(z => ({ title: `Usar ${x.text}(${z})`, edits: [{ s: x.e, e: x.e, text: `(${z})` }] })))
+        }
         else if (SARG_FUNCS.has(x.u) && n?.t === 'lp' && (clause === 'WHERE' || clause === 'ON' || clause === 'HAVING') && p?.t !== 'dot') {
           const close = closeOf(t, i + 1)
           let skipTo = -1 // tras AS (CAST) o la primera coma (partes de fecha / tipo de CONVERT) no hay columnas
@@ -206,12 +238,43 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
             col = y.t === 'ident' || (y.t === 'word' && t[k + 1]?.t !== 'lp' && !/^(NULL|AS|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IS|IN|DISTINCT|ALL|TOP|BOTH|LEADING|TRAILING|FROM)$/.test(y.u))
           }
           const ne = (a?: Tok, b?: Tok) => a?.t === 'op' && b?.t === 'op' && ((a.text === '<' && b.text === '>') || (a.text === '!' && b.text === '='))
-          if (col && !ne(t[close + 1], t[close + 2]) && !ne(t[i - 2], p)) add('funcion-en-columna', x.s, x.e) // «<>» no usa índice: no hay nada que mejorar
+          if (col && !ne(t[close + 1], t[close + 2]) && !ne(t[i - 2], p)) { // «<>» no usa índice: no hay nada que mejorar
+            // ISNULL(col, a) = b  →  col = b  (si a ≠ b los NULL no cuentan)  /  (col = a OR col IS NULL)  (si a = b)
+            let fixes: Fix[] | undefined
+            const comma = t.findIndex((y, k) => k > i + 1 && k < close && y.t === 'comma')
+            const lit = (y?: Tok) => y?.t === 'num' || y?.t === 'str'
+            const cols = comma > i + 2 ? t.slice(i + 2, comma) : []
+            const isCol = cols.length > 0 && cols.length % 2 === 1 && cols.every((y, k) => (k % 2 ? y.t === 'dot' : isName(y)))
+            const eqOp = t[close + 1]?.t === 'op' && t[close + 1].text === '=' && lit(t[close + 2])
+            if (x.u === 'ISNULL' && isCol && comma === close - 2 && lit(t[comma + 1]) && eqOp && p?.t !== 'op') {
+              const c = sql.slice(cols[0].s, cols[cols.length - 1].e), a = t[comma + 1].text, b = t[close + 2].text
+              fixes = a.toLowerCase() === b.toLowerCase()
+                ? fix(`Usar (${c} = ${a} OR ${c} IS NULL)`, { s: x.s, e: t[close + 2].e, text: `(${c} = ${a} OR ${c} IS NULL)` })
+                : fix(`Usar ${c} = ${b}`, { s: x.s, e: t[close + 2].e, text: `${c} = ${b}` })
+            }
+            add('funcion-en-columna', x.s, x.e, fixes)
+          }
         }
     }
   }
 
   return applyNolint(sql, out)
+}
+
+/**
+ * Cambio que silencia una regla en la línea de `at`: agrega « -- nolint: regla» al final de la línea o, si ya hay una lista, la regla a esa lista.
+ * null si la línea ya silencia todo (« -- nolint» sin lista).
+ */
+export function nolintEdit(sql: string, at: number, ruleId: string): { s: number; e: number; text: string } | null {
+  const ls = sql.lastIndexOf('\n', at - 1) + 1
+  let le = sql.indexOf('\n', at)
+  if (le < 0) le = sql.length
+  if (sql[le - 1] === '\r') le--
+  const m = /--\s*nolint(?::\s*([\w\-,\s]*[\w\-]))?/i.exec(sql.slice(ls, le))
+  if (!m) return { s: le, e: le, text: ` -- nolint: ${ruleId}` }
+  if (!m[1]) return null
+  const end = ls + m.index + m[0].length
+  return { s: end, e: end, text: `, ${ruleId}` }
 }
 
 /** «-- nolint» en la línea (o sola en la anterior) silencia: todo, o las reglas que liste. */
