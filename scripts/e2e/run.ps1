@@ -1,14 +1,19 @@
-# Prueba E2E de humo: lanza sms-app.exe con el puerto de depuración de WebView2, corre smoke.mjs y deja todo como estaba.
-# Uso (desde la raíz del repo):  powershell -File scripts\e2e\run.ps1 [-Exe target\release\sms-app.exe] [-Profile Local]
+# Pruebas E2E: lanza sms-app.exe con el puerto de depuración de WebView2, corre un script de este directorio y deja todo como estaba.
+# Uso (desde la raíz del repo):
+#   powershell -File scripts\e2e\run.ps1                       # smoke.mjs: conexión, F5, linter, formateador, F2/Alt+F12/Shift+F12, temas
+#   powershell -File scripts\e2e\run.ps1 -Script readonly.mjs  # solo lectura y confirmación del linter en producción (marca el perfil así mientras dura)
+# Parámetros: -Exe (por defecto target\release\sms-app.exe), -Profile (por defecto Local).
 # Requisitos: sms-app.exe cerrado (la app es de instancia única), SQL Server local alcanzable por el perfil «Local» con contraseña guardada.
 param(
   [string]$Exe = 'target\release\sms-app.exe',
-  [string]$Profile = 'Local'
+  [string]$Profile = 'Local',
+  [string]$Script = 'smoke.mjs'
 )
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $exePath = Join-Path $root $Exe
 if (-not (Test-Path $exePath)) { throw "No existe $exePath (compila con: ui\node_modules\.bin\tauri build --no-bundle)" }
+if (-not (Test-Path (Join-Path $PSScriptRoot $Script))) { throw "No existe el script $Script en scripts\e2e" }
 if (Get-Process sms-app -ErrorAction SilentlyContinue) { throw 'sms-app.exe está abierto: ciérralo antes (si no, la instancia única reutiliza la ventana y no hay puerto de depuración).' }
 
 $data = Join-Path $env:APPDATA 'dev.rustsms.app'
@@ -16,9 +21,21 @@ $bak = Join-Path $env:TEMP ('smsapp-e2e-bak-' + (Get-Random))
 $udf = Join-Path $env:TEMP ('smsapp-cdp-' + (Get-Random)) # carpeta nueva por ejecución: una anterior en uso impide abrir el puerto
 New-Item -ItemType Directory -Force $bak | Out-Null
 foreach ($f in 'profiles.json', 'session.json') { if (Test-Path (Join-Path $data $f)) { Copy-Item (Join-Path $data $f) $bak } }
+# UTF-8 sin BOM: el BOM de Set-Content -Encoding UTF8 (PowerShell 5.1) hace que la app no lea el JSON
+function Write-Utf8($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
 $code = 1
 try {
+  if ($Script -eq 'readonly.mjs') {
+    # el perfil se marca solo lectura y producción durante la prueba; profiles.json se restaura al final
+    $store = Get-Content (Join-Path $data 'profiles.json') -Raw | ConvertFrom-Json
+    $p = $store.profiles | Where-Object { $_.name -eq $Profile }
+    if (-not $p) { throw "No hay una conexión llamada «$Profile»." }
+    if ($p.prod) { throw "«$Profile» ya es de producción: esta prueba solo corre en local." }
+    $p | Add-Member -NotePropertyName read_only -NotePropertyValue $true -Force
+    $p | Add-Member -NotePropertyName prod -NotePropertyValue $true -Force
+    Write-Utf8 (Join-Path $data 'profiles.json') ($store | ConvertTo-Json -Depth 10)
+  }
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9334'
   $env:WEBVIEW2_USER_DATA_FOLDER = $udf
   $env:E2E_PROFILE = $Profile
@@ -31,7 +48,7 @@ try {
   if (-not $ok) { throw 'La app no abrió el puerto de depuración 9334.' }
   Start-Sleep -Seconds 2
   Push-Location $PSScriptRoot
-  node smoke.mjs
+  node $Script
   $code = $LASTEXITCODE
   Pop-Location
 }
