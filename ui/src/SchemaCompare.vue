@@ -168,7 +168,7 @@ onUnmounted(() => {
           <div class="rows">
             <div v-for="i in shown" :key="i.id" :class="['row', { on: i === current }]" @click="current = i">
               <input type="checkbox" :checked="sel.has(i.id)" @click.stop @change="toggle(i.id)" />
-              <span :class="['badge', i.change]">{{ CHANGE[i.change] }}</span>
+              <span :class="['badge', 'ch-' + i.change]">{{ CHANGE[i.change] }}</span>
               <span class="grp">{{ GROUP[i.group] }}</span>
               <span class="nm" :title="i.name">{{ i.name }}</span>
             </div>
@@ -227,9 +227,9 @@ h2 { margin: 0; font-size: 16px; }
 .list { flex: none; width: 420px; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
 .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .chip { padding: 1px 8px; border-radius: 10px; font-size: 11px; }
-.chip.c, .badge.create { background: var(--ok-bg); color: var(--ok-fg); }
-.chip.a, .badge.alter { background: var(--accent-bg); color: var(--accent); }
-.chip.d, .badge.drop { background: var(--err-bg); color: var(--del-fg); }
+.chip.c, .badge.ch-create { background: var(--ok-bg); color: var(--ok-fg); }
+.chip.a, .badge.ch-alter { background: var(--accent-bg); color: var(--accent); }
+.chip.d, .badge.ch-drop { background: var(--err-bg); color: var(--del-fg); }
 .rows { flex: 1; overflow: auto; }
 .row { display: flex; align-items: center; gap: 8px; padding: 4px 10px; cursor: pointer; border-bottom: 1px solid var(--border); }
 .row:hover { background: var(--hover); }

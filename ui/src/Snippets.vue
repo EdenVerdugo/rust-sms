@@ -2,7 +2,7 @@
 import SqlBox from './SqlBox.vue'
 import { pickJsonOpen, pickJsonSave, readTextFile, writeTextFile } from './files'
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { exportSnippets, filterSnippets, mergeImport, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
+import { exportSnippets, filterSnippets, keyOf, mergeImport, parseVarsText, validate, varsToText, type Snippet, type Vars } from './snippets'
 
 // Snippets propios: lista a la izquierda y formulario a la derecha. Insertar y abrir en pestaña usan lo que se ve en el formulario
 // (así se prueba antes de guardar).
@@ -43,7 +43,7 @@ async function importFile() {
     if (!r) { err.value = 'El archivo no tiene snippets válidos.'; sel.value ||= 'new'; return }
     emit('save', r.list, r.vars)
     varsText.value = varsToText(r.vars)
-    flash(`Importados ${r.added}` + (r.skipped ? `, ${r.skipped} repetidos omitidos` : '') + (r.noPrefix ? `, ${r.noPrefix} sin prefijo (ya en uso)` : '') + (r.addedVars ? `, ${r.addedVars} variables` : ''))
+    flash(`Importados ${r.added}` + (r.skipped ? `, ${r.skipped} repetidos omitidos` : '') + (r.noPrefix ? `, ${r.noPrefix} sin prefijo (ya en uso)` : '') + (r.noKey ? `, ${r.noKey} sin atajo (en uso o no válido)` : '') + (r.addedVars ? `, ${r.addedVars} variables` : ''))
   } catch (e) { err.value = String(e); sel.value ||= 'new' }
 }
 
@@ -58,8 +58,18 @@ const nameInput = ref<HTMLInputElement>()
 function pick(s: Snippet) { showVars.value = false; sel.value = s.id; draft.value = { ...s }; err.value = '' }
 function fresh(sql = '') { showVars.value = false; sel.value = 'new'; draft.value = { id: '', name: '', prefix: '', sql }; err.value = ''; void nextTick(() => nameInput.value?.focus()) }
 
+// campo del atajo: se pulsa la combinación; Retroceso o Supr la borran (Esc cierra el diálogo)
+function onKeyField(e: KeyboardEvent) {
+  if (e.key === 'Tab' || e.key === 'Escape') return
+  e.preventDefault()
+  if (e.key === 'Backspace' || e.key === 'Delete') { draft.value.key = undefined; return }
+  const k = keyOf(e)
+  if (k) draft.value.key = k
+}
+
 function save() {
   const s = { ...draft.value, name: draft.value.name.trim(), prefix: draft.value.prefix.trim(), id: draft.value.id || crypto.randomUUID() }
+  if (!s.key) { delete s.key; delete s.run } // «ejecutar» solo tiene sentido con atajo
   const bad = validate(props.snippets, s)
   if (bad) { err.value = bad; return }
   err.value = ''
@@ -98,7 +108,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc, true); clearTimeo
         <div class="list">
           <button class="new" @click="fresh()">＋ Nuevo snippet</button>
           <div v-for="s in shown" :key="s.id" :class="['row', { on: s.id === sel }]" @click="pick(s)">
-            <div><b>{{ s.name }}</b><code v-if="s.prefix">{{ s.prefix }}</code></div>
+            <div><b>{{ s.name }}</b><code v-if="s.prefix">{{ s.prefix }}</code><code v-if="s.key" class="key" :title="s.run ? 'Atajo: inserta y ejecuta' : 'Atajo: inserta'">{{ s.key }}{{ s.run ? ' ▶' : '' }}</code></div>
             <small>{{ preview(s.sql) }}</small>
           </div>
           <div v-if="!shown.length" class="empty">{{ snippets.length ? 'Sin coincidencias' : 'Aún no hay snippets' }}</div>
@@ -113,6 +123,12 @@ onUnmounted(() => { window.removeEventListener('keydown', esc, true); clearTimeo
           <div class="r2">
             <label class="grow">Nombre <input ref="nameInput" v-model="draft.name" placeholder="p. ej. Buscar duplicados" /></label>
             <label class="pfx">Prefijo <input v-model="draft.prefix" class="mono" placeholder="p. ej. dup" title="Escríbelo en el editor y pulsa Tab o Enter en la sugerencia para expandir el snippet" /></label>
+          </div>
+          <div class="r2 keyrow">
+            <label class="pfx">Atajo
+              <input class="mono" readonly :value="draft.key ?? ''" placeholder="clic y pulsa la combinación" title="Alt+tecla o Ctrl+Shift+tecla (tecla = letra, dígito o F1–F12). Retroceso lo borra. Funciona con el cursor en el editor." @keydown="onKeyField" />
+            </label>
+            <label class="chk"><input v-model="draft.run" type="checkbox" :disabled="!draft.key" /> Con el atajo: insertar, seleccionar lo insertado y ejecutarlo</label>
           </div>
           <div class="sqlbox"><span>SQL</span><SqlBox v-model="draft.sql" placeholder="SELECT * FROM $1" /></div>
           <small>
@@ -163,4 +179,8 @@ textarea { flex: 1; min-height: 0; resize: none; padding: 8px; }
 .ok { color: var(--ok-fg); font-size: 13px; }
 .acts { display: flex; align-items: center; gap: 8px; }
 .sp { flex: 1; }
+.keyrow { align-items: flex-end; }
+.keyrow .chk { flex-direction: row; align-items: center; gap: 8px; padding-bottom: 6px; }
+.keyrow .chk input { width: auto; }
+.row code.key { color: var(--accent); }
 </style>

@@ -50,7 +50,7 @@ import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
 import BinVars from './BinVars.vue'
 import { withDeclares, type BinVar } from './binvars'
-import { expand, setVars, toPlain, type Snippet, type Vars } from './snippets'
+import { expand, keyOf, setVars, toPlain, type Snippet, type Vars } from './snippets'
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
@@ -125,6 +125,20 @@ function insertSnippet(sql: string) {
   const ctl = editor.getContribution('snippetController2') as { insert?: (t: string) => void } | null
   if (ctl?.insert) ctl.insert(text)
   else if (sel) editor.executeEdits('snippet', [{ range: sel, text: toPlain(sql), forceMoveMarkers: true }])
+}
+/** Atajo de un snippet: lo inserta; con «ejecutar» lo deja seleccionado y lo ejecuta (F5 sobre lo insertado). */
+async function useSnippet(s: Snippet) {
+  if (!s.run) { insertSnippet(s.sql); return }
+  const t = cur.value, m = editor.getModel(), pos = editor.getPosition()
+  if (!t || !m || !pos || t.lang !== 'sql' || !connected.value || t.running) { flash('Conéctate y elige una pestaña SQL libre para ejecutar el snippet'); return }
+  const sel = editor.getSelection()
+  const range = sel ?? new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column)
+  const text = toPlain(s.sql, new Date(), undefined, sel && !sel.isEmpty() ? m.getValueInRange(sel) : '')
+  const start = m.getOffsetAt(range.getStartPosition())
+  editor.executeEdits('snippet-run', [{ range, text, forceMoveMarkers: true }])
+  const a = m.getPositionAt(start), b = m.getPositionAt(start + text.length)
+  editor.setSelection(new monaco.Selection(a.lineNumber, a.column, b.lineNumber, b.column))
+  await run()
 }
 const persistHistory = () => { saveHistory(history.value).catch(() => { /* sin disco: el historial sigue en memoria */ }) }
 function openFromHistory(e: Entry) {
@@ -1161,6 +1175,12 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
+  // atajo de un snippet (solo con el cursor en el editor y sin diálogos encima)
+  const sk = keyOf(e)
+  if (sk && editor?.hasTextFocus() && !(showOptions.value || showHistory.value || showMonitor.value || snippetSeed.value !== null || showBinVars.value || confirmState.value)) {
+    const hit = snippets.value.find(x => x.key === sk)
+    if (hit) { e.preventDefault(); e.stopPropagation(); void useSnippet(hit); return }
+  }
   if (!(e.ctrlKey || e.metaKey) || e.altKey || !connected.value || showOptions.value || showHistory.value || showMonitor.value || snippetSeed !== null || showBinVars.value || confirmState.value) return
   const k = e.key.toLowerCase()
   const t = cur.value

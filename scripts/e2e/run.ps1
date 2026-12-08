@@ -2,6 +2,7 @@
 # Uso (desde la raíz del repo):
 #   powershell -File scripts\e2e\run.ps1                       # smoke.mjs: conexión, F5, linter, formateador, F2/Alt+F12/Shift+F12, temas
 #   powershell -File scripts\e2e\run.ps1 -Script readonly.mjs  # solo lectura y confirmación del linter en producción (marca el perfil así mientras dura)
+#   powershell -File scripts\e2e\run.ps1 -Script snippets.mjs  # atajos de snippets (siembra snippets.json y lo restaura al terminar)
 # Parámetros: -Exe (por defecto target\release\sms-app.exe), -Profile (por defecto Local).
 # Requisitos: sms-app.exe cerrado (la app es de instancia única), SQL Server local alcanzable por el perfil «Local» con contraseña guardada.
 param(
@@ -20,7 +21,7 @@ $data = Join-Path $env:APPDATA 'dev.rustsms.app'
 $bak = Join-Path $env:TEMP ('smsapp-e2e-bak-' + (Get-Random))
 $udf = Join-Path $env:TEMP ('smsapp-cdp-' + (Get-Random)) # carpeta nueva por ejecución: una anterior en uso impide abrir el puerto
 New-Item -ItemType Directory -Force $bak | Out-Null
-foreach ($f in 'profiles.json', 'session.json') { if (Test-Path (Join-Path $data $f)) { Copy-Item (Join-Path $data $f) $bak } }
+foreach ($f in 'profiles.json', 'session.json', 'snippets.json') { if (Test-Path (Join-Path $data $f)) { Copy-Item (Join-Path $data $f) $bak } }
 # UTF-8 sin BOM: el BOM de Set-Content -Encoding UTF8 (PowerShell 5.1) hace que la app no lea el JSON
 function Write-Utf8($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
@@ -35,6 +36,14 @@ try {
     $p | Add-Member -NotePropertyName read_only -NotePropertyValue $true -Force
     $p | Add-Member -NotePropertyName prod -NotePropertyValue $true -Force
     Write-Utf8 (Join-Path $data 'profiles.json') ($store | ConvertTo-Json -Depth 10)
+  }
+  if ($Script -eq 'snippets.mjs') {
+    # snippets de prueba: Alt+8 inserta, Alt+9 inserta y ejecuta, Alt+7 ejecuta llenando el primer marcador con la selección
+    $seed = [ordered]@{ v = 1; vars = @{}; snippets = @(
+      [ordered]@{ id = 'e2e-8'; name = 'E2E inserta'; prefix = 'e2e8'; sql = 'SELECT 8 AS inserta_snippet'; key = 'Alt+8' },
+      [ordered]@{ id = 'e2e-9'; name = 'E2E ejecuta'; prefix = 'e2e9'; sql = 'SELECT 42 AS respuesta_snippet'; key = 'Alt+9'; run = $true },
+      [ordered]@{ id = 'e2e-7'; name = 'E2E seleccion'; prefix = 'e2e7'; sql = 'SELECT $1 AS desde_seleccion'; key = 'Alt+7'; run = $true }) }
+    Write-Utf8 (Join-Path $data 'snippets.json') ($seed | ConvertTo-Json -Depth 6)
   }
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9334'
   $env:WEBVIEW2_USER_DATA_FOLDER = $udf
@@ -56,7 +65,10 @@ finally {
   # solo sms-app.exe: otras apps comparten msedgewebview2.exe
   Stop-Process -Name sms-app -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 2
-  foreach ($f in 'profiles.json', 'session.json') { if (Test-Path (Join-Path $bak $f)) { Copy-Item (Join-Path $bak $f) $data -Force } }
+  foreach ($f in 'profiles.json', 'session.json', 'snippets.json') {
+    if (Test-Path (Join-Path $bak $f)) { Copy-Item (Join-Path $bak $f) $data -Force }
+    elseif ($f -eq 'snippets.json' -and $Script -eq 'snippets.mjs') { Remove-Item (Join-Path $data $f) -Force -ErrorAction SilentlyContinue } # no existía antes: se quita el de prueba
+  }
   Remove-Item $udf, $bak -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit $code

@@ -2,8 +2,8 @@
 // Sintaxis de las plantillas = la de los snippets de Monaco: $1, ${1:valor} (Tab salta entre ellos); además $DATE = fecha de hoy, $TIME = hora (hh:mm) y variables propias ($USUARIO…).
 //
 // Se parece al de OrbitariumSQL (prefijo + Tab, insertar en el cursor, abrir en pestaña, $1 con la selección, $DATE).
-// ponytail: sin atajos de teclado que ejecutan; añadirlos si hacen falta.
-export interface Snippet { id: string; name: string; prefix: string; sql: string }
+// Atajo de teclado propio (key) que inserta el snippet y, con `run`, lo selecciona y lo ejecuta.
+export interface Snippet { id: string; name: string; prefix: string; sql: string; /** atajo normalizado, p. ej. «Alt+1» o «Ctrl+Shift+K» */ key?: string; /** al usar el atajo: insertar, seleccionar lo insertado y ejecutarlo */ run?: boolean }
 /** Variables propias: $NOMBRE en el SQL se cambia por el valor. */
 export type Vars = Record<string, string>
 const VAR_NAME = /^[A-Za-z_]\w*$/
@@ -41,16 +41,19 @@ export function mergeImport(own: Snippet[], vars: Vars, raw: string) {
   const incVars = parseVars(raw)
   if (!inc.length && !Object.keys(incVars).length) return null
   const list = [...own]
-  let added = 0, skipped = 0, noPrefix = 0
+  let added = 0, skipped = 0, noPrefix = 0, noKey = 0
   for (const s of inc) {
     if (list.some(o => o.name === s.name && o.sql === s.sql)) { skipped++; continue }
     const clash = s.prefix && list.some(o => o.prefix.toLowerCase() === s.prefix.toLowerCase())
     if (clash) noPrefix++
-    list.push({ ...s, id: crypto.randomUUID(), prefix: clash ? '' : s.prefix })
+    const keyClash = !!s.key && (list.some(o => o.key === s.key) || !!shortcutError(s.key))
+    if (keyClash) noKey++
+    const { key: _k, run: _r, ...rest } = s
+    list.push({ ...rest, id: crypto.randomUUID(), prefix: clash ? '' : s.prefix, ...(s.key && !keyClash ? { key: s.key, ...(s.run ? { run: true } : {}) } : {}) })
     added++
   }
   const newVars = Object.fromEntries(Object.entries(incVars).filter(([k]) => !Object.hasOwn(vars, k)))
-  return { list, vars: { ...vars, ...newVars }, added, skipped, noPrefix, addedVars: Object.keys(newVars).length }
+  return { list, vars: { ...vars, ...newVars }, added, skipped, noPrefix, noKey, addedVars: Object.keys(newVars).length }
 }
 
 /** «USUARIO = Eden» por línea → variables; devuelve el error si una línea o un nombre no vale. */
@@ -74,6 +77,37 @@ export function validate(all: Snippet[], s: Snippet): string | null {
   if (!s.sql.trim()) return 'Escribe el SQL.'
   if (/\s/.test(s.prefix)) return 'El prefijo no puede llevar espacios.'
   if (s.prefix && all.some(o => o.id !== s.id && o.prefix.toLowerCase() === s.prefix.toLowerCase())) return `El prefijo «${s.prefix}» ya lo usa otro snippet.`
+  if (s.key) {
+    const bad = shortcutError(s.key)
+    if (bad) return bad
+    const other = all.find(o => o.id !== s.id && o.key === s.key)
+    if (other) return `El atajo ${s.key} ya lo usa «${other.name}».`
+  }
+  return null
+}
+
+// ---------- atajos de teclado ----------
+// Se aceptan Alt+tecla y Ctrl+Shift+tecla (tecla = A–Z, 0–9 o F1–F12). Ctrl+Alt no: en teclados con AltGr (español, p. ej. AltGr+2 = @) es lo mismo que AltGr y rompería escribir.
+const RESERVED = new Set(['Alt+F4', 'Alt+F12', 'Alt+Shift+F', 'Ctrl+Shift+F', 'Ctrl+Shift+H', 'Ctrl+Shift+S', 'Ctrl+Shift+K', 'Ctrl+Shift+L', 'Ctrl+Shift+Z', 'Ctrl+Shift+O', 'Ctrl+Shift+P', 'Ctrl+Shift+F12'])
+const KEY_NAME = /^([A-Z0-9]|F([1-9]|1[0-2]))$/
+
+/** Combinación de un evento de teclado en forma normalizada («Ctrl+Alt+Shift+Tecla»), o null si no es una tecla válida (letra, dígito o F1–F12). */
+export function keyOf(e: { code: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey?: boolean }): string | null {
+  const k = /^Key([A-Z])$/.exec(e.code)?.[1] ?? /^Digit(\d)$/.exec(e.code)?.[1] ?? (/^F(\d{1,2})$/.test(e.code) ? e.code : null)
+  if (!k || !KEY_NAME.test(k)) return null
+  return [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Meta', k].filter(Boolean).join('+')
+}
+
+/** null = el atajo puede usarse. */
+export function shortcutError(key: string): string | null {
+  const parts = key.split('+')
+  const k = parts[parts.length - 1]
+  const mods = parts.slice(0, -1)
+  if (!KEY_NAME.test(k) || mods.some(m => !['Ctrl', 'Alt', 'Shift'].includes(m))) return `«${key}» no es un atajo válido.`
+  const ctrl = mods.includes('Ctrl'), alt = mods.includes('Alt'), shift = mods.includes('Shift')
+  if (ctrl && alt) return 'Ctrl+Alt no se admite: en teclados con AltGr equivale a AltGr y estorba al escribir. Usa Alt+tecla o Ctrl+Shift+tecla.'
+  if (!alt && !(ctrl && shift)) return 'El atajo debe llevar Alt (Alt+1) o Ctrl+Shift (Ctrl+Shift+K).'
+  if (RESERVED.has(key)) return `${key} ya lo usa la aplicación.`
   return null
 }
 
@@ -101,7 +135,11 @@ export function expand(sql: string, selection = '', now = new Date(), vars = use
 }
 
 /** Texto plano (para abrir en una pestaña): ${1:valor} → valor, $1 y ${1} → nada, $DATE → hoy. */
-export function toPlain(sql: string, now = new Date(), vars = userVars): string {
+export function toPlain(sql: string, now = new Date(), vars = userVars, selection = ''): string {
+  // con texto seleccionado, el primer marcador ($1 o ${1:valor}) se llena con él (se pone al final: su contenido no debe interpretarse)
+  const MARK = '\u0000SEL\u0000'
+  const src = selection ? sql.replace(/\$\{1:[^}]*\}|\$1(?!\d)/, MARK) : sql
   // primero los marcadores y al final las variables: su valor no debe perder un "$1" literal
-  return subst(sql.replace(/\$\{\d+:([^}]*)\}/g, '$1').replace(/\$\{\d+\}|\$\d+/g, ''), now, vars, v => v)
+  const out = subst(src.replace(/\$\{\d+:([^}]*)\}/g, '$1').replace(/\$\{\d+\}|\$\d+/g, ''), now, vars, v => v)
+  return selection ? out.replace(MARK, () => selection) : out
 }
