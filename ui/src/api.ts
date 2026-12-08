@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { RowStore } from './rowstore'
+import { readOnlyGuard } from './readonly'
 
 // Enteros fuera del rango seguro de JS (±2^53) y binarios ("0x…") llegan como texto
 export type Value = null | boolean | number | string
@@ -11,6 +12,8 @@ export interface Profile {
   id: string; name: string; host: string; port: number; user: string
   database: string | null; trust_cert: boolean; encrypt: boolean; save_password: boolean
   color?: string | null; prod?: boolean
+  /** solo lectura: la app rechaza sentencias que escriben (ver readonly.ts) */
+  read_only?: boolean
 }
 export interface Store { last: string | null; profiles: Profile[] }
 
@@ -34,6 +37,9 @@ export type Ev =
 /** Ejecuta en streaming: `on` recibe columnas, lotes de filas, mensajes y conteos. Rechaza con el error del servidor (llega tras los eventos). */
 export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean; profile?: string } = {}) {
   return new Promise<void>((resolve, reject) => {
+    // conexión de solo lectura: único punto por el que pasa todo lo que se envía al servidor (editor, explorador, edición de la grilla, comparadores…)
+    const blocked = readOnlyGuard.check(tab, sql, opts.profile)
+    if (blocked) { reject(new Error(blocked)); return }
     const ch = new Channel<Ev>()
     let result: { err?: unknown } | null = null
     let ended = false
@@ -68,9 +74,9 @@ export async function execute(tab: string, sql: string, db?: string, noRetry?: b
 }
 
 export const cancel = (tab: string) => invoke<void>('cancel', { tab })
-export const closeTab = (tab: string) => invoke<void>('close_tab', { tab })
+export const closeTab = (tab: string) => { readOnlyGuard.forgetTab(tab); return invoke<void>('close_tab', { tab }) }
 /** Cambia el servidor de una pestaña: sus consultas siguientes van a ese perfil (null = la conexión activa) con una conexión nueva. */
-export const setTabProfile = (tab: string, profile: string | null) => invoke<void>('set_tab_profile', { tab, profile })
+export const setTabProfile = (tab: string, profile: string | null) => { readOnlyGuard.setTab(tab, profile); return invoke<void>('set_tab_profile', { tab, profile }) }
 
 export type ExportEv = { kind: 'progress'; rows: number } | { kind: 'done'; rows: number } | { kind: 'error'; message: string } | { kind: 'cancelled' }
 
@@ -82,6 +88,8 @@ export function exportToFile(sql: string, path: string, format: 'csv' | 'json', 
   return new Promise<ExportEv>(resolve => {
     const ch = new Channel<ExportEv>()
     ch.onmessage = e => (e.kind === 'progress' ? on(e) : resolve(e))
+    const blocked = readOnlyGuard.check('__export', sql, profile)
+    if (blocked) { resolve({ kind: 'error', message: blocked }); return }
     invoke<void>('export_to_file', { sql, path, format, initDb: db || null, profile: profile ?? null, onEvent: ch }).catch(e => resolve({ kind: 'error', message: String(e) }))
   })
 }

@@ -49,6 +49,9 @@ struct Profile {
     /// producción: las sentencias destructivas se confirman siempre, ignorando Opciones
     #[serde(default)]
     prod: bool,
+    /// solo lectura: la interfaz rechaza las sentencias que escriben (el servidor no lo impone)
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

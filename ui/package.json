@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node src/sql/intellisense.test.ts && node src/codegen.test.ts && node src/binary.test.ts && node src/tiff.test.ts && node src/recent.test.ts && node src/scriptgen.test.ts && node src/ddlmap.test.ts && node src/rowstore.test.ts && node src/history.test.ts && node src/objsearch.test.ts && node src/plan.test.ts && node src/connhint.test.ts && node src/stats.test.ts && node src/multi.test.ts && node src/guard.test.ts && node src/gridedit.test.ts && node src/schemacmp.test.ts && node src/rowdiff.test.ts && node src/datacmp.test.ts && node src/gridview.test.ts && node src/gridkeys.test.ts && node src/snippets.test.ts && node src/binvars.test.ts && node src/insertHighlight.test.ts && node src/sql/lint.test.ts && node src/sql/format.test.ts"
+    "test": "node src/sql/intellisense.test.ts && node src/codegen.test.ts && node src/binary.test.ts && node src/tiff.test.ts && node src/recent.test.ts && node src/scriptgen.test.ts && node src/ddlmap.test.ts && node src/rowstore.test.ts && node src/history.test.ts && node src/objsearch.test.ts && node src/plan.test.ts && node src/connhint.test.ts && node src/stats.test.ts && node src/multi.test.ts && node src/guard.test.ts && node src/gridedit.test.ts && node src/schemacmp.test.ts && node src/rowdiff.test.ts && node src/datacmp.test.ts && node src/gridview.test.ts && node src/gridkeys.test.ts && node src/snippets.test.ts && node src/binvars.test.ts && node src/insertHighlight.test.ts && node src/sql/lint.test.ts && node src/sql/format.test.ts && node src/readonly.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

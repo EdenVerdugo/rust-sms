@@ -19,7 +19,7 @@ const pwInput = ref<HTMLInputElement>()
 
 const COLORS = ['#b91c1c', '#c2410c', '#15803d', '#0e7490', '#7e22ce', '#475569']
 function blank(): Profile {
-  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true, color: null, prod: false }
+  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true, color: null, prod: false, read_only: false }
 }
 
 const isNew = computed(() => !profiles.value.some(p => p.id === form.value.id))
@@ -154,7 +154,8 @@ onMounted(() => refresh())
           Color
           <button v-for="c in [null, ...COLORS]" :key="c ?? 'none'" type="button" :class="['sw', { on: (form.color ?? null) === c }]" :style="{ background: c ?? 'transparent' }" :title="c ? c : 'Sin color'" :aria-checked="(form.color ?? null) === c" role="radio" @click="form.color = c" />
         </div>
-        <label class="check"><input v-model="form.prod" type="checkbox" /> Producción: confirmar siempre las sentencias destructivas (UPDATE, DELETE, DROP…)</label>
+        <label class="check"><input v-model="form.prod" type="checkbox" /> Producción: confirmar siempre las sentencias destructivas (UPDATE, DELETE, DROP…) y los errores del linter</label>
+        <label class="check"><input v-model="form.read_only" type="checkbox" /> Solo lectura: rechazar INSERT, UPDATE, DELETE, DDL y procedimientos que no sean de consulta</label>
         <label class="check"><input v-model="form.save_password" type="checkbox" /> Guardar contraseña en este equipo (almacén seguro de Windows)</label>
         <label class="check"><input v-model="form.trust_cert" type="checkbox" :disabled="!form.encrypt" /> Confiar en el certificado del servidor</label>
         <label class="check"><input v-model="form.encrypt" type="checkbox" /> Cifrar la conexión (TLS)</label>

@@ -38,6 +38,7 @@ import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { monacoTheme, watchTheme } from './themes'
 import { catalogDiags, lint } from './sql/lint'
+import { readOnlyGuard } from './readonly'
 import { hover, nameAt, type Catalog } from './sql/intellisense'
 import { loadDefinition, loadTableDdl } from './ddl'
 import { scriptCreateTable } from './scriptgen'
@@ -179,6 +180,10 @@ const primaryId = computed(() => profile.value?.id ?? '')
 const folded = reactive(new Set<string>()) // servidores del explorador con el árbol plegado
 const toggleFold = (id: string) => { if (!folded.delete(id)) folded.add(id) }
 const colorOf = (t: { server?: string | null }) => (t.server ? extra.value.find(p => p.id === t.server) : undefined)?.color ?? profile.value?.color // color del servidor al que apunta la pestaña
+watch([profile, extra], () => { // el modo solo lectura se aplica en api.ts: ahí hay que saber qué perfiles lo tienen
+  readOnlyGuard.setProfiles([...(profile.value ? [profile.value] : []), ...extra.value])
+  readOnlyGuard.setPrimary(profile.value?.id ?? null)
+}, { immediate: true, deep: true })
 const tabProfile = computed(() => (cur.value?.server ? extra.value.find(p => p.id === cur.value!.server) : undefined) ?? profile.value) // el servidor de la pestaña actual
 const dbsBy = ref<Record<string, string[]>>({}) // bases de cada servidor (las informa su explorador)
 const isSysDb = (d: string) => ['master', 'model', 'msdb', 'tempdb'].includes(d.toLowerCase())
@@ -678,6 +683,28 @@ async function confirmDestructive(sql: string, where: string, t?: Tab): Promise<
   ])
   return r === 'si'
 }
+/** En producción, los errores del linter (salvo UPDATE/DELETE sin WHERE, que ya pide confirmar confirmDestructive) piden confirmar antes de ejecutar. true = seguir. */
+async function lintGate(sql: string, t: Tab): Promise<boolean> {
+  if (!tabProfile.value?.prod || !settings.lint) return true
+  let ds = lint(sql, settings.lintOff)
+  try { if (t.db) ds = ds.concat(catalogDiags(sql, await getCatalog(t.db, t.server ?? undefined), t.db, settings.lintOff)) } catch { /* sin catálogo: solo las reglas del texto */ }
+  const errs = ds.filter(d => d.level === 'error' && d.rule !== 'update-sin-where' && d.rule !== 'delete-sin-where')
+  if (!errs.length) return true
+  const lines = errs.slice(0, 6).map(d => { const [title, detail] = d.message.split('\n'); return `línea ${sql.slice(0, d.s).split('\n').length}: ${title}${detail ? ' — ' + detail : ''}` })
+  const r = await ask('⚠ PRODUCCIÓN: el linter encontró errores', `${lines.join('\n')}${errs.length > 6 ? `\n… y ${errs.length - 6} más` : ''}\n\nSe ejecutará en: ${whereOf(t)}`, [
+    { label: 'Cancelar', value: 'no', focus: true },
+    { label: 'Ejecutar de todas formas', value: 'si', danger: true },
+  ])
+  return r === 'si'
+}
+/** Conexión de solo lectura: si la consulta escribe se avisa antes de pedir ninguna otra confirmación. true = puede ir. */
+async function readOnlyGate(sql: string, t: Tab): Promise<boolean> {
+  const blocked = readOnlyGuard.check(t.id, sql)
+  if (!blocked) return true
+  await ask('Conexión de solo lectura', blocked, [{ label: 'Entendido', value: 'ok', primary: true, focus: true }])
+  return false
+}
+
 /** Cuántas filas tocaría un UPDATE/DELETE, contadas ahora con un SELECT en la misma sesión. null si no se pudo (variables, permisos…) o tardó más de 5 s. */
 async function countRows(t: Tab, sql: string): Promise<number | null> {
   const timer = setTimeout(() => void cancel(t.id), 5000)
@@ -700,7 +727,7 @@ async function run() {
   const sql = selectedSql()
   if (!sql) return
   t.running = true // mientras se confirma no se admite otra ejecución
-  if (!(await confirmDestructive(sql, whereOf(t), t))) { t.running = false; return }
+  if (!(await readOnlyGate(sql, t)) || !(await confirmDestructive(sql, whereOf(t), t)) || !(await lintGate(sql, t))) { t.running = false; return }
   t.lastSql = sql
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
   const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
@@ -1241,7 +1268,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <header class="top">
       <span class="logo">SQL</span><b>rust-sms</b>
       <MenuBar :menus="menus" />
-      <div v-if="tabProfile" class="pill"><i class="dot" :style="tabProfile.color ? { background: tabProfile.color } : undefined" />{{ tabProfile.name }} <b v-if="tabProfile.prod" class="prodtag">PROD</b> <small>{{ tabProfile.host }},{{ tabProfile.port }}</small></div>
+      <div v-if="tabProfile" class="pill"><i class="dot" :style="tabProfile.color ? { background: tabProfile.color } : undefined" />{{ tabProfile.name }} <b v-if="tabProfile.prod" class="prodtag">PROD</b> <b v-if="tabProfile.read_only" class="rotag" title="Solo lectura: se rechazan las sentencias que escriben">SOLO LECTURA</b> <small>{{ tabProfile.host }},{{ tabProfile.port }}</small></div>
       <span class="sp" />
       <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? updText : `⬆ Actualizar a ${update.version}` }}</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
@@ -1397,6 +1424,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 .update { margin-right: 8px; padding: 3px 12px; border-radius: 14px; background: var(--accent, #3b82f6); color: #fff; border: 0; cursor: pointer; }
 .update:disabled { opacity: .6; cursor: default; }
 .pill { display: flex; align-items: center; margin-left: 12px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
+.rotag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: var(--accent); color: #fff; font-size: 10px; }
 .prodtag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: #b91c1c; color: #fff; font-size: 10px; }
 .pill small { margin-left: 6px; color: var(--muted); }
 
