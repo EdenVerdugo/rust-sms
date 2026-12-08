@@ -40,11 +40,14 @@ has('CREATE PROCEDURE p AS BEGIN SET NOCOUNT ON; BEGIN TRAN; UPDATE t SET a = 1 
 not('CREATE PROCEDURE p AS BEGIN SET NOCOUNT ON; BEGIN TRAN; UPDATE t SET a = 1 WHERE b = 1; COMMIT; END', 'begin-tran-sin-cierre')
 not('BEGIN TRAN\nUPDATE t SET a = 1 WHERE b = 1', 'begin-tran-sin-cierre') // consulta suelta: la transacción abierta es intencional
 
-// SELECT * (solo en rutinas; no en EXISTS ni COUNT(*))
+// SELECT * (no en EXISTS ni COUNT(*); «TOP n *» suelto es exploración, en una rutina sí)
 has('CREATE VIEW v AS SELECT * FROM t', 'select-star')
 has('CREATE VIEW v AS SELECT t.* FROM t', 'select-star')
 has('CREATE VIEW v AS SELECT TOP 10 * FROM t', 'select-star')
-not('SELECT * FROM t', 'select-star')
+has('SELECT * FROM t', 'select-star')
+has('SELECT a, t.* FROM t', 'select-star')
+not('SELECT TOP 100 * FROM t', 'select-star')
+not('SELECT 2 * 3', 'select-star')
 not('CREATE VIEW v AS SELECT COUNT(*) AS n, 2 * 3 AS m FROM t', 'select-star')
 not('CREATE VIEW v AS SELECT a FROM t WHERE EXISTS (SELECT * FROM u WHERE u.id = t.id)', 'select-star')
 

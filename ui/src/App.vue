@@ -38,7 +38,10 @@ import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { monacoTheme, watchTheme } from './themes'
 import { applyNolint, explain, lint } from './sql/lint'
-import { missingTables } from './sql/intellisense'
+import { hover, missingTables, nameAt, type Catalog } from './sql/intellisense'
+import { loadDefinition, loadTableDdl } from './ddl'
+import { scriptCreateTable } from './scriptgen'
+import { nameParts } from './catalog'
 import { registerBinVarCompletions, registerBinVarHover, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
 import Snippets from './Snippets.vue'
@@ -956,6 +959,8 @@ onMounted(() => {
   registerTabExpand(editor, sqlCtx, () => snippets.value)
   registerInsertHighlight(editor)
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
+  // F2 (como en SSMS con Ir a la definición): abre en una pestaña nueva la definición del objeto bajo el cursor
+  editor.addAction({ id: 'sms.goToDefinition', label: 'Ir a la definición (F2)', keybindings: [monaco.KeyCode.F2], contextMenuGroupId: 'navigation', contextMenuOrder: 1, run: () => void goToDefinition() })
   editor.addCommand(monaco.KeyCode.F5, run)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, showEstimated)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyM, () => { actualPlan.value = !actualPlan.value })
@@ -1105,6 +1110,48 @@ function onKey(e: KeyboardEvent) {
   } else return
   e.preventDefault()
   e.stopPropagation()
+}
+
+// F2: tabla (CREATE reconstruido), vista, procedimiento o función bajo el cursor; resuelve alias, sinónimos y nombres de otra base
+async function goToDefinition() {
+  const t = cur.value, m = editor.getModel(), pos = editor.getPosition()
+  if (!t || !m || !pos || t.lang !== 'sql' || !connected.value) return
+  const text = m.getValue(), off = m.getOffsetAt(pos)
+  const profile = t.server ?? undefined
+  const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+  // ¿qué es esquema.nombre en esa base? 'table' = CREATE reconstruido, 'module' = sys.sql_modules
+  const find = (cat: Catalog, schema: string, name: string) => {
+    const tb = cat.tables.find(x => eq(x.name, name) && (!schema || eq(x.schema, schema)))
+    if (tb) return { schema: tb.schema, name: tb.name, kind: tb.kind === 'View' ? 'module' as const : 'table' as const }
+    const r = cat.routines.find(x => eq(x.name, name) && (!schema || eq(x.schema, schema)))
+    return r ? { schema: r.schema, name: r.name, kind: 'module' as const } : null
+  }
+  try {
+    let db = t.db
+    let found: ReturnType<typeof find> = null
+    const h = db ? hover(text, off, await getCatalog(db, profile)) : null
+    if (h?.kind === 'missing') { flash(`«${h.full}» no existe en la base «${db}»`); return }
+    if (h?.table?.synonym) { // sinónimo: se abre el objeto al que apunta
+      const p = nameParts(h.table.synonym)
+      if (p.length === 3 || p.length === 2) {
+        db = p.length === 3 ? p[0] : db
+        found = find(await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
+      }
+    } else if (h?.table && (h.table.kind === 'Table' || h.table.kind === 'View')) found = find({ tables: [h.table], routines: [], databases: [] }, h.table.schema, h.table.name)
+    else if (h?.routine) found = { schema: h.routine.schema, name: h.routine.name, kind: 'module' }
+    else {
+      const p = nameAt(text, off)
+      if (p && p.length >= 3) { // base.esquema.objeto
+        db = p[p.length - 3]
+        found = find(await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
+      }
+    }
+    if (!found) { flash('F2: pon el cursor sobre una tabla, vista, procedimiento o función que exista'); return }
+    const sql = found.kind === 'table'
+      ? scriptCreateTable(await loadTableDdl(db, found.schema, found.name, profile))
+      : await loadDefinition(db, found.schema, found.name, profile ? `_script::${profile}` : '_script', profile)
+    openTab(sql, db, { server: t.server ?? null, title: found.name })
+  } catch (e) { flash(e instanceof Error ? e.message : String(e)) }
 }
 
 // base elegida, nombre o archivo de una pestaña cambian: se guarda la sesión

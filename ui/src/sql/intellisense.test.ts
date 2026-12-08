@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Prueba de humo del autocompletado y el hover. Ejecutar: npm test (Node con type stripping, sin frameworks).
 import assert from 'node:assert/strict'
-import { aliasFor, complete, missingTables, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
+import { aliasFor, complete, missingTables, nameAt, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
 import { inCommentOrString } from './lexer.ts'
 
 const col = (name: string, type: string, nullable = true, pk = false): Col => ({ name, type, nullable, pk })
@@ -166,4 +166,14 @@ console.log('cte ok')
   assert.deepEqual(m('SELECT * INTO #t FROM dbo.Ventas; SELECT * FROM #t'), [])
   assert.deepEqual(m('WITH c AS (SELECT 1 AS x) SELECT * FROM c'), [])
   assert.deepEqual(m('SELECT * FROM Otra.dbo.Nada'), [])
+}
+
+// nameAt: nombre con puntos bajo el cursor
+{
+  const q = (sql: string) => nameAt(sql.replace('|', ''), sql.indexOf('|'))
+  assert.deepEqual(q('SELECT * FROM dbo.Ven|tas'), ['dbo', 'Ventas'])
+  assert.deepEqual(q('SELECT * FROM d|bo.Ventas'), ['dbo', 'Ventas'])
+  assert.deepEqual(q('SELECT * FROM [Otra].[dbo].[Ve|ntas]'), ['Otra', 'dbo', 'Ventas'])
+  assert.deepEqual(q('EXEC dbo.GetClien|te @Id = 1'), ['dbo', 'GetCliente'])
+  assert.equal(q('SELECT 1 + |2'), null)
 }

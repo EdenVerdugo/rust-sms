@@ -745,6 +745,17 @@ function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: n
   return true
 }
 
+/** Nombre con puntos bajo el cursor (`[base].esquema.objeto`), sin corchetes; null si el cursor no está sobre un identificador. */
+export function nameAt(sql: string, off: number): string[] | null {
+  const toks = lex(sql)
+  let i = toks.findIndex(t => isId(t) && off >= t.s && off <= t.e)
+  if (i < 0) return null
+  while (toks[i - 1]?.t === 'dot' && isId(toks[i - 2])) i -= 2
+  const parts = [unq(toks[i])]
+  while (toks[i + 1]?.t === 'dot' && isId(toks[i + 2])) { i += 2; parts.push(unq(toks[i])) }
+  return parts
+}
+
 /** Nombres de tabla de FROM/JOIN/UPDATE/INSERT INTO que no existen en el catálogo (mismas reglas que el tooltip «No existe»). */
 export function missingTables(sql: string, base: Catalog): { s: number; e: number; full: string }[] {
   if (!base.tables.length) return []

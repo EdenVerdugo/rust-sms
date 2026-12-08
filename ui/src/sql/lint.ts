@@ -13,7 +13,7 @@ export const RULES: Rule[] = [
   { id: 'delete-sin-where', level: 'error', title: 'DELETE sin WHERE', why: 'Borra todas las filas de la tabla. Agrega un WHERE (o un JOIN que filtre); si de verdad quieres vaciarla, silénciala en esa línea.' },
   { id: 'igual-null', level: 'error', title: 'Comparación con NULL usando = o <>', why: '«col = NULL» nunca es verdadero (da UNKNOWN), así que el filtro no devuelve filas. Usa IS NULL o IS NOT NULL.' },
   { id: 'begin-tran-sin-cierre', level: 'error', title: 'BEGIN TRAN sin COMMIT ni ROLLBACK', why: 'Si la rutina termina sin cerrar la transacción, queda abierta y bloquea a otros usuarios. Agrega COMMIT y ROLLBACK (idealmente dentro de TRY/CATCH).' },
-  { id: 'select-star', level: 'warning', title: 'SELECT *', why: 'Trae columnas que quizá no usas y se rompe o cambia si la tabla cambia. Escribe las columnas que necesitas. (Solo se revisa dentro de procedimientos, funciones, vistas y triggers.)' },
+  { id: 'select-star', level: 'warning', title: 'SELECT *', why: 'Trae columnas que quizá no usas y se rompe o cambia si la tabla cambia. Escribe las columnas que necesitas. En consultas sueltas no se avisa el SELECT TOP n * (exploración), pero sí dentro de procedimientos, funciones, vistas y triggers.' },
   { id: 'nolock', level: 'warning', title: 'NOLOCK / READ UNCOMMITTED', why: 'Permite lecturas sucias: puede devolver datos no confirmados, filas repetidas o faltantes. Considera READ_COMMITTED_SNAPSHOT o un índice adecuado.' },
   { id: 'insert-sin-columnas', level: 'warning', title: 'INSERT sin lista de columnas', why: 'Depende del orden de las columnas de la tabla: si alguien agrega o reordena una, el INSERT falla o guarda datos en la columna equivocada. Escribe INSERT INTO tabla (col1, col2…).' },
   { id: 'set-nocount', level: 'warning', title: 'Procedimiento sin SET NOCOUNT ON', why: 'Cada sentencia envía al cliente el mensaje «n filas afectadas»; con SET NOCOUNT ON al inicio se evita ese tráfico y ciertos errores en aplicaciones.' },
@@ -116,7 +116,7 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
       // lista del SELECT: tras SELECT/DISTINCT/ALL, TOP n, coma o «alias.»; no COUNT(*), no a * b, no EXISTS (SELECT *)
       const top = p?.t === 'num' && W(t[i - 2], 'TOP')
       const topPar = p?.t === 'rp' && (() => { let d = 0; for (let k = i - 1; k >= 0; k--) { if (t[k].t === 'rp') d++; else if (t[k].t === 'lp' && --d === 0) return W(t[k - 1], 'TOP') } return false })()
-      if (routine && (W(p, 'SELECT', 'DISTINCT', 'ALL') || top || topPar || p?.t === 'comma' || p?.t === 'dot')) {
+      if ((routine || !(top || topPar)) && (W(p, 'SELECT', 'DISTINCT', 'ALL') || top || topPar || p?.t === 'comma' || p?.t === 'dot')) { // consulta suelta: «TOP n *» es exploración y no se avisa
         let d = 0, exists = false
         for (let k = i - 1; k >= 0; k--) { // ¿el paréntesis que lo envuelve es de un EXISTS?
           if (t[k].t === 'rp') d++
