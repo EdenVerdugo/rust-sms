@@ -1447,11 +1447,11 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 .dot.off { background: var(--muted); }
 
 .top { display: flex; align-items: center; gap: 10px; height: 42px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
-.logo { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 700; font-size: 10px; }
-.update { margin-right: 8px; padding: 3px 12px; border-radius: 14px; background: var(--accent, #3b82f6); color: #fff; border: 0; cursor: pointer; }
+.logo { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 10px; }
+.update { margin-right: 8px; padding: 3px 12px; border-radius: 14px; background: var(--accent, #3b82f6); color: var(--on-accent); border: 0; cursor: pointer; }
 .update:disabled { opacity: .6; cursor: default; }
 .pill { display: flex; align-items: center; margin-left: 12px; padding: 3px 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
-.rotag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: var(--accent); color: #fff; font-size: 10px; }
+.rotag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: var(--accent); color: var(--on-accent); font-size: 10px; }
 .prodtag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: #b91c1c; color: #fff; font-size: 10px; }
 .pill small { margin-left: 6px; color: var(--muted); }
 
@@ -1513,9 +1513,9 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .msg { flex: 1; margin: 0; padding: 16px; overflow: auto; color: var(--muted); font: 13px Consolas, monospace; white-space: pre-wrap; }
 .msg.bad { color: var(--danger); }
 
-.status { display: flex; align-items: center; gap: 18px; height: 24px; padding: 0 12px; background: var(--accent); color: #fff; font-size: 12px; }
+.status { display: flex; align-items: center; gap: 18px; height: 24px; padding: 0 12px; background: var(--accent); color: var(--on-accent); font-size: 12px; }
 .status .bad { font-weight: 600; }
 .status .tran { padding: 0 8px; border-radius: 3px; background: var(--warn-fg); color: #000; font-weight: 600; }
-.status .dot { background: #fff; }
-.status .dot.off { background: #ffffff80; }
+.status .dot { background: var(--on-accent); }
+.status .dot.off { background: color-mix(in srgb, var(--on-accent) 50%, transparent); }
 </style>

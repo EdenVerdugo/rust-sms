@@ -10,6 +10,7 @@
   --danger: #f2786b;
   --ok: #4cc38a;
   --hover: #2b3038;
+  --on-accent: #fff;
   --border-hi: #4a515c; --accent-hover: #6aa0ff; --overlay: #0009;
   --err-bg: #3a1f1f; --ok-bg: #14352a; --warn-bg: #3b3220; --chg-bg: #5c4a14; --hot-bg: #6b2b2b;
   --ok-fg: #7ee2a8; --bad-fg: #f87171; --del-fg: #f4a1a1; --warn-fg: #e2b340;
@@ -28,7 +29,7 @@ input:focus, select:focus { border-color: var(--accent); }
 button { cursor: pointer; }
 button:hover:not(:disabled) { background: var(--hover); border-color: var(--border-hi); }
 button:disabled { opacity: 0.45; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 button.danger { color: var(--danger); }
 button.ghost { background: transparent; border-color: transparent; }

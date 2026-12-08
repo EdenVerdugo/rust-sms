@@ -19,6 +19,7 @@ const onRows = (e: Event) => (settings.maxRows = clamp((e.target as HTMLInputEle
 const onFont = (e: Event) => (settings.fontSize = clamp((e.target as HTMLInputElement).value, 10, 28, 14))
 
 const showLint = ref(false)
+const themeGroups = ['Oscuros', 'Claros'].map((label, i) => ({ label, ids: Object.keys(THEMES).filter(id => !!THEMES[id].light === (i === 1)) }))
 
 // registro de la app para abrir archivos .sql (solo Windows)
 const registered = ref(false)
@@ -87,7 +88,9 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         <label>
           Tema
           <select v-model="settings.theme">
-            <option v-for="(t, id) in THEMES" :key="id" :value="id">{{ t.label }}</option>
+            <optgroup v-for="g in themeGroups" :key="g.label" :label="g.label">
+              <option v-for="id in g.ids" :key="id" :value="id">{{ THEMES[id].label }}</option>
+            </optgroup>
           </select>
         </label>
       </section>

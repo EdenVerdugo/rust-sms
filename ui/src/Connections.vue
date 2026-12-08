@@ -185,7 +185,7 @@ onMounted(() => refresh())
 aside { width: 280px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
 .brand { display: flex; gap: 10px; align-items: center; padding: 16px; }
 .brand small { display: block; color: var(--muted); }
-.logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 700; font-size: 11px; }
+.logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 11px; }
 .list { flex: 1; overflow: auto; padding: 0 8px; }
 .item { position: relative; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
 .item:hover { background: var(--hover); }
