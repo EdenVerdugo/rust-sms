@@ -12,8 +12,9 @@ async function copy() {
   try { await navigator.clipboard.writeText(props.sql); copied.value = true; setTimeout(() => (copied.value = false), 1500) } catch { /* sin portapapeles */ }
 }
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
-onMounted(() => window.addEventListener('keydown', esc))
-onUnmounted(() => window.removeEventListener('keydown', esc))
+// el Esc se escucha en captura: con el foco en un editor Monaco, él se lo queda
+onMounted(() => window.addEventListener('keydown', esc, true))
+onUnmounted(() => window.removeEventListener('keydown', esc, true))
 </script>
 
 <template>

@@ -56,7 +56,65 @@ try {
   const formatted = await text()
   check('Shift+Alt+F formatea', formatted.split(NL)[0].trim() === 'SELECT' && formatted.includes('FROM'), JSON.stringify(formatted.slice(0, 60)))
 
-  // 5. temas: cambiar el tema cambia la variable --bg
+  // 5. objetos reales: ventana de definición (Alt+F12), «dónde se usa» (Shift+F12), F2, columna inexistente y corrección con Ctrl+.
+  await setText('SELECT TOP 1 name, schema_id FROM sys.tables ORDER BY name')
+  await c.key('F5', 'F5', 116)
+  await c.waitFor(`document.querySelector('.grid') && document.querySelector('.grid').innerText.includes('schema_id')`, 15000)
+  const cells = (await c.ev(`document.querySelector('.grid').innerText`)).split(NL).map(x => x.trim()).filter(Boolean)
+  const table = cells[cells.lastIndexOf('⇅') + 2] // tras la cabecera: número de fila y luego el nombre
+  check('hay una tabla de usuario para probar', !!table && table !== '1', JSON.stringify(cells.slice(0, 8)))
+  if (table) {
+    const markers = () => c.ev(`window.__sms.markers().map(m => m.rule)`)
+    const modalText = async sel => (await c.ev(`document.querySelector(${JSON.stringify(sel)})?.innerText ?? ''`)).replace(/\u00a0/g, ' ') // Monaco usa espacios no separables
+
+    await setText(`SELECT * FROM ${table}`)
+    await focusEditor()
+    await c.key('End', 'End', 35)
+    await c.key('F12', 'F12', 123, 1) // Alt+F12
+    await c.waitFor(`document.querySelector('[aria-label="Definición"]')`, 15000)
+    await sleep(1200)
+    check('Alt+F12 muestra el CREATE TABLE en una ventana', (await modalText('[aria-label="Definición"]')).includes('CREATE TABLE'))
+    await c.key('Escape', 'Escape', 27)
+    await sleep(300)
+    check('Esc cierra la ventana de definición', (await c.ev(`!!document.querySelector('[aria-label="Definición"]')`)) === false)
+
+    await focusEditor()
+    await c.key('F12', 'F12', 123, 8) // Shift+F12
+    await c.waitFor(`document.querySelector('[aria-label="Dónde se usa"]')`, 15000)
+    await c.waitFor(`/Lo usan \\(\\d+\\)/.test(document.querySelector('[aria-label="Dónde se usa"]').innerText) && !document.querySelector('[aria-label="Dónde se usa"]').innerText.includes('Buscando')`, 15000)
+    const refs = await modalText('[aria-label="Dónde se usa"]')
+    check('Shift+F12 lista dónde se usa sin error de SQL', /Lo usan \(\d+\)/.test(refs) && /Usa \(\d+\)/.test(refs) && !/Msg \d+|Incorrect syntax|Invalid/i.test(refs), refs.slice(0, 160))
+    await c.key('Escape', 'Escape', 27)
+    await sleep(300)
+
+    const tabsBefore = await c.ev(`document.querySelectorAll('.tabs .tab').length`)
+    await focusEditor()
+    await c.key('F2', 'F2', 113)
+    await c.waitFor(`document.querySelectorAll('.tabs .tab').length === ${tabsBefore + 1}`, 15000)
+    await sleep(500)
+    check('F2 abre el CREATE TABLE en una pestaña nueva', (await text()).includes('CREATE TABLE'))
+
+    await c.ev(`document.querySelector('.plus').click()`)
+    await sleep(600)
+    await setText(`SELECT t.ColumnaQueNoExiste FROM ${table} t`)
+    let found = false
+    for (let k = 0; k < 20 && !found; k++) { await sleep(500); found = (await markers()).includes('columna-inexistente') }
+    check('el linter subraya una columna que no existe (con el catálogo)', found)
+
+    await setText(`SELECT 1 FROM ${table} WHERE 1 = NULL`)
+    await sleep(1200)
+    await focusEditor()
+    await c.key('End', 'End', 35)
+    await c.key('ArrowLeft', 'ArrowLeft', 37)
+    await c.key('.', 'Period', 190, 2) // Ctrl+.
+    await sleep(900)
+    await c.key('Enter', 'Enter', 13)
+    await sleep(600)
+    const fixed = await text()
+    check('Ctrl+. corrige «= NULL» por «IS NULL»', fixed.includes('IS NULL') && !fixed.includes('= NULL'), JSON.stringify(fixed))
+  }
+
+  // 6. temas: cambiar el tema cambia la variable --bg
   const bg = () => c.ev(`getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()`)
   const before = await bg()
   await c.ev(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Opciones')).click()`)

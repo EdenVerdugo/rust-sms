@@ -1198,7 +1198,9 @@ async function objectAtCursor(): Promise<Found | null> {
   try {
     let db = t.db
     let found: Found | null = null
-    const h = db ? hover(text, off, await getCatalog(db, profile)) : null
+    // el cursor suele quedar justo al final del nombre recién escrito: si ahí no hay nada se prueba con el carácter anterior
+    const cat0 = db ? await getCatalog(db, profile) : null
+    const h = cat0 ? hover(text, off, cat0) ?? (off > 0 ? hover(text, off - 1, cat0) : null) : null
     if (h?.kind === 'missing') { flash(`«${h.full}» no existe en la base «${db}»`); return null }
     if (h?.table?.synonym) { // sinónimo: se usa el objeto al que apunta
       const p = nameParts(h.table.synonym)

@@ -18,7 +18,7 @@ const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const lit = (s: string) => s.replace(/'/g, "''")
 
 onMounted(async () => {
-  window.addEventListener('keydown', esc)
+  window.addEventListener('keydown', esc, true) // captura: ver DefinitionPeek.vue
   const d = q(props.db)
   const full = lit(`${q(props.db)}.${q(props.schema)}.${q(props.name)}`)
   // la búsqueda por texto necesita un nombre con cuerpo: con 1–3 letras solo daría coincidencias falsas
@@ -47,7 +47,7 @@ ORDER BY 4, 2, 3;`
   } catch (e) { err.value = String(e) } finally { busy.value = false }
 })
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
-onUnmounted(() => window.removeEventListener('keydown', esc))
+onUnmounted(() => window.removeEventListener('keydown', esc, true))
 
 const rows = computed(() => (tab.value === 'by' ? usedBy.value : uses.value))
 const label = (t: string) => t.replace(/^SQL_/, '').replace(/_/g, ' ').toLowerCase()

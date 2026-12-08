@@ -77,8 +77,9 @@ function remove() {
 
 const preview = (sql: string) => sql.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
-onMounted(() => { window.addEventListener('keydown', esc); if (props.seed) nameInput.value?.focus() })
-onUnmounted(() => { window.removeEventListener('keydown', esc); clearTimeout(okTimer) })
+// el Esc se escucha en captura: con el foco en el editor Monaco del SQL, él se lo queda
+onMounted(() => { window.addEventListener('keydown', esc, true); if (props.seed) nameInput.value?.focus() })
+onUnmounted(() => { window.removeEventListener('keydown', esc, true); clearTimeout(okTimer) })
 </script>
 
 <template>
