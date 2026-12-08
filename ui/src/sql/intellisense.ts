@@ -721,10 +721,28 @@ export function complete(sql: string, cursor: number, base: Catalog, opts: { qui
 
 export interface Hover {
   s: number; e: number // rango del token bajo el cursor
-  kind: 'table' | 'column' | 'routine' | 'param' | 'variable'
+  kind: 'table' | 'column' | 'routine' | 'param' | 'variable' | 'missing'
   name: string // texto del token sin corchetes
   qualifier?: string // "alias" de "alias.columna", tal como está escrito
+  full?: string // 'missing': nombre de la tabla como está escrito (esquema.tabla)
   table?: Table; col?: Col; routine?: Routine; param?: Param
+}
+
+/** ¿`name` es un alias declarado en un FROM/JOIN del statement? (UPDATE alias SET ... FROM tabla alias) */
+function usedAsAlias(stmt: Tok[], name: string) {
+  return stmt.some((t, i) => kw(t, 'FROM', 'JOIN') && (() => { const r = readTableRef(stmt, i + 1); return !!r?.alias && eq(r.alias, name) })())
+}
+
+/** ¿el nombre tras FROM/JOIN/UPDATE (o INSERT INTO) debería ser una tabla de esta base? Excluye bases ajenas, #temporales, @variables, funciones de tabla (el UPDATE de un alias se descarta en quien llama) y TRIM(x FROM y). */
+function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: number }) {
+  if (nm.parts.length > 2 || /^[#@]/.test(nm.parts[nm.parts.length - 1]) || (stmt[nm.next]?.t === 'lp' && !kw(stmt[i], 'INTO'))) return false
+  if (kw(stmt[i], 'INTO') && !kw(stmt[i - 1], 'INSERT')) return false // SELECT ... INTO crea la tabla
+  let depth = 0
+  for (let k = i - 1; k >= 0; k--) { // paréntesis que envuelve al FROM: TRIM(... FROM ...)
+    if (stmt[k].t === 'rp') depth++
+    else if (stmt[k].t === 'lp' && depth-- === 0) return !kw(stmt[k - 1], 'TRIM')
+  }
+  return true
 }
 
 export function hover(sql: string, off: number, base: Catalog): Hover | null {
@@ -785,6 +803,8 @@ export function hover(sql: string, off: number, base: Catalog): Hover | null {
       if (!r) break
       const table = findTable(cat, r.name.parts)
       if (table && (same(stmt[r.name.at[r.name.at.length - 1]]) || (r.aliasIdx >= 0 && same(stmt[r.aliasIdx])))) return { ...range(h), kind: 'table', name, table }
+      // tabla que no está en el catálogo: se avisa (si el catálogo cargó, el nombre es de esta base y no es una función ni un TRIM(x FROM y))
+      if (!table && cat.tables.length && same(stmt[r.name.at[r.name.at.length - 1]]) && missingCandidate(stmt, i, r.name) && !usedAsAlias(stmt, name)) return { ...range(h), kind: 'missing', name, full: r.name.parts.join('.') }
       if (kw(stmt[i], 'FROM') && stmt[r.next]?.t === 'comma') { j = r.next + 1; continue }
       break
     }

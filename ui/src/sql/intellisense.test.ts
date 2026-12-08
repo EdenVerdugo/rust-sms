@@ -141,3 +141,18 @@ assert.equal(hover(cte, cte.indexOf('a.Nombre') + 3, cat)?.table?.name, 'a')
 assert.equal(hover(cte, cte.indexOf('q.X') + 2, cat)?.col?.type, 'int') // CTE sobre otro CTE, con lista de columnas
 assert.equal(hover(cte, cte.indexOf('RowNum') + 2, cat)?.col?.name, 'RowNum')
 console.log('cte ok')
+
+// hover: tabla que no existe en el catálogo
+{
+  const h = (sql: string, word: string) => hover(sql, sql.indexOf(word) + 1, cat)
+  assert.equal(h('SELECT * FROM dbo.NoExiste n', 'NoExiste')?.kind, 'missing')
+  assert.equal(h('SELECT * FROM dbo.NoExiste n', 'NoExiste')?.full, 'dbo.NoExiste')
+  assert.equal(h('SELECT * FROM dbo.Ventas v JOIN dbo.Fantasma f ON f.Id = v.Id', 'Fantasma')?.kind, 'missing')
+  assert.equal(h('SELECT * FROM dbo.Ventas', 'Ventas')?.kind, 'table')
+  assert.equal(h('SELECT * FROM Otra.dbo.Nada', 'Nada'), null) // otra base: no se sabe
+  assert.equal(h('SELECT * INTO nueva FROM dbo.Ventas', 'nueva'), null) // SELECT INTO la crea
+  assert.equal(h("SELECT TRIM('x' FROM Nombre) FROM dbo.Ventas", 'Nombre'), null)
+  assert.equal(h('SELECT * FROM #t', '#t'), null)
+  assert.equal(h('UPDATE v SET v.Total = 1 FROM dbo.Ventas v', 'v SET'), null) // alias de UPDATE
+  assert.equal(h('INSERT INTO dbo.Fantasma (A) SELECT 1', 'Fantasma')?.kind, 'missing') // con lista de columnas
+}

@@ -262,7 +262,7 @@ export function registerSqlProviders(ctx: SqlContext) {
         const h = hover(sql, off, await catalogFor(db, sql))
         if (!h) return null
         const a = model.getPositionAt(h.s), b = model.getPositionAt(h.e)
-        return { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), contents: [{ value: markdown(h) }] }
+        return { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), contents: [{ value: markdown(h, db) }] }
       } catch {
         return null
       }
@@ -285,9 +285,11 @@ const TABLE_KIND: Record<Table['kind'], [string, string]> = {
   Derived: ['🧩', 'CTE / subconsulta'],
 }
 
-function markdown(h: Hover): string {
+function markdown(h: Hover, db = ''): string {
   const head = (icon: string, title: string, label: string) => `${icon} **${cell(title)}** \`${label}\`\n\n---\n\n`
   const more = (n: number) => (n > MAX_ROWS ? `\n\n… y ${n - MAX_ROWS} más` : '')
+
+  if (h.kind === 'missing') return `${head('⚠️', h.full ?? h.name, 'No existe')}No hay ninguna tabla, vista ni sinónimo con ese nombre en la base «${cell(db)}» del servidor.`
 
   if (h.kind === 'variable') return `${head('🔤', h.name, 'Variable')}\`${h.col?.type ?? ''}\``
 
