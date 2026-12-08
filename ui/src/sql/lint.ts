@@ -37,10 +37,40 @@ export const RULES: Rule[] = [
 ]
 const rule = Object.fromEntries(RULES.map(r => [r.id, r]))
 
+// Nivel propio por regla (p. ej. el equipo sube `select-star` a error): sustituye al de fábrica en todos los diagnósticos.
+// ponytail: estado de módulo (como las variables de snippets); pasarlo por parámetro si hubiera varias configuraciones a la vez.
+let levelOverrides: Partial<Record<string, Level>> = {}
+export const setLintLevels = (m: Partial<Record<string, Level>>) => { levelOverrides = m }
+/** Nivel efectivo de una regla: el propio si lo hay, si no el de fábrica. */
+export const levelOf = (id: string): Level => levelOverrides[id] ?? rule[id].level
+
+// ---------- configuración compartida (archivo .json que el equipo reparte) ----------
+export interface LintConfig { lint: boolean; off: string[]; levels: Record<string, Level> }
+const LEVELS: Level[] = ['error', 'warning', 'info']
+
+export const exportLintConfig = (c: LintConfig) => JSON.stringify({ v: 1, lint: c.lint, off: c.off, levels: c.levels }, null, 2)
+
+/** Lee un archivo de configuración. Se ignora lo desconocido (reglas que esta versión no tiene, niveles inválidos) y se cuenta en `ignored`. null = no es una configuración del linter. */
+export function parseLintConfig(raw: string): (LintConfig & { ignored: number }) | null {
+  let v: { v?: unknown; lint?: unknown; off?: unknown; levels?: unknown } | null
+  try { v = JSON.parse(raw) } catch { return null }
+  if (!v || typeof v !== 'object' || v.v !== 1 || (v.off === undefined && v.levels === undefined && v.lint === undefined)) return null
+  let ignored = 0
+  const off = Array.isArray(v.off) ? [...new Set(v.off.filter((x): x is string => typeof x === 'string'))].filter(id => rule[id] || (ignored++, false)) : []
+  const levels: Record<string, Level> = {}
+  if (v.levels && typeof v.levels === 'object') {
+    for (const [id, lv] of Object.entries(v.levels as Record<string, unknown>)) {
+      if (!rule[id] || !LEVELS.includes(lv as Level)) { ignored++; continue }
+      if (lv !== rule[id].level) levels[id] = lv as Level // solo lo que difiere del de fábrica
+    }
+  }
+  return { lint: v.lint !== false, off, levels, ignored }
+}
+
 /** Convierte hallazgos que dependen del catálogo en diagnósticos (nivel, tooltip y arreglo), respetando reglas desactivadas y `-- nolint`. */
 export function issueDiags(sql: string, issues: { rule: string; s: number; e: number; detail: string; fix?: { title: string; text: string } }[], disabled: readonly string[] = []): Diag[] {
   const ds: Diag[] = issues.filter(x => rule[x.rule] && !disabled.includes(x.rule)).map(x => ({
-    rule: x.rule, level: rule[x.rule].level, s: x.s, e: x.e, message: explain(x.rule, x.detail),
+    rule: x.rule, level: levelOf(x.rule), s: x.s, e: x.e, message: explain(x.rule, x.detail),
     ...(x.fix ? { fixes: [{ title: x.fix.title, edits: [{ s: x.s, e: x.e, text: x.fix.text }] }] } : {}),
   }))
   return applyNolint(sql, ds)
@@ -116,8 +146,7 @@ export function lint(sql: string, disabled: readonly string[] = []): Diag[] {
   const off = new Set(disabled)
   const add = (id: string, s: number, e: number, fixes?: Fix[]) => {
     if (off.has(id)) return
-    const r = rule[id]
-    out.push({ rule: id, level: r.level, s, e, message: explain(id), ...(fixes?.length ? { fixes } : {}) })
+    out.push({ rule: id, level: levelOf(id), s, e, message: explain(id), ...(fixes?.length ? { fixes } : {}) })
   }
   const fix = (title: string, ...edits: Fix['edits']): Fix[] => [{ title, edits }]
 

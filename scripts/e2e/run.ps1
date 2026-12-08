@@ -3,6 +3,7 @@
 #   powershell -File scripts\e2e\run.ps1                       # smoke.mjs: conexión, F5, linter, formateador, F2/Alt+F12/Shift+F12, temas
 #   powershell -File scripts\e2e\run.ps1 -Script readonly.mjs  # solo lectura y confirmación del linter en producción (marca el perfil así mientras dura)
 #   powershell -File scripts\e2e\run.ps1 -Script snippets.mjs  # atajos de snippets (siembra snippets.json y lo restaura al terminar)
+#   powershell -File scripts\e2e\run.ps1 -Script lintconfig.mjs  # configuración del linter: nivel por regla, reglas desactivadas, restablecer
 # Parámetros: -Exe (por defecto target\release\sms-app.exe), -Profile (por defecto Local).
 # Requisitos: sms-app.exe cerrado (la app es de instancia única), SQL Server local alcanzable por el perfil «Local» con contraseña guardada.
 param(

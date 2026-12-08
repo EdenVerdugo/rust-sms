@@ -8,6 +8,8 @@ const defaults = {
   lint: true,
   /** Reglas desactivadas (ids). Se reemplaza el arreglo entero al cambiarlo: los valores por defecto no se comparten. */
   lintOff: [] as string[],
+  /** Nivel propio por regla (solo las que difieren del de fábrica); también se reemplaza entero al cambiarlo. */
+  lintLevels: {} as Record<string, 'error' | 'warning' | 'info'>,
   /** Tema de color (ver themes.ts). */
   theme: 'dark',
   /** Tamaño de fuente del editor SQL. */
@@ -26,6 +28,7 @@ function load() {
     if (saved.confirmMode === 'unfiltered') saved.confirmOnlyUnfiltered = true
     delete saved.confirmMode
     if (!Array.isArray(saved.lintOff)) delete saved.lintOff
+    if (!saved.lintLevels || typeof saved.lintLevels !== 'object' || Array.isArray(saved.lintLevels)) delete saved.lintLevels
     return { ...defaults, ...saved }
   } catch {
     return { ...defaults } // sin almacenamiento o JSON dañado

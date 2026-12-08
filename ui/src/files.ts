@@ -29,7 +29,7 @@ export async function pickFiles(): Promise<string[]> {
   const r = await open({ multiple: true, filters: FILTERS })
   return r === null ? [] : Array.isArray(r) ? r : [r]
 }
-const JSON_FILTER = [{ name: 'Snippets (JSON)', extensions: ['json'] }]
+const JSON_FILTER = [{ name: 'JSON', extensions: ['json'] }]
 export const pickJsonOpen = async () => { const r = await open({ filters: JSON_FILTER }); return Array.isArray(r) ? r[0] ?? null : r }
 export const pickJsonSave = (defaultPath: string) => save({ defaultPath, filters: JSON_FILTER })
 export const pickSavePath = (defaultPath: string) => save({ defaultPath, filters: FILTERS })

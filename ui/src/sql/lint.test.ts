@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas del linter de T-SQL. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { catalogDiags, lint, nolintEdit, RULES } from './lint.ts'
+import { catalogDiags, exportLintConfig, levelOf, lint, nolintEdit, parseLintConfig, RULES, setLintLevels } from './lint.ts'
 
 const ids = (sql: string, off: string[] = []) => lint(sql, off).map(d => d.rule)
 const has = (sql: string, id: string) => assert.ok(ids(sql).includes(id), `debería avisar ${id}: ${sql}`)
@@ -166,5 +166,30 @@ has('SELECT 1 FROM t WHERE ISNULL(a, 0) = 0', 'funcion-en-columna')
   assert.deepEqual(catalogDiags(sql, cat, 'Base', ['tabla-inexistente']).map(d => d.rule), ['columna-inexistente'])
   assert.deepEqual(catalogDiags(sql + ' -- nolint', cat, 'Base'), [])
   assert.ok(catalogDiags("SELECT 1 FROM dbo.T WHERE Nombre = 5", cat, 'Base').some(d => d.rule === 'conversion-implicita' && d.level === 'warning'))
+}
+// nivel propio por regla y configuración compartida
+{
+  const sql = 'CREATE VIEW v AS SELECT * FROM t'
+  assert.equal(lint(sql).find(d => d.rule === 'select-star')!.level, 'warning')
+  setLintLevels({ 'select-star': 'error', nolock: 'info' })
+  assert.equal(lint(sql).find(d => d.rule === 'select-star')!.level, 'error') // sube a error
+  assert.equal(lint('SELECT a FROM t WITH (NOLOCK)').find(d => d.rule === 'nolock')!.level, 'info') // baja a sugerencia
+  assert.equal(levelOf('delete-sin-where'), 'error') // sin override: el de fábrica
+  const cat = { tables: [{ schema: 'dbo', name: 'T', kind: 'Table' as const, cols: [{ name: 'Id', type: 'int', nullable: true, pk: false }] }], routines: [], databases: [] }
+  setLintLevels({ 'columna-inexistente': 'warning' })
+  assert.equal(catalogDiags('SELECT t.Nope FROM dbo.T t', cat, 'B')[0].level, 'warning') // también las reglas con catálogo
+  setLintLevels({})
+  assert.equal(lint(sql).find(d => d.rule === 'select-star')!.level, 'warning')
+
+  // ida y vuelta del archivo de configuración
+  const cfg = { lint: true, off: ['nolock', 'cursor'], levels: { 'select-star': 'error' as const } }
+  assert.deepEqual(parseLintConfig(exportLintConfig(cfg)), { ...cfg, ignored: 0 })
+  // lo desconocido o inválido se ignora y se cuenta; lo que coincide con el nivel de fábrica no se guarda
+  const raw = JSON.stringify({ v: 1, lint: false, off: ['nolock', 'regla-que-no-existe', 7], levels: { 'select-star': 'bogus', 'delete-sin-where': 'error', 'union-all': 'warning', fantasma: 'error' } })
+  assert.deepEqual(parseLintConfig(raw), { lint: false, off: ['nolock'], levels: { 'union-all': 'warning' }, ignored: 3 })
+  assert.equal(parseLintConfig('basura'), null)
+  assert.equal(parseLintConfig('{"v":2,"off":[]}'), null)
+  assert.equal(parseLintConfig('{"v":1}'), null) // sin nada de configuración: no es de este tipo
+  assert.deepEqual(parseLintConfig('{"v":1,"off":[]}'), { lint: true, off: [], levels: {}, ignored: 0 })
 }
 console.log('lint: ok')

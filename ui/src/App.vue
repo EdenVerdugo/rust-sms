@@ -37,7 +37,7 @@ import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './rec
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { monacoTheme, watchTheme } from './themes'
-import { catalogDiags, lint } from './sql/lint'
+import { catalogDiags, lint, setLintLevels } from './sql/lint'
 import { readOnlyGuard } from './readonly'
 import { hover, nameAt, type Catalog } from './sql/intellisense'
 import { loadDefinition, loadTableDdl } from './ddl'
@@ -999,7 +999,8 @@ onMounted(() => {
   }
   editor.onDidChangeModelContent(() => { clearTimeout(lintTimer); lintTimer = window.setTimeout(() => void runLint(), 400) })
   editor.onDidChangeModel(() => void runLint())
-  watch(() => [settings.lint, settings.lintOff, cur.value?.db, cur.value?.server], () => void runLint())
+  watch(() => settings.lintLevels, v => setLintLevels(v), { immediate: true }) // niveles propios: antes de recalcular los subrayados
+  watch(() => [settings.lint, settings.lintOff, settings.lintLevels, cur.value?.db, cur.value?.server], () => void runLint())
   void runLint()
   // gancho para las pruebas E2E (scripts/e2e): lee los subrayados del linter de la pestaña activa sin tener que pasar el cursor sobre cada uno
   ;(window as unknown as { __sms: unknown }).__sms = {
