@@ -987,6 +987,10 @@ onMounted(() => {
   editor.onDidChangeModel(() => void runLint())
   watch(() => [settings.lint, settings.lintOff, cur.value?.db, cur.value?.server], () => void runLint())
   void runLint()
+  // gancho para las pruebas E2E (scripts/e2e): lee los subrayados del linter de la pestaña activa sin tener que pasar el cursor sobre cada uno
+  ;(window as unknown as { __sms: unknown }).__sms = {
+    markers: () => monaco.editor.getModelMarkers({ resource: editor.getModel()?.uri }).filter(m => m.source === 'lint').map(m => ({ rule: m.code, severity: m.severity, line: m.startLineNumber, col: m.startColumn, message: m.message.split('\n').slice(0, 2).join(' | ') })),
+  }
   const sqlCtx = { database: () => cur.value?.db ?? '', databases: () => dbs.value, catalog: (db: string) => getCatalog(db, cur.value?.server ?? undefined) }
   // sin liberar los proveedores, cada remontaje (HMR) los duplica y el tooltip sale repetido
   providers = [
