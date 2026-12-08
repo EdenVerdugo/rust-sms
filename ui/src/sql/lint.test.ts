@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas del linter de T-SQL. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { lint, nolintEdit, RULES } from './lint.ts'
+import { catalogDiags, lint, nolintEdit, RULES } from './lint.ts'
 
 const ids = (sql: string, off: string[] = []) => lint(sql, off).map(d => d.rule)
 const has = (sql: string, id: string) => assert.ok(ids(sql).includes(id), `debería avisar ${id}: ${sql}`)
@@ -152,5 +152,19 @@ has('SELECT 1 FROM t WHERE ISNULL(a, 0) = 0', 'funcion-en-columna')
   assert.equal(ap('SELECT 1\nDELETE FROM t\nSELECT 2', 12, 'delete-sin-where'), 'SELECT 1\nDELETE FROM t -- nolint: delete-sin-where\nSELECT 2')
   assert.equal(ap('DELETE FROM t -- nolint: nolock\r\nSELECT 2', 3, 'delete-sin-where'), 'DELETE FROM t -- nolint: nolock, delete-sin-where\r\nSELECT 2')
   assert.equal(ap('DELETE FROM t -- nolint', 3, 'delete-sin-where'), null)
+}
+// reglas con catálogo: nivel, tooltip, arreglo, nolint y desactivar
+{
+  const col = (name: string, type: string) => ({ name, type, nullable: true, pk: false })
+  const cat = { tables: [{ schema: 'dbo', name: 'T', kind: 'Table' as const, cols: [col('Id', 'int'), col('Nombre', 'varchar(50)')] }], routines: [], databases: [] }
+  const sql = 'SELECT t.Nmbre FROM dbo.T t JOIN dbo.Fantasma f ON f.Id = t.Id'
+  const ds = catalogDiags(sql, cat, 'Base')
+  assert.deepEqual(ds.map(d => `${d.rule}:${d.level}`).sort(), ['columna-inexistente:error', 'tabla-inexistente:error'])
+  const col1 = ds.find(d => d.rule === 'columna-inexistente')!
+  assert.ok(col1.message.includes('¿Quisiste decir «Nombre»?') && col1.message.includes('-- nolint: columna-inexistente'))
+  assert.deepEqual(col1.fixes?.[0].edits, [{ s: col1.s, e: col1.e, text: 'Nombre' }])
+  assert.deepEqual(catalogDiags(sql, cat, 'Base', ['tabla-inexistente']).map(d => d.rule), ['columna-inexistente'])
+  assert.deepEqual(catalogDiags(sql + ' -- nolint', cat, 'Base'), [])
+  assert.ok(catalogDiags("SELECT 1 FROM dbo.T WHERE Nombre = 5", cat, 'Base').some(d => d.rule === 'conversion-implicita' && d.level === 'warning'))
 }
 console.log('lint: ok')

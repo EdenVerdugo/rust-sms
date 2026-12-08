@@ -120,7 +120,8 @@ function lastIdx<T>(a: T[], f: (x: T) => boolean) {
 
 // ---------- límites del statement ----------
 
-function bounds(toks: Tok[], cursor: number) {
+/** Posiciones (offsets) donde empieza cada sentencia del script. */
+function cutsOf(toks: Tok[]) {
   const cuts = [0]
   let depth = 0, saw = false
   for (const t of toks) {
@@ -131,7 +132,11 @@ function bounds(toks: Tok[], cursor: number) {
     else if (depth === 0 && saw && t.t === 'word' && STMT_START.has(t.u)) cuts.push(t.s)
     saw = true
   }
-  const sorted = [...new Set(cuts)].sort((a, b) => a - b)
+  return [...new Set(cuts)].sort((a, b) => a - b)
+}
+
+function bounds(toks: Tok[], cursor: number) {
+  const sorted = cutsOf(toks)
   const start = [...sorted].reverse().find(c => c <= cursor) ?? 0
   const end = sorted.find(c => c > cursor) ?? Infinity
   return { start, end }
@@ -772,6 +777,213 @@ export function missingTables(sql: string, base: Catalog): { s: number; e: numbe
       }
       if (kw(toks[i], 'FROM') && toks[r.next]?.t === 'comma') { j = r.next + 1; continue }
       break
+    }
+  }
+  return out
+}
+
+
+// ---------- reglas del linter que usan el catálogo ----------
+
+/** Hallazgo de una regla que necesita el catálogo; lint.ts lo convierte en diagnóstico (nivel, texto y arreglo). */
+export interface Issue { rule: string; s: number; e: number; detail: string; fix?: { title: string; text: string } }
+
+const dist = (a: string, b: string) => { // distancia de Levenshtein
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    prev = cur
+  }
+  return prev[b.length]
+}
+/** El nombre más parecido (para «¿quisiste decir…?»), o '' si ninguno se parece lo bastante. */
+const closest = (name: string, options: string[]) => {
+  let best = '', bd = Infinity
+  for (const o of options) { const d = dist(name.toLowerCase(), o.toLowerCase()); if (d < bd) { bd = d; best = o } }
+  return bd <= Math.max(1, Math.floor(name.length / 4)) && bd < name.length ? best : ''
+}
+
+const realTable = (t: Table) => (t.kind === 'Table' || t.kind === 'View') && t.cols.length > 0
+const STRING_TYPE = /^(n?var)?char\b/i
+const NUMERIC_TYPE = /^(tinyint|smallint|int|bigint|decimal|numeric|float|real|money|smallmoney)\b/i
+const EXEC_END = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'EXEC', 'EXECUTE', 'DECLARE', 'SET', 'IF', 'WHILE', 'BEGIN', 'END', 'PRINT', 'RETURN', 'WITH', 'USE', 'ELSE', 'MERGE', 'CREATE', 'ALTER', 'DROP', 'TRUNCATE'])
+
+/**
+ * Hallazgos que necesitan el catálogo de la base:
+ * - columna-inexistente: `alias.columna` que no está en la tabla, y columnas de un INSERT que no existen (con «¿quisiste decir…?»).
+ * - insert-columnas: INSERT cuyo número de columnas no coincide con el de valores o con las del SELECT (también sin lista de columnas).
+ * - exec-parametro: EXEC con un parámetro que el procedimiento no tiene, o con más argumentos que parámetros.
+ * - conversion-implicita: columna de texto comparada con un número o con N'…' (se convierte la columna y se pierde el índice).
+ */
+export function catalogIssues(sql: string, base: Catalog): Issue[] {
+  if (!base.tables.length && !base.routines.length) return []
+  const toks = lex(sql)
+  const loc = collectLocals(toks)
+  const cat = withLocals(base, loc)
+  const out: Issue[] = []
+  const eqTok = (t: Tok | undefined, c: string) => t?.t === 'op' && t.text === c
+
+  // --- por sentencia: columnas con alias y conversiones implícitas ---
+  const cuts = cutsOf(toks)
+  for (let c = 0, idx = 0; c < cuts.length; c++) {
+    const a = cuts[c], b = cuts[c + 1] ?? Infinity
+    while (idx < toks.length && toks[idx].s < a) idx++
+    let end = idx
+    while (end < toks.length && toks[end].s < b) end++
+    const stmt = toks.slice(idx, end)
+    if (!stmt.length) continue
+    let refs: Ref[] | null = null
+    const scope = () => (refs ??= inScope(stmt, cat))
+    const named = (q: string) => scope().filter(r => eq(r.alias ?? r.table.name, q))
+
+    for (let k = 0; k < stmt.length; k++) {
+      // alias.columna
+      if (isId(stmt[k]) && stmt[k + 1]?.t === 'dot' && isId(stmt[k + 2]) && stmt[k - 1]?.t !== 'dot' && stmt[k + 3]?.t !== 'dot' && stmt[k + 3]?.t !== 'lp') {
+        const q = unq(stmt[k]), cn = unq(stmt[k + 2])
+        if (!eq(q, 'INSERTED') && !eq(q, 'DELETED')) {
+          const cands = named(q)
+          // el alias puede repetirse en subconsultas distintas: solo se avisa si ninguna de las tablas candidatas tiene la columna
+          if (cands.length && cands.every(r => realTable(r.table)) && !cands.some(r => r.table.cols.some(x => eq(x.name, cn)))) {
+            const sug = closest(cn, cands.flatMap(r => r.table.cols.map(x => x.name)))
+            const t0 = cands[0].table
+            out.push({ rule: 'columna-inexistente', s: stmt[k + 2].s, e: stmt[k + 2].e, detail: `«${cn}» no existe en ${t0.schema ? t0.schema + '.' : ''}${t0.name}${sug ? `. ¿Quisiste decir «${sug}»?` : ''}`, fix: sug ? { title: `Cambiar a ${sug}`, text: sug } : undefined })
+          }
+        }
+      }
+      // columna <op> literal/variable, o al revés
+      if (stmt[k].t === 'op' && ['=', '<', '>', '!'].includes(stmt[k].text) && !(stmt[k - 1]?.t === 'op' && ['=', '<', '>', '!'].includes(stmt[k - 1].text))) {
+        let m = k
+        while (stmt[m + 1]?.t === 'op' && ['=', '<', '>'].includes(stmt[m + 1].text) && stmt[m + 1].s === stmt[m].e) m++
+        const colAt = (end: number): { cols: Col[]; s: number } | null => { // columna que termina en stmt[end]: «col» o «q.col»
+          if (!isId(stmt[end])) return null
+          const hasQ = stmt[end - 1]?.t === 'dot' && isId(stmt[end - 2]) && stmt[end - 3]?.t !== 'dot'
+          const from = hasQ ? end - 2 : end
+          const cn = unq(stmt[end])
+          const tabs = (hasQ ? named(unq(stmt[end - 2])) : scope()).filter(r => realTable(r.table))
+          const found = tabs.map(r => r.table.cols.find(x => eq(x.name, cn))).filter((x): x is Col => !!x)
+          return found.length && (hasQ || found.length === 1) ? { cols: found, s: stmt[from].s } : null
+        }
+        const lit = (i: number): { kind: 'num' | 'nstr' | 'ntype'; e: number } | null => {
+          let j = i
+          if (eqTok(stmt[j], '-')) j++
+          const x = stmt[j]
+          if (x?.t === 'num') return { kind: 'num', e: x.e }
+          if (x && kw(x, 'N') && stmt[j + 1]?.t === 'str' && stmt[j + 1].s === x.e) return { kind: 'nstr', e: stmt[j + 1].e }
+          if (x?.t === 'var') {
+            const ty = loc.vars.find(v => eq(v.name, x.text))?.type ?? ''
+            if (NUMERIC_TYPE.test(ty)) return { kind: 'num', e: x.e }
+            if (/^n(var)?char\b/i.test(ty)) return { kind: 'nstr', e: x.e }
+          }
+          return null
+        }
+        const check = (col: { cols: Col[]; s: number } | null, l: { kind: string; e: number } | null, s: number, e: number) => {
+          if (!col || !l) return
+          const ty = col.cols[0].type
+          if (l.kind === 'num' && STRING_TYPE.test(ty) || l.kind === 'nstr' && /^(var)?char\b/i.test(ty) && !/^nchar|^nvarchar/i.test(ty)) {
+            const why = l.kind === 'num' ? `la columna (${ty}) se convierte a número` : `la columna (${ty}) se convierte a nvarchar`
+            out.push({ rule: 'conversion-implicita', s, e, detail: `${why}: se pierde el índice y puede fallar con valores no numéricos` })
+          }
+        }
+        const right = lit(m + 1)
+        if (right) check(colAt(k - 1), right, colAt(k - 1)?.s ?? stmt[k].s, right.e)
+        // literal <op> columna
+        const l = stmt[k - 1]
+        if (l && (l.t === 'num' || l.t === 'str' || l.t === 'var')) {
+          const lcol = colAt(m + 1 < stmt.length ? (isId(stmt[m + 1]) && stmt[m + 2]?.t === 'dot' && isId(stmt[m + 3]) ? m + 3 : m + 1) : m + 1)
+          const lk = l.t === 'str' ? (stmt[k - 2] && kw(stmt[k - 2], 'N') && stmt[k - 2].e === l.s ? 'nstr' : null) : l.t === 'num' ? 'num' : lit(k - 1)?.kind ?? null
+          if (lk && lcol) check(lcol, { kind: lk, e: l.e }, l.s, stmt[m + 1].e)
+        }
+      }
+    }
+  }
+
+  // --- INSERT: columnas inexistentes y número de columnas / valores ---
+  for (let i = 0; i < toks.length; i++) {
+    if (!kw(toks[i], 'INSERT') || kw(toks[i - 1], 'ON', 'FOR', 'AFTER', 'OF') || toks[i - 1]?.t === 'comma') continue
+    let j = i + 1
+    if (kw(toks[j], 'INTO')) j++
+    const nm = readName(toks, j)
+    if (!nm || kw(toks[j], 'AS')) continue
+    const table = findTable(cat, nm.parts)
+    let k = nm.next
+    if (kw(toks[k], 'WITH') && toks[k + 1]?.t === 'lp') k = extractParen(toks, k + 1).after
+    let names: Tok[] | null = null
+    if (toks[k]?.t === 'lp' && !kw(toks[k + 1], 'SELECT')) {
+      const e = extractParen(toks, k)
+      names = splitComma(e.inner).map(g => g[g.length - 1]).filter(Boolean)
+      k = e.after
+    }
+    const known = table && realTable(table) ? table : undefined
+    if (names && known) {
+      for (const n of names) {
+        if (!isId(n) || known.cols.some(x => eq(x.name, unq(n)))) continue
+        const sug = closest(unq(n), known.cols.map(x => x.name))
+        out.push({ rule: 'columna-inexistente', s: n.s, e: n.e, detail: `«${unq(n)}» no existe en ${known.schema ? known.schema + '.' : ''}${known.name}${sug ? `. ¿Quisiste decir «${sug}»?` : ''}`, fix: sug ? { title: `Cambiar a ${sug}`, text: sug } : undefined })
+      }
+    }
+    // cuántas columnas se esperan: las de la lista o, sin lista, las de la tabla que se pueden insertar
+    const expected = names ? names.length : known ? known.cols.filter(x => !x.identity && !x.computed && !/^(timestamp|rowversion)\b/i.test(x.type)).length : -1
+    if (expected < 0) continue
+    const lead = names ? 'La lista tiene' : `${known!.schema ? known!.schema + '.' : ''}${known!.name} tiene`
+    if (kw(toks[k], 'VALUES')) {
+      for (let p = k + 1; toks[p]?.t === 'lp';) {
+        const e = extractParen(toks, p)
+        const count = e.inner.length ? splitComma(e.inner).length : 0
+        if (count !== expected) out.push({ rule: 'insert-columnas', s: toks[p].s, e: toks[e.after - 1]?.e ?? toks[p].e, detail: `${lead} ${expected} columna${expected === 1 ? '' : 's'} y estos valores son ${count}` })
+        p = e.after
+        if (toks[p]?.t === 'comma') p++
+        else break
+      }
+    } else if (kw(toks[k], 'SELECT')) {
+      let p = k + 1
+      if (kw(toks[p], 'DISTINCT', 'ALL')) p++
+      if (kw(toks[p], 'TOP')) { p++; p = toks[p]?.t === 'lp' ? extractParen(toks, p).after : p + 1; if (kw(toks[p], 'PERCENT')) p++ }
+      const items: Tok[] = []
+      let depth = 0, ok = true
+      for (; p < toks.length; p++) {
+        const x = toks[p]
+        if (x.t === 'lp') depth++
+        else if (x.t === 'rp') { if (--depth < 0) break }
+        else if (depth === 0) {
+          if (x.t === 'semi' || x.t === 'go' || kw(x, 'FROM', 'WHERE', 'INSERT', 'UPDATE', 'DELETE', 'EXEC', 'EXECUTE', 'DECLARE', 'SET', 'IF')) break
+          if (x.t === 'star' || kw(x, 'UNION', 'INTERSECT', 'EXCEPT', 'INTO')) { ok = false; break }
+        }
+        items.push(x)
+      }
+      if (!ok || !items.length) continue
+      const count = splitComma(items).length
+      if (count !== expected) out.push({ rule: 'insert-columnas', s: toks[k].s, e: items[items.length - 1].e, detail: `${lead} ${expected} columna${expected === 1 ? '' : 's'} y el SELECT devuelve ${count}` })
+    }
+  }
+
+  // --- EXEC proc @p = ...: parámetros que no existen / demasiados argumentos ---
+  for (let i = 0; i < toks.length; i++) {
+    if (!kw(toks[i], ...EXEC_CLAUSE)) continue
+    const nm = readName(toks, i + 1)
+    const r = nm ? findRoutine(cat, nm.parts, 'Procedure') : undefined
+    if (!nm || !r) continue
+    const args: Tok[] = []
+    let depth = 0
+    for (let p = nm.next; p < toks.length; p++) {
+      const x = toks[p]
+      if (x.t === 'lp') depth++
+      else if (x.t === 'rp') depth--
+      else if (depth === 0 && (x.t === 'semi' || x.t === 'go' || kw(x, ...EXEC_END))) break
+      args.push(x)
+    }
+    const groups = splitComma(args).filter(g => g.length)
+    let positional = 0
+    for (const g of groups) {
+      if (g[0].t === 'var' && eqTok(g[1], '=')) {
+        if (!r.params.some(x => eq(x.name, g[0].text))) {
+          const sug = closest(g[0].text, r.params.map(x => x.name))
+          out.push({ rule: 'exec-parametro', s: g[0].s, e: g[0].e, detail: `${r.schema}.${r.name} no tiene el parámetro ${g[0].text}${sug ? `. ¿Quisiste decir ${sug}?` : r.params.length ? ` (tiene: ${r.params.map(x => x.name).join(', ')})` : ' (no recibe parámetros)'}`, fix: sug ? { title: `Cambiar a ${sug}`, text: sug } : undefined })
+        }
+      } else if (++positional > r.params.length) {
+        out.push({ rule: 'exec-parametro', s: g[0].s, e: g[g.length - 1].e, detail: `${r.schema}.${r.name} recibe ${r.params.length} parámetro${r.params.length === 1 ? '' : 's'} y se pasan más` })
+        break
+      }
     }
   }
   return out

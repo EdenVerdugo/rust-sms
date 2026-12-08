@@ -3,6 +3,7 @@
 // Silenciar: `-- nolint` (todo) o `-- nolint: regla1, regla2` en la misma línea o en la anterior; o desactivar la regla en Opciones.
 // ponytail: heurísticas sobre tokens, no un análisis semántico; ante la duda una regla calla. Mejorar si hay falsos positivos reales.
 import { lex, type Tok } from './lexer.ts'
+import { catalogIssues, missingTables, type Catalog } from './intellisense.ts'
 
 export type Level = 'error' | 'warning' | 'info'
 export interface Rule { id: string; level: Level; title: string; why: string }
@@ -15,6 +16,10 @@ export const RULES: Rule[] = [
   { id: 'delete-sin-where', level: 'error', title: 'DELETE sin WHERE', why: 'Borra todas las filas de la tabla. Agrega un WHERE (o un JOIN que filtre); si de verdad quieres vaciarla, silénciala en esa línea.' },
   { id: 'igual-null', level: 'error', title: 'Comparación con NULL usando = o <>', why: '«col = NULL» nunca es verdadero (da UNKNOWN), así que el filtro no devuelve filas. Usa IS NULL o IS NOT NULL.' },
   { id: 'begin-tran-sin-cierre', level: 'error', title: 'BEGIN TRAN sin COMMIT ni ROLLBACK', why: 'Si la rutina termina sin cerrar la transacción, queda abierta y bloquea a otros usuarios. Agrega COMMIT y ROLLBACK (idealmente dentro de TRY/CATCH).' },
+  { id: 'columna-inexistente', level: 'error', title: 'La columna no existe en la tabla', why: 'El nombre no está entre las columnas de la tabla en esta base: la sentencia fallará con «Invalid column name». Revisa la ortografía (si hay una parecida se ofrece corregirla con Ctrl+.). Se revisan las columnas con alias o tabla (alias.columna) y las del INSERT.' },
+  { id: 'insert-columnas', level: 'error', title: 'INSERT: columnas y valores no coinciden', why: 'El número de columnas no es el de los valores (o el de las columnas del SELECT): SQL Server rechaza la sentencia. Sin lista de columnas se compara con las columnas de la tabla que se pueden insertar (sin IDENTITY ni calculadas).' },
+  { id: 'exec-parametro', level: 'error', title: 'EXEC: el procedimiento no tiene ese parámetro', why: 'El parámetro con nombre no existe en el procedimiento, o se pasan más argumentos que parámetros: fallará al ejecutar. Revisa los nombres con el tooltip del procedimiento.' },
+  { id: 'conversion-implicita', level: 'warning', title: 'Conversión implícita de la columna', why: 'Comparar una columna VARCHAR con un número, o con un texto N\'…\' (nvarchar), convierte la columna fila por fila: no se usa el índice y puede fallar con valores no numéricos. Convierte el valor, no la columna: usa un literal del mismo tipo (\'123\' en vez de 123, sin la N).' },
   { id: 'select-star', level: 'warning', title: 'SELECT *', why: 'Trae columnas que quizá no usas y se rompe o cambia si la tabla cambia. Escribe las columnas que necesitas. En consultas sueltas no se avisa el SELECT TOP n * (exploración), pero sí dentro de procedimientos, funciones, vistas y triggers.' },
   { id: 'nolock', level: 'warning', title: 'NOLOCK / READ UNCOMMITTED', why: 'Permite lecturas sucias: puede devolver datos no confirmados, filas repetidas o faltantes. Considera READ_COMMITTED_SNAPSHOT o un índice adecuado.' },
   { id: 'insert-sin-columnas', level: 'warning', title: 'INSERT sin lista de columnas', why: 'Depende del orden de las columnas de la tabla: si alguien agrega o reordena una, el INSERT falla o guarda datos en la columna equivocada. Escribe INSERT INTO tabla (col1, col2…).' },
@@ -31,6 +36,24 @@ export const RULES: Rule[] = [
   { id: 'prefijo-sp', level: 'info', title: 'Nombre que empieza con sp_', why: 'SQL Server busca primero los sp_ en master (más lento) y se confunde con los procedimientos de sistema. Usa otro prefijo, como usp_ o ninguno.' },
 ]
 const rule = Object.fromEntries(RULES.map(r => [r.id, r]))
+
+/** Convierte hallazgos que dependen del catálogo en diagnósticos (nivel, tooltip y arreglo), respetando reglas desactivadas y `-- nolint`. */
+export function issueDiags(sql: string, issues: { rule: string; s: number; e: number; detail: string; fix?: { title: string; text: string } }[], disabled: readonly string[] = []): Diag[] {
+  const ds: Diag[] = issues.filter(x => rule[x.rule] && !disabled.includes(x.rule)).map(x => ({
+    rule: x.rule, level: rule[x.rule].level, s: x.s, e: x.e, message: explain(x.rule, x.detail),
+    ...(x.fix ? { fixes: [{ title: x.fix.title, edits: [{ s: x.s, e: x.e, text: x.fix.text }] }] } : {}),
+  }))
+  return applyNolint(sql, ds)
+}
+
+/** Diagnósticos que necesitan el catálogo de la base `db`: tablas inexistentes, columnas, INSERT, EXEC y conversiones implícitas. */
+export function catalogDiags(sql: string, cat: Catalog, db: string, disabled: readonly string[] = []): Diag[] {
+  const issues = [
+    ...missingTables(sql, cat).map(x => ({ rule: 'tabla-inexistente', s: x.s, e: x.e, detail: `«${x.full}» en la base «${db}»` })),
+    ...catalogIssues(sql, cat),
+  ]
+  return issueDiags(sql, issues, disabled)
+}
 
 /** Texto del tooltip de una regla; `detail` (opcional) va entre el título y la explicación. */
 export function explain(id: string, detail = '') {

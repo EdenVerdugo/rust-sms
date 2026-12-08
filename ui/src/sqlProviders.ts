@@ -2,7 +2,7 @@
 import { monaco } from './monaco'
 import { complete, crossDbNames, detectDbRef, hover, type Catalog, type Hover, type Item, type Table } from './sql/intellisense.ts'
 import { inCommentOrString } from './sql/lexer.ts'
-import { lint, nolintEdit } from './sql/lint.ts'
+import { catalogDiags, lint, nolintEdit } from './sql/lint.ts'
 import { formatSql } from './sql/format.ts'
 import { expand, type Snippet } from './snippets'
 import type { BinVar } from './binvars'
@@ -327,11 +327,15 @@ function markdown(h: Hover, db = ''): string {
 // ---------- linter: correcciones automáticas (Ctrl+.) y formateador (Shift+Alt+F) ----------
 
 /** Correcciones de un clic para los subrayados del linter, más «Silenciar la regla en esta línea». */
-export function registerLintActions(disabled: () => readonly string[]) {
+export function registerLintActions(disabled: () => readonly string[], catalog: () => Promise<{ cat: Catalog | null; db: string } | null>) {
   return monaco.languages.registerCodeActionProvider('sql', {
-    provideCodeActions(model, _range, context) {
+    async provideCodeActions(model, _range, context) {
       const text = model.getValue()
       const ds = lint(text, disabled())
+      if (context.markers.some(x => x.source === 'lint')) { // reglas con catálogo: se recalculan igual que en el editor
+        const c = await catalog().catch(() => null)
+        if (c?.cat) ds.push(...catalogDiags(text, c.cat, c.db, disabled()))
+      }
       const toRange = (e: { s: number; e: number }) => {
         const a = model.getPositionAt(e.s), b = model.getPositionAt(e.e)
         return new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)

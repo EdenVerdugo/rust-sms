@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Prueba de humo del autocompletado y el hover. Ejecutar: npm test (Node con type stripping, sin frameworks).
 import assert from 'node:assert/strict'
-import { aliasFor, complete, missingTables, nameAt, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
+import { aliasFor, catalogIssues, complete, missingTables, nameAt, crossDbNames, detectDbRef, hover, type Catalog, type Col } from './intellisense.ts'
 import { inCommentOrString } from './lexer.ts'
 
 const col = (name: string, type: string, nullable = true, pk = false): Col => ({ name, type, nullable, pk })
@@ -176,4 +176,41 @@ console.log('cte ok')
   assert.deepEqual(q('SELECT * FROM [Otra].[dbo].[Ve|ntas]'), ['Otra', 'dbo', 'Ventas'])
   assert.deepEqual(q('EXEC dbo.GetClien|te @Id = 1'), ['dbo', 'GetCliente'])
   assert.equal(q('SELECT 1 + |2'), null)
+}
+
+// catalogIssues: reglas del linter que usan el catálogo
+{
+  const iss = (sql: string) => catalogIssues(sql, cat).map(x => `${x.rule}:${sql.slice(x.s, x.e)}`)
+  // columna inexistente (alias.columna) con sugerencia
+  assert.deepEqual(iss('SELECT c.Nombre, c.Nmbre FROM dbo.CatClientes c'), ['columna-inexistente:Nmbre'])
+  assert.equal(catalogIssues('SELECT c.Nmbre FROM dbo.CatClientes c', cat)[0].fix?.text, 'Nombre')
+  assert.deepEqual(iss('SELECT c.Id FROM dbo.CatClientes c'), [])
+  assert.deepEqual(iss('SELECT v.Id FROM dbo.Ventas v JOIN dbo.CatClientes c ON c.Id = v.ClienteId WHERE c.Total > 1'), ['columna-inexistente:Total'])
+  assert.deepEqual(iss('SELECT 1 FROM (SELECT a.Id FROM dbo.CatClientes a) x, dbo.Ventas a WHERE a.Total > 1'), []) // alias repetido: alguna tabla la tiene
+  assert.deepEqual(iss('SELECT x.Foo FROM (SELECT 1 AS Foo) x'), [])
+  assert.deepEqual(iss('SELECT dbo.fnTotal(1), Otra.dbo.Tabla FROM dbo.Ventas'), [])
+  // INSERT: columnas inexistentes y conteo
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes (Id, Nmbre) VALUES (1, 'a')"), ['columna-inexistente:Nmbre'])
+  assert.deepEqual(iss('INSERT INTO dbo.CatClientes (Id, Nombre) VALUES (1)'), ['insert-columnas:(1)'])
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes (Id, Nombre) VALUES (1, 'a'), (2, 'b', 3)"), ["insert-columnas:(2, 'b', 3)"])
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes (Id, Nombre) SELECT 1, 'a', 2"), ["insert-columnas:SELECT 1, 'a', 2"])
+  assert.deepEqual(iss('INSERT INTO dbo.CatClientes (Id, Nombre) SELECT * FROM dbo.Ventas'), []) // con * no se sabe cuántas
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes (Id, Nombre) SELECT Id, 'a' FROM dbo.Ventas"), [])
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes VALUES (1, 'a')"), ["insert-columnas:(1, 'a')"]) // la tabla tiene 3 columnas
+  assert.deepEqual(iss("INSERT INTO dbo.CatClientes VALUES (1, 'a', 1)"), [])
+  // EXEC
+  assert.deepEqual(iss('EXEC dbo.GetCliente @Id = 1, @Foo = 2'), ['exec-parametro:@Foo'])
+  assert.deepEqual(iss('EXEC dbo.GetCliente @Id = 1, @Total = 0 OUTPUT'), [])
+  assert.deepEqual(iss('EXEC dbo.GetCliente 1, 2, 3'), ['exec-parametro:3'])
+  assert.deepEqual(iss('EXEC dbo.GetCliente @Id = 1\nSELECT 1'), [])
+  assert.equal(catalogIssues('EXEC dbo.GetCliente @Idd = 1', cat)[0].fix?.text, '@Id')
+  assert.deepEqual(iss('EXEC dbo.NoExiste @a = 1'), []) // procedimiento desconocido: no se sabe
+  // conversión implícita de la columna
+  assert.deepEqual(iss('SELECT 1 FROM dbo.CatClientes c WHERE c.Nombre = 5').map(x => x.split(':')[0]), ['conversion-implicita'])
+  assert.deepEqual(iss("SELECT 1 FROM dbo.CatClientes WHERE Nombre = N'x'").map(x => x.split(':')[0]), ['conversion-implicita'])
+  assert.deepEqual(iss('DECLARE @n INT = 1; SELECT 1 FROM dbo.CatClientes WHERE Nombre = @n').map(x => x.split(':')[0]), ['conversion-implicita'])
+  assert.deepEqual(iss('SELECT 1 FROM dbo.CatClientes WHERE 5 = Nombre').map(x => x.split(':')[0]), ['conversion-implicita'])
+  assert.deepEqual(iss("SELECT 1 FROM dbo.CatClientes WHERE Nombre = 'x'"), [])
+  assert.deepEqual(iss("SELECT 1 FROM dbo.CatClientes c WHERE c.Id = '5' AND c.Id = 5"), [])
+  assert.deepEqual(iss('SELECT 1 FROM dbo.CatClientes WHERE Id = 5 AND Activo = 1'), [])
 }

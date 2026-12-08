@@ -37,10 +37,12 @@ import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './rec
 import { ColumnarRows } from './rowstore'
 import { confirmMode, settings } from './settings'
 import { monacoTheme, watchTheme } from './themes'
-import { applyNolint, explain, lint } from './sql/lint'
-import { hover, missingTables, nameAt, type Catalog } from './sql/intellisense'
+import { catalogDiags, lint } from './sql/lint'
+import { hover, nameAt, type Catalog } from './sql/intellisense'
 import { loadDefinition, loadTableDdl } from './ddl'
 import { scriptCreateTable } from './scriptgen'
+import DefinitionPeek from './DefinitionPeek.vue'
+import DefinitionRefs from './DefinitionRefs.vue'
 import { nameParts } from './catalog'
 import { registerBinVarCompletions, registerBinVarHover, registerFormatter, registerLintActions, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
 import { registerInsertHighlight } from './insertHighlight'
@@ -944,14 +946,14 @@ onMounted(() => {
     const text = m.getValue()
     const ds = lint(text, settings.lintOff)
     mark(m, ds)
-    // tablas inexistentes: necesitan el catálogo de la base de la pestaña (asíncrono; sin conexión o sin catálogo simplemente no se avisa)
+    // reglas con catálogo (tablas, columnas, INSERT, EXEC, conversiones): necesitan el catálogo de la base de la pestaña (asíncrono; sin conexión o sin catálogo simplemente no se avisa)
     const db = cur.value?.db
-    if (!db || settings.lintOff.includes('tabla-inexistente')) return
+    if (!db) return
     try {
       const cat = await getCatalog(db, cur.value?.server ?? undefined)
       if (editor.getModel() !== m || m.getValue() !== text) return // cambió mientras cargaba: el siguiente ciclo lo recalcula
-      const miss = missingTables(text, cat).map(x => ({ rule: 'tabla-inexistente', level: 'error' as const, s: x.s, e: x.e, message: explain('tabla-inexistente', `«${x.full}» en la base «${db}»`) }))
-      if (miss.length) mark(m, [...ds, ...applyNolint(text, miss)])
+      const extra = catalogDiags(text, cat, db, settings.lintOff)
+      if (extra.length) mark(m, [...ds, ...extra])
     } catch { /* catálogo no disponible */ }
   }
   editor.onDidChangeModelContent(() => { clearTimeout(lintTimer); lintTimer = window.setTimeout(() => void runLint(), 400) })
@@ -964,7 +966,7 @@ onMounted(() => {
     registerSqlProviders(sqlCtx),
     registerUserSnippets(() => snippets.value),
     registerBinVarCompletions(() => binVars.value),
-    registerLintActions(() => settings.lintOff),
+    registerLintActions(() => settings.lintOff, async () => { const t = cur.value; return t?.db ? { cat: await getCatalog(t.db, t.server ?? undefined).catch(() => null), db: t.db } : null }),
     registerFormatter(msg => flash(msg)),
   ]
   providers.push(registerBinVarHover(() => binVars.value, p => void openFile(p).catch(e => flash(`No se pudo abrir el archivo: ${e}`)), async p => (await fileStamps([p]))[0]?.size ?? null))
@@ -975,6 +977,15 @@ onMounted(() => {
   watch(() => settings.fontSize, fontSize => editor.updateOptions({ fontSize }))
   // F2 (como en SSMS con Ir a la definición): abre en una pestaña nueva la definición del objeto bajo el cursor
   editor.addAction({ id: 'sms.goToDefinition', label: 'Ir a la definición (F2)', keybindings: [monaco.KeyCode.F2], contextMenuGroupId: 'navigation', contextMenuOrder: 1, run: () => void goToDefinition() })
+  editor.addAction({ id: 'sms.peekDefinition', label: 'Ver la definición en una ventana (Alt+F12)', keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.F12], contextMenuGroupId: 'navigation', contextMenuOrder: 2, run: () => void peekDefinition() })
+  editor.addAction({ id: 'sms.showUsages', label: 'Dónde se usa (Shift+F12)', keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12], contextMenuGroupId: 'navigation', contextMenuOrder: 3, run: () => void showUsages() })
+  // Ctrl+clic sobre el nombre de un objeto = F2
+  editor.onMouseDown(e => {
+    if (e.event.leftButton && (e.event.ctrlKey || e.event.metaKey) && e.target.type === monaco.editor.MouseTargetType.CONTENT_TEXT && e.target.position) {
+      editor.setPosition(e.target.position)
+      void goToDefinition()
+    }
+  })
   editor.addCommand(monaco.KeyCode.F5, run)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL, showEstimated)
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyM, () => { actualPlan.value = !actualPlan.value })
@@ -1062,7 +1073,9 @@ const menus = computed(() => {
         { label: 'Ejecutar en varios servidores…', disabled: !sqlOk || !!t?.running, action: openTargets },
         { sep: true },
         { label: 'Formatear SQL (selección o todo)', hint: 'Shift+Alt+F', disabled: t?.lang !== 'sql', action: () => void editor.getAction(editor.getSelection()?.isEmpty() === false ? 'editor.action.formatSelection' : 'editor.action.formatDocument')?.run() },
-        { label: 'Ir a la definición del objeto', hint: 'F2', disabled: !sqlOk, action: () => void goToDefinition() },
+        { label: 'Ir a la definición del objeto', hint: 'F2 · Ctrl+clic', disabled: !sqlOk, action: () => void goToDefinition() },
+        { label: 'Ver la definición en una ventana', hint: 'Alt+F12', disabled: !sqlOk, action: () => void peekDefinition() },
+        { label: 'Dónde se usa el objeto', hint: 'Shift+F12', disabled: !sqlOk, action: () => void showUsages() },
         { sep: true },
         { label: 'Plan de ejecución estimado', hint: 'Ctrl+L', disabled: !idle || !!t?.multi, action: showEstimated },
         { label: (actualPlan.value ? '✓ ' : '') + 'Incluir plan de ejecución real', hint: 'Ctrl+M', action: () => (actualPlan.value = !actualPlan.value) },
@@ -1133,46 +1146,88 @@ function onKey(e: KeyboardEvent) {
   e.stopPropagation()
 }
 
-// F2: tabla (CREATE reconstruido), vista, procedimiento o función bajo el cursor; resuelve alias, sinónimos y nombres de otra base
-async function goToDefinition() {
+// ---------- F2: definición del objeto bajo el cursor ----------
+// F2 abre una pestaña, Alt+F12 la muestra en una ventana, Shift+F12 lista dónde se usa; Ctrl+clic = F2.
+interface Found { db: string; schema: string; name: string; kind: 'table' | 'module' }
+
+/** Objeto bajo el cursor (tabla, vista, procedimiento o función; resuelve alias, sinónimos y nombres de otra base). Avisa en la barra de estado si no hay. */
+async function objectAtCursor(): Promise<Found | null> {
   const t = cur.value, m = editor.getModel(), pos = editor.getPosition()
-  if (!t || !m || !pos || t.lang !== 'sql' || !connected.value) return
+  if (!t || !m || !pos || t.lang !== 'sql' || !connected.value) return null
   const text = m.getValue(), off = m.getOffsetAt(pos)
   const profile = t.server ?? undefined
   const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
   // ¿qué es esquema.nombre en esa base? 'table' = CREATE reconstruido, 'module' = sys.sql_modules
-  const find = (cat: Catalog, schema: string, name: string) => {
+  const find = (db: string, cat: Catalog, schema: string, name: string): Found | null => {
     const tb = cat.tables.find(x => eq(x.name, name) && (!schema || eq(x.schema, schema)))
-    if (tb) return { schema: tb.schema, name: tb.name, kind: tb.kind === 'View' ? 'module' as const : 'table' as const }
+    if (tb) return { db, schema: tb.schema, name: tb.name, kind: tb.kind === 'View' ? 'module' : 'table' }
     const r = cat.routines.find(x => eq(x.name, name) && (!schema || eq(x.schema, schema)))
-    return r ? { schema: r.schema, name: r.name, kind: 'module' as const } : null
+    return r ? { db, schema: r.schema, name: r.name, kind: 'module' } : null
   }
   try {
     let db = t.db
-    let found: ReturnType<typeof find> = null
+    let found: Found | null = null
     const h = db ? hover(text, off, await getCatalog(db, profile)) : null
-    if (h?.kind === 'missing') { flash(`«${h.full}» no existe en la base «${db}»`); return }
-    if (h?.table?.synonym) { // sinónimo: se abre el objeto al que apunta
+    if (h?.kind === 'missing') { flash(`«${h.full}» no existe en la base «${db}»`); return null }
+    if (h?.table?.synonym) { // sinónimo: se usa el objeto al que apunta
       const p = nameParts(h.table.synonym)
       if (p.length === 3 || p.length === 2) {
         db = p.length === 3 ? p[0] : db
-        found = find(await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
+        found = find(db, await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
       }
-    } else if (h?.table && (h.table.kind === 'Table' || h.table.kind === 'View')) found = find({ tables: [h.table], routines: [], databases: [] }, h.table.schema, h.table.name)
-    else if (h?.routine) found = { schema: h.routine.schema, name: h.routine.name, kind: 'module' }
+    } else if (h?.table && (h.table.kind === 'Table' || h.table.kind === 'View')) found = find(db, { tables: [h.table], routines: [], databases: [] }, h.table.schema, h.table.name)
+    else if (h?.routine) found = { db, schema: h.routine.schema, name: h.routine.name, kind: 'module' }
     else {
       const p = nameAt(text, off)
       if (p && p.length >= 3) { // base.esquema.objeto
         db = p[p.length - 3]
-        found = find(await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
+        found = find(db, await getCatalog(db, profile), p[p.length - 2], p[p.length - 1])
       }
     }
-    if (!found) { flash('F2: pon el cursor sobre una tabla, vista, procedimiento o función que exista'); return }
-    const sql = found.kind === 'table'
-      ? scriptCreateTable(await loadTableDdl(db, found.schema, found.name, profile))
-      : await loadDefinition(db, found.schema, found.name, profile ? `_script::${profile}` : '_script', profile)
-    openTab(sql, db, { server: t.server ?? null, title: found.name })
-  } catch (e) { flash(e instanceof Error ? e.message : String(e)) }
+    if (!found) flash('Pon el cursor sobre una tabla, vista, procedimiento o función que exista')
+    return found
+  } catch (e) { flash(e instanceof Error ? e.message : String(e)); return null }
+}
+
+/** Texto de la definición: CREATE TABLE reconstruido, o el CREATE de la vista, procedimiento, función o trigger. */
+async function definitionOf(f: Found, server?: string | null) {
+  const profile = server ?? undefined
+  return f.kind === 'table'
+    ? scriptCreateTable(await loadTableDdl(f.db, f.schema, f.name, profile))
+    : loadDefinition(f.db, f.schema, f.name, profile ? `_script::${profile}` : '_script', profile)
+}
+
+async function openFound(f: Found, server = cur.value?.server) {
+  try { openTab(await definitionOf(f, server), f.db, { server: server ?? null, title: f.name }) } catch (e) { flash(e instanceof Error ? e.message : String(e)) }
+}
+
+async function goToDefinition() {
+  const f = await objectAtCursor()
+  if (f) await openFound(f)
+}
+
+const peek = ref<{ found: Found; sql: string } | null>(null)
+async function peekDefinition() {
+  const f = await objectAtCursor()
+  if (!f) return
+  try { peek.value = { found: f, sql: await definitionOf(f, cur.value?.server) } } catch (e) { flash(e instanceof Error ? e.message : String(e)) }
+}
+
+function openPeeked() {
+  const f = peek.value?.found
+  peek.value = null
+  if (f) void openFound(f)
+}
+
+const refsFor = ref<Found | null>(null)
+async function showUsages() {
+  const f = await objectAtCursor()
+  if (f) refsFor.value = f
+}
+/** Un objeto de la lista «Dónde se usa»: se abre su definición en una pestaña. */
+function openRelated(it: { db: string; schema: string; name: string; type: string }) {
+  refsFor.value = null
+  void openFound({ db: it.db, schema: it.schema, name: it.name, kind: it.type === 'USER_TABLE' ? 'table' : 'module' })
 }
 
 // base elegida, nombre o archivo de una pestaña cambian: se guarda la sesión
@@ -1200,6 +1255,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
     <BinVars v-if="showBinVars" :vars="binVars" @close="showBinVars = false; editor.focus()" @save="saveBinVarList" @insert="insertBinVar" />
     <Snippets v-if="snippetSeed !== null" :snippets="snippets" :vars="snippetVars" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
+    <DefinitionPeek v-if="peek" :title="`${peek.found.schema}.${peek.found.name} · ${peek.found.db}`" :sql="peek.sql" @close="peek = null; editor.focus()" @open="openPeeked" />
+    <DefinitionRefs v-if="refsFor" :db="refsFor.db" :schema="refsFor.schema" :name="refsFor.name" :profile="cur?.server ?? undefined" @close="refsFor = null; editor.focus()" @open="openRelated" />
     <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
     <History v-if="showHistory" :entries="history" @close="showHistory = false; editor.focus()" @open="openFromHistory" @insert="insertFromHistory" @remove="removeFromHistory" @clear="clearHistory" />
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
