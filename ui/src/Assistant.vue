@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { assistantCancel, assistantCheck, assistantRun, loadAssistantHistory, saveAssistantHistory } from './assistant/client'
-import { parseLine, toolSummary } from './assistant/stream'
+import { parseLine, toolState, toolSummary } from './assistant/stream'
 import { blocks, render } from './assistant/md'
 import { SYSTEM_PROMPT, type Policy } from './assistant/tools'
-import { contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, upsert, type Conversation, type Item } from './assistant/history'
+import { contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, totalCost, upsert, type Conversation, type Item } from './assistant/history'
 import { settings } from './settings'
 
 // Chat con Claude Code (CLI) dentro de la app. Las herramientas (estructura, definiciones, consultas de lectura, linter, plan…) las atiende App.vue
@@ -33,6 +33,8 @@ const view = ref<'chat' | 'list'>('chat')
 const q = ref('')
 const confirmClear = ref(false)
 const shown = computed(() => search(convs.value, q.value))
+const cost = computed(() => totalCost(items.value))
+const openTool = ref<string | null>(null) // herramienta cuyo resultado se está viendo
 const recents = computed(() => convs.value.filter(c => c.id !== convId.value).slice(0, 3))
 let saveTimer = 0
 
@@ -137,14 +139,14 @@ function onEvent(line: string, errs: string[]) {
     else if (e.kind === 'tool') items.value.push({ kind: 'tool', id: e.id, label: toolSummary(e.name, e.input), state: 'run' })
     else if (e.kind === 'toolResult') {
       const t = items.value.find(i => i.kind === 'tool' && i.id === e.id)
-      if (t && t.kind === 'tool') t.state = e.isError ? 'err' : 'ok'
+      if (t && t.kind === 'tool') { t.state = toolState(e.text, e.isError); t.detail = e.text.slice(0, 600) }
     } else if (e.kind === 'result') {
       if (e.sessionId) session.value = e.sessionId
       if (e.isError) errs.push(e.text || 'Claude Code terminó con un error.')
       else if (!items.value.some((i, k) => k > lastUser() && i.kind === 'assistant') && e.text) items.value.push({ kind: 'assistant', text: e.text })
       const secs = e.ms ? `${(e.ms / 1000).toFixed(1)} s` : ''
       const cost = e.costUsd !== undefined ? `~$${e.costUsd.toFixed(3)}` : ''
-      if (!e.isError && (secs || cost)) items.value.push({ kind: 'meta', text: [secs, cost].filter(Boolean).join(' · ') })
+      if (!e.isError && (secs || cost)) items.value.push({ kind: 'meta', text: [secs, cost].filter(Boolean).join(' · '), ...(e.costUsd !== undefined ? { cost: e.costUsd } : {}) })
     }
   }
 }
@@ -232,6 +234,7 @@ defineExpose({ send, newConversation })
         <b>✦ Asistente</b>
         <span :class="['chip', policy, { prod }]" :title="`Datos de «${conn}» que puede ver: ${POLICY[policy]}. Se cambia en la conexión.`">{{ conn || 'sin conexión' }} · {{ POLICY[policy] }}{{ prod ? ' · PROD' : '' }}</span>
         <span class="sp" />
+        <span v-if="cost > 0" class="cost" title="Costo aproximado de esta conversación (lo que informa Claude Code por cada respuesta)">~${{ cost.toFixed(2) }}</span>
         <button :class="['ghost', { on: view === 'list' }]" title="Conversaciones anteriores" @click="view = view === 'list' ? 'chat' : 'list'; confirmClear = false">☰</button>
         <button class="ghost" title="Nueva conversación" @click="newConversation">＋</button>
         <button class="ghost" title="Colapsar a una franja (la conversación se conserva)" @click="collapsed = true">»</button>
@@ -299,7 +302,10 @@ defineExpose({ send, newConversation })
               </div>
             </template>
           </div>
-          <div v-else-if="it.kind === 'tool'" :class="['tool', it.state]"><i>{{ it.state === 'run' ? '⏳' : it.state === 'ok' ? '✓' : '✗' }}</i> {{ it.label }}</div>
+          <div v-else-if="it.kind === 'tool'" :class="['tool', 'st-' + it.state, { has: !!it.detail }]">
+            <div class="trow" :title="it.detail ? 'Clic para ver el resultado' : ''" @click="it.detail && (openTool = openTool === it.id ? null : it.id)"><i>{{ it.state === 'run' ? '⏳' : it.state === 'ok' ? '✓' : it.state === 'warn' ? '⚠' : '✗' }}</i> {{ it.label }}</div>
+            <pre v-if="openTool === it.id && it.detail" class="tdetail">{{ it.detail }}</pre>
+          </div>
           <div v-else-if="it.kind === 'error'" class="err">{{ it.text }}</div>
           <div v-else class="meta">{{ it.text }}</div>
         </template>
@@ -374,8 +380,14 @@ header .on { background: var(--accent-bg); }
 pre { margin: 0; padding: 8px 10px; overflow: auto; background: var(--bg); font: 12.5px/1.45 Consolas, monospace; white-space: pre; }
 .tool { color: var(--muted); font-size: 11.5px; }
 .tool i { font-style: normal; }
-.tool.ok i { color: var(--ok-fg); }
-.tool.err i { color: var(--bad-fg); }
+.trow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool.has .trow { cursor: pointer; }
+.tool.has .trow:hover { color: var(--text); }
+.tool.st-ok i { color: var(--ok-fg); }
+.tool.st-warn i { color: var(--warn-fg); }
+.tool.st-err i { color: var(--bad-fg); }
+.tdetail { margin: 2px 0 4px 16px; padding: 6px 8px; max-height: 160px; overflow: auto; border-radius: 4px; background: var(--bg); color: var(--muted); font: 11.5px/1.4 Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.cost { margin-right: 2px; color: var(--muted); font-size: 11px; }
 .err { padding: 6px 10px; border-radius: 6px; background: var(--err-bg); color: var(--bad-fg); white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .meta { color: var(--muted); font-size: 11px; text-align: right; }
 .think { color: var(--muted); font-size: 12px; }

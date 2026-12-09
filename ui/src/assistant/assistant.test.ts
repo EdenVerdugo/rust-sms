@@ -1,11 +1,11 @@
 /// <reference types="node" />
 // Pruebas del asistente: flujo del CLI, bloques de código, herramientas y política de datos. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { parseLine, toolSummary } from './stream.ts'
+import { parseLine, toolState, toolSummary } from './stream.ts'
 import { blocks, inline, render } from './md.ts'
-import { MAX_ROWS, findObject, runTool, summarizePlan, type ToolDeps } from './tools.ts'
+import { MAX_ROWS, findObject, pageDefinition, runTool, searchDefinition, splitName, summarizePlan, type ToolDeps } from './tools.ts'
 import { parsePlans } from '../plan.ts'
-import { MAX_CONVERSATIONS, MAX_ITEMS, MAX_TEXT, contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, upsert, type Conversation, type Item } from './history.ts'
+import { MAX_CONVERSATIONS, MAX_DETAIL, MAX_ITEMS, MAX_TEXT, contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, totalCost, upsert, type Conversation, type Item } from './history.ts'
 import type { Catalog } from '../sql/intellisense.ts'
 
 // ---------- flujo stream-json (formato real de `claude -p --output-format stream-json --verbose`) ----------
@@ -89,6 +89,29 @@ assert.equal(inline('usa `SELECT *` y **cuidado** con <script>alert(1)</script> 
   assert.ok(long.includes('…z') && long.length < 900)
 }
 
+// ---------- resultado de herramientas: qué es un fallo y qué no ----------
+{
+  assert.equal(toolState('Tabla dbo.X · 3 columna(s)', false), 'ok')
+  // lo que la app no deja hacer (política de la conexión, no autorizado) o un objeto que no existe no son fallos: se muestran como aviso
+  assert.equal(toolState('La política de esta conexión no permite que el asistente lea filas de datos', true), 'warn')
+  assert.equal(toolState('El asistente está desactivado para esta conexión (…)', true), 'warn')
+  assert.equal(toolState('El usuario no autorizó esta consulta.', true), 'warn')
+  assert.equal(toolState('No existe «Sid.dbo.X» en la base «Sid». Nombres parecidos: …', true), 'warn')
+  // un error de verdad sigue siéndolo
+  assert.equal(toolState('Cannot open database "Fantasma" requested by the login.', true), 'err')
+  assert.equal(toolState('La aplicación no respondió a tiempo a esta herramienta', true), 'err')
+
+  // el historial guarda el resultado de las herramientas (recortado), el estado «aviso» y el costo de cada respuesta
+  const tl: Item = { kind: 'tool', id: 't1', label: 'consultar SELECT 1', state: 'warn', detail: 'p'.repeat(MAX_DETAIL + 100) }
+  const snap = snapshotItems([tl, { kind: 'meta', text: '2 s · ~$0.50', cost: 0.5 }, { kind: 'meta', text: '1 s · ~$0.04', cost: 0.04 }, { kind: 'meta', text: 'Detenido' }])
+  assert.equal((snap[0] as { detail: string }).detail.length, MAX_DETAIL)
+  assert.equal((snap[0] as { state: string }).state, 'warn')
+  const cc: Conversation = { id: 'c', title: 't', session: '', created: 1, updated: 2, conn: 'L', db: 'D', items: snap }
+  assert.deepEqual(parseHistory(serializeHistory([cc]))[0].items, snap) // ida y vuelta sin perder nada
+  assert.equal(totalCost(snap).toFixed(2), '0.54')
+  assert.equal(totalCost([]), 0)
+}
+
 // ---------- Markdown ----------
 {
   const r = (s: string) => render(s)
@@ -127,11 +150,15 @@ const cat: Catalog = {
   databases: [],
 }
 const calls: string[] = []
+// otra base del servidor, como «Sid» en las bases reales: sus objetos se nombran Sid.dbo.X o Sid..X
+const sid: Catalog = { tables: [{ schema: 'dbo', name: 'CatClientesGruposDet', kind: 'Table', cols: [col('CodCliente', 'int', { nullable: false, pk: true }), col('Grupo', 'int')] }], routines: [{ schema: 'dbo', name: 'fnGrupo', kind: 'Function', params: [] }], databases: [] }
+const catalogs: Record<string, Catalog> = { base: cat, sid }
 const deps = (over: Partial<ToolDeps> = {}): ToolDeps => ({
   policy: 'schema', prod: false, conn: 'Local', db: 'Base',
   tab: () => ({ sql: 'SELECT * FROM dbo.Ventas', selection: '', message: 'Msg 208: Invalid object name', error: true }),
-  catalog: async () => cat,
-  definition: async o => { calls.push(`def ${o.kind} ${o.schema}.${o.name}`); return 'CREATE ...' },
+  catalog: async db => { const c = catalogs[(db ?? 'Base').toLowerCase()]; if (!c) throw new Error(`Cannot open database "${db}"`); return c },
+  databases: async () => ['Base', 'Sid', 'Otra'],
+  definition: async o => { calls.push(`def ${o.kind} ${o.db}.${o.schema}.${o.name}`); return 'CREATE ...' },
   query: async sql => { calls.push('query ' + sql); return { columns: ['a', 'b'], rows: [[1, null], [2, 'x\ny']], truncated: false } },
   confirm: async () => true,
   lint: async () => [{ rule: 'select-star', level: 'warning', line: 1, title: 'SELECT *' }],
@@ -173,11 +200,56 @@ const run = (name: string, args: Record<string, unknown>, over: Partial<ToolDeps
   await run('ver_definicion', { nombre: 'dbo.Ventas' })
   await run('ver_definicion', { nombre: 'sales.VistaVentas' })
   await run('ver_definicion', { nombre: 'GetVentas' })
-  assert.deepEqual(calls, ['def table dbo.Ventas', 'def module sales.VistaVentas', 'def module dbo.GetVentas'])
+  assert.deepEqual(calls, ['def table Base.dbo.Ventas', 'def module Base.sales.VistaVentas', 'def module Base.dbo.GetVentas'])
+
+  // objetos de otras bases: base.esquema.objeto y base..objeto (el caso real: Sid..CatClientesGruposDet)
+  assert.deepEqual(splitName('Sid.dbo.CatClientes'), { db: 'Sid', schema: 'dbo', name: 'CatClientes' })
+  assert.deepEqual(splitName('[Sid]..[CatClientes]'), { db: 'Sid', schema: '', name: 'CatClientes' })
+  assert.deepEqual(splitName('dbo.Ventas'), { db: '', schema: 'dbo', name: 'Ventas' })
+  assert.deepEqual(splitName(' Ventas '), { db: '', schema: '', name: 'Ventas' })
+  assert.equal(splitName(''), null)
+  assert.equal(splitName('dbo.'), null)
+  for (const n of ['Sid.dbo.CatClientesGruposDet', 'Sid..CatClientesGruposDet', '[Sid].[dbo].[catclientesgruposdet]']) {
+    const x = await run('describir_objeto', { nombre: n })
+    assert.ok(!x.isError && x.text.startsWith('Tabla Sid.dbo.CatClientesGruposDet') && x.text.includes('- CodCliente int NOT NULL PK'), n + ' → ' + x.text)
+  }
+  const nodb = await run('describir_objeto', { nombre: 'Fantasma.dbo.X' })
+  assert.ok(nodb.isError && nodb.text.includes('«Fantasma»') && nodb.text.includes('listar_bases'), nodb.text) // base inexistente: no dice «la tabla no existe»
+  const wrongIn = await run('describir_objeto', { nombre: 'Sid..NoExiste' })
+  assert.ok(wrongIn.isError && wrongIn.text.includes('en la base «Sid»'))
+  calls.length = 0
+  await run('ver_definicion', { nombre: 'Sid..fnGrupo' })
+  assert.deepEqual(calls, ['def module Sid.dbo.fnGrupo'])
+  assert.ok((await run('listar_bases', {})).text.includes('Base (activa)') && (await run('listar_bases', {})).text.includes('3 base(s)'))
+  const ls = await run('listar_objetos', { base: 'Sid' })
+  assert.ok(ls.text.includes('dbo.CatClientesGruposDet (tabla)') && ls.text.includes('en Sid') && !ls.text.includes('Ventas'))
+  assert.ok((await run('listar_objetos', { base: 'Nada' })).isError)
+  const rel2 = await run('donde_se_usa', { nombre: 'Sid..CatClientesGruposDet' }, { related: async o => ({ usedBy: [{ db: o.db, schema: 'dbo', name: 'spX', type: 'SQL_STORED_PROCEDURE', how: 'dependencia' }], uses: [] }) })
+  assert.ok(rel2.text.startsWith('Sid.dbo.CatClientesGruposDet') && rel2.text.includes('- dbo.spX'))
+
+  // definiciones largas: por trozos con desde_linea, y búsqueda dentro de ellas
+  const longDef = Array.from({ length: 1000 }, (_, i) => `linea ${i + 1}${i === 499 ? ' ES_AQUI' : ''}${i === 501 ? ' ES_AQUI otra vez' : ''}${i === 900 ? ' final' : ''}`).join('\n')
+  const big = { definition: async () => longDef }
+  const p1 = await run('ver_definicion', { nombre: 'GetVentas' }, big)
+  assert.ok(p1.text.includes('Líneas 1–400 de 1000 — hay más: vuelve a llamar con desde_linea=401') && p1.text.includes('linea 400') && !p1.text.includes('linea 401'), p1.text.slice(0, 200))
+  const p2 = await run('ver_definicion', { nombre: 'GetVentas', desde_linea: 401, lineas: 2 }, big)
+  assert.ok(p2.text.includes('Líneas 401–402 de 1000') && p2.text.includes('linea 401\nlinea 402') && p2.text.includes('desde_linea=403'), p2.text)
+  assert.ok((await run('ver_definicion', { nombre: 'GetVentas', desde_linea: 901, lineas: 500 }, big)).text.includes('Líneas 901–1000 de 1000 (fin)'))
+  assert.ok((await run('ver_definicion', { nombre: 'GetVentas', desde_linea: 5000 }, big)).text.includes('fuera de rango'))
+  assert.equal(pageDefinition('a\nb\nc', 1, 10), 'Líneas 1–3 de 3 (fin)\na\nb\nc')
+  const wide = Array.from({ length: 400 }, (_, i) => 'x'.repeat(200) + i).join('\n') // 80 000 caracteres: el tope de caracteres manda sobre el de líneas
+  const pw = pageDefinition(wide, 1, 400)
+  assert.ok(pw.length < 31_000 && /hay más: vuelve a llamar con desde_linea=\d+/.test(pw))
+  const sd = await run('buscar_en_definicion', { nombre: 'GetVentas', texto: 'es_aqui', contexto: 1 }, big)
+  assert.ok(sd.text.includes('2 línea(s)') && sd.text.includes('500: linea 500 ES_AQUI') && sd.text.includes('499- linea 499') && sd.text.includes('502: linea 502 ES_AQUI otra vez'), sd.text) // coincidencias cercanas se unen en un bloque
+  assert.ok((await run('buscar_en_definicion', { nombre: 'GetVentas', texto: 'zzz' }, big)).text.includes('no aparece'))
+  assert.ok((await run('buscar_en_definicion', { nombre: 'GetVentas' }, big)).isError) // falta «texto»
+  assert.equal(searchDefinition('a\nb', 'c', 2, 5), '«c» no aparece en la definición (2 líneas).')
+  assert.ok(searchDefinition(Array.from({ length: 100 }, () => 'hit').join('\n'), 'hit', 0, 5).includes('(se muestran las 5 primeras)'))
 
   // política de datos: «schema» no deja leer filas; «data» sí, y nunca escribe
   const noData = await run('consultar', { sql: 'SELECT 1' })
-  assert.ok(noData.isError && noData.text.includes('no permite'))
+  assert.ok(noData.isError && noData.text.includes('no permite') && noData.text.includes('ver_definicion') && noData.text.includes('desde_linea'))
   calls.length = 0
   assert.equal(calls.length, 0)
   const q = await run('consultar', { sql: 'SELECT a, b FROM t' }, { policy: 'data' })
@@ -202,7 +274,7 @@ const run = (name: string, args: Record<string, unknown>, over: Partial<ToolDeps
   assert.ok((await run('consultar', { sql: 'SELECT 1' }, { policy: 'data', query: async () => { throw new Error('Invalid object name') } })).text.includes('Invalid object name'))
 
   // sin acceso: nada sale
-  for (const t of ['contexto', 'listar_objetos', 'describir_objeto', 'ver_definicion', 'consultar', 'revisar_sql', 'plan_estimado', 'donde_se_usa']) {
+  for (const t of ['contexto', 'listar_bases', 'listar_objetos', 'describir_objeto', 'ver_definicion', 'buscar_en_definicion', 'consultar', 'revisar_sql', 'plan_estimado', 'donde_se_usa']) {
     const r = await run(t, { nombre: 'dbo.Ventas', sql: 'SELECT 1' }, { policy: 'off' })
     assert.ok(r.isError && r.text.includes('desactivado'), t)
   }

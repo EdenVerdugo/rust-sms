@@ -127,6 +127,7 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
         </label>
         <label>Modelo (vacío = el que use Claude Code)
           <input v-model="settings.assistantModel" placeholder="p. ej. sonnet" />
+          <small>Cada respuesta indica su costo aproximado. Con procedimientos largos el modelo por defecto puede costar varios centavos por respuesta; «sonnet» cuesta bastante menos y «opus» razona mejor en lo complicado.</small>
         </label>
         <div class="row"><span :class="{ bad: asBad }">{{ asMsg || 'Requiere Claude Code instalado y con sesión iniciada.' }}</span><button @click="checkAssistant">Comprobar</button></div>
         <small>Se abre con «✦ Asistente» o Ctrl+Shift+A. Qué datos puede ver se elige en cada conexión.</small>

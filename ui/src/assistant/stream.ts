@@ -38,6 +38,15 @@ export function parseLine(line: string): AsEvent[] {
   return []
 }
 
+/**
+ * Cómo se muestra el resultado de una herramienta: ok, aviso (la app no la dejó hacer algo por la política de la conexión, o el objeto no existe:
+ * no es un fallo, el asistente lo sabe y sigue) o error (algo falló de verdad).
+ */
+export function toolState(text: string, isError: boolean): 'ok' | 'warn' | 'err' {
+  if (!isError) return 'ok'
+  return /política de esta conexión|desactivado para esta conexión|no autorizó|^No existe «/i.test(text) ? 'warn' : 'err'
+}
+
 /** Resumen de una llamada a herramienta para mostrarla en el chat («describir_objeto dbo.Ventas»). */
 export function toolSummary(name: string, input: Record<string, unknown>): string {
   const arg = input.nombre ?? input.filtro ?? input.sql

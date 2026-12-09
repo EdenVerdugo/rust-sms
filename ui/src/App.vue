@@ -1294,8 +1294,9 @@ function assistantDeps(): ToolDeps {
     conn: p?.name ?? '',
     db,
     tab: () => (t ? { sql: editor.getValue(), selection: editor.getSelection() && !editor.getSelection()!.isEmpty() ? editor.getModel()!.getValueInRange(editor.getSelection()!) : '', message: t.msg, error: t.err } : null),
-    catalog: () => getCatalog(needDb(), server),
-    definition: o => definitionOf({ db: needDb(), ...o }, t?.server),
+    catalog: dbName => getCatalog(dbName || needDb(), server),
+    databases: async () => dbsBy.value[server ?? primaryId.value] ?? [],
+    definition: o => definitionOf(o, t?.server),
     query: async sql => {
       await useDb()
       const rows: Rows['rows'] = []
@@ -1329,7 +1330,7 @@ function assistantDeps(): ToolDeps {
         return parsePlans(xmls)
       } finally { if (on) await execute(key, 'SET SHOWPLAN_XML OFF', undefined, true, server).catch(() => { /* conexión perdida: el SET se va con ella */ }) }
     },
-    related: async o => { const [a, b] = await execute(key, depsSql(needDb(), o.schema, o.name), undefined, undefined, server); return parseDeps(db, a, b) },
+    related: async o => { const [a, b] = await execute(key, depsSql(o.db, o.schema, o.name), undefined, undefined, server); return parseDeps(o.db, a, b) },
   }
 }
 /** SQL que propone el asistente: se inserta tal cual en el cursor (sin interpretarlo como plantilla de snippet). */

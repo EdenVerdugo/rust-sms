@@ -5,9 +5,9 @@
 export type Item =
   | { kind: 'user'; text: string }
   | { kind: 'assistant'; text: string }
-  | { kind: 'tool'; id: string; label: string; state: 'run' | 'ok' | 'err' }
+  | { kind: 'tool'; id: string; label: string; state: 'run' | 'ok' | 'warn' | 'err'; /** el resultado (recortado), para ver el motivo */ detail?: string }
   | { kind: 'error'; text: string }
-  | { kind: 'meta'; text: string }
+  | { kind: 'meta'; text: string; /** costo aproximado de la respuesta, en dólares */ cost?: number }
 
 export interface Conversation {
   id: string
@@ -24,6 +24,7 @@ export interface Conversation {
 export const MAX_CONVERSATIONS = 100
 export const MAX_ITEMS = 300
 export const MAX_TEXT = 20_000
+export const MAX_DETAIL = 600
 
 const KINDS = new Set(['user', 'assistant', 'tool', 'error', 'meta'])
 const clip = (s: string) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + '\n… (recortado)' : s)
@@ -38,8 +39,9 @@ export function titleOf(items: Item[]): string {
 /** Copia lista para guardar: sin herramientas «en curso» (si se guardan a medias es que se cortaron), con tope de elementos y de texto. */
 export function snapshotItems(items: Item[]): Item[] {
   return items.slice(-MAX_ITEMS).map((i): Item => {
-    if (i.kind === 'tool') return { ...i, state: i.state === 'run' ? 'err' : i.state }
-    if (i.kind === 'user' || i.kind === 'assistant' || i.kind === 'error' || i.kind === 'meta') return { kind: i.kind, text: clip(i.text) }
+    if (i.kind === 'tool') return { ...i, state: i.state === 'run' ? 'err' : i.state, ...(i.detail ? { detail: i.detail.slice(0, MAX_DETAIL) } : {}) }
+    if (i.kind === 'meta') return { ...i, text: clip(i.text) }
+    if (i.kind === 'user' || i.kind === 'assistant' || i.kind === 'error') return { kind: i.kind, text: clip(i.text) }
     return i
   })
 }
@@ -48,7 +50,7 @@ const validItem = (i: unknown): i is Item => {
   if (!i || typeof i !== 'object') return false
   const o = i as Record<string, unknown>
   if (typeof o.kind !== 'string' || !KINDS.has(o.kind)) return false
-  return o.kind === 'tool' ? typeof o.id === 'string' && typeof o.label === 'string' && ['run', 'ok', 'err'].includes(String(o.state)) : typeof o.text === 'string'
+  return o.kind === 'tool' ? typeof o.id === 'string' && typeof o.label === 'string' && ['run', 'ok', 'warn', 'err'].includes(String(o.state)) : typeof o.text === 'string'
 }
 
 /** Lee el archivo; lo dañado o de otra versión se descarta (un historial roto no impide abrir el asistente). */
@@ -86,6 +88,9 @@ export function search(list: Conversation[], q: string): Conversation[] {
     return words.every(w => hay.includes(w))
   })
 }
+
+/** Costo aproximado acumulado de la conversación (suma de lo que informó cada respuesta). */
+export const totalCost = (items: Item[]) => items.reduce((a, i) => a + (i.kind === 'meta' && typeof i.cost === 'number' ? i.cost : 0), 0)
 
 export const countQuestions = (c: Conversation) => c.items.filter(i => i.kind === 'user').length
 

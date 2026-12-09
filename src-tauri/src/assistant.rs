@@ -54,20 +54,24 @@ fn tools_json() -> Value {
     json!([
         { "name": "contexto", "description": "Conexión y base activas, política de datos, la consulta y la selección de la pestaña actual del editor y su último error o mensaje. Úsala primero cuando la pregunta sea sobre «esta consulta» o «esta pestaña».",
           "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "listar_objetos", "description": "Lista tablas, vistas, procedimientos y funciones de la base activa (hasta 200), con un filtro opcional por parte del nombre.",
-          "inputSchema": { "type": "object", "properties": { "filtro": s("parte del nombre (sin distinguir mayúsculas)"), "tipo": { "type": "string", "enum": ["tabla", "vista", "procedimiento", "funcion"], "description": "limita a un tipo" } } } },
-        { "name": "describir_objeto", "description": "Columnas (tipo, nulabilidad, llave primaria, identity) de una tabla o vista, o parámetros de un procedimiento o función.",
-          "inputSchema": { "type": "object", "properties": { "nombre": s("esquema.nombre o solo el nombre") }, "required": ["nombre"] } },
-        { "name": "ver_definicion", "description": "Script CREATE de una tabla (reconstruido), vista, procedimiento, función o trigger.",
-          "inputSchema": { "type": "object", "properties": { "nombre": s("esquema.nombre o solo el nombre") }, "required": ["nombre"] } },
+        { "name": "listar_bases", "description": "Bases de datos del servidor de la pestaña actual, marcando la activa. Para nombrar objetos de otra base usa base.esquema.objeto.",
+          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "listar_objetos", "description": "Lista tablas, vistas, procedimientos y funciones de la base activa (o de otra con «base»; hasta 200), con un filtro opcional por parte del nombre.",
+          "inputSchema": { "type": "object", "properties": { "filtro": s("parte del nombre (sin distinguir mayúsculas)"), "tipo": { "type": "string", "enum": ["tabla", "vista", "procedimiento", "funcion"], "description": "limita a un tipo" }, "base": s("otra base del servidor (ver listar_bases); vacío = la activa") } } },
+        { "name": "describir_objeto", "description": "Columnas (tipo, nulabilidad, llave primaria, identity) de una tabla o vista, o parámetros de un procedimiento o función. Acepta objetos de otras bases (base.esquema.objeto o base..objeto).",
+          "inputSchema": { "type": "object", "properties": { "nombre": s("objeto, p. ej. dbo.Ventas, Ventas, Sid.dbo.CatClientes o Sid..CatClientes") }, "required": ["nombre"] } },
+        { "name": "ver_definicion", "description": "Script CREATE de una tabla (reconstruido), vista, procedimiento, función o trigger, por trozos de líneas: indica el rango y cómo pedir lo que sigue con desde_linea. Acepta objetos de otras bases.",
+          "inputSchema": { "type": "object", "properties": { "nombre": s("objeto, p. ej. dbo.sp_Algo o Sid..fnAlgo"), "desde_linea": { "type": "integer", "description": "primera línea a devolver (por defecto 1)" }, "lineas": { "type": "integer", "description": "cuántas líneas (por defecto 400, máximo 1500)" } }, "required": ["nombre"] } },
+        { "name": "buscar_en_definicion", "description": "Líneas de la definición de un objeto que contienen un texto (con algo de contexto y su número de línea), para localizar algo en un procedimiento largo sin leerlo entero.",
+          "inputSchema": { "type": "object", "properties": { "nombre": s("objeto, como en ver_definicion"), "texto": s("texto a buscar (sin distinguir mayúsculas)"), "contexto": { "type": "integer", "description": "líneas de contexto a cada lado (por defecto 2)" }, "max": { "type": "integer", "description": "máximo de coincidencias (por defecto 20)" } }, "required": ["nombre", "texto"] } },
         { "name": "consultar", "description": "Ejecuta un SELECT de solo lectura en la conexión activa y devuelve hasta 50 filas. Solo disponible si la política de la conexión permite filas; nunca escribe.",
           "inputSchema": { "type": "object", "properties": { "sql": s("una sentencia SELECT (o WITH … SELECT)") }, "required": ["sql"] } },
         { "name": "revisar_sql", "description": "Pasa el linter de la aplicación (22 reglas: UPDATE sin WHERE, tablas o columnas inexistentes, NOLOCK…) sobre un SQL, o sobre la consulta de la pestaña si no se da.",
           "inputSchema": { "type": "object", "properties": { "sql": s("SQL a revisar (opcional)") } } },
         { "name": "plan_estimado", "description": "Plan de ejecución estimado de una consulta (sin ejecutarla): costo, operadores más caros y avisos.",
           "inputSchema": { "type": "object", "properties": { "sql": s("consulta a analizar") }, "required": ["sql"] } },
-        { "name": "donde_se_usa", "description": "Objetos de la base que usan a un objeto (dependencias del catálogo y menciones por texto) y objetos que él usa.",
-          "inputSchema": { "type": "object", "properties": { "nombre": s("esquema.nombre o solo el nombre") }, "required": ["nombre"] } }
+        { "name": "donde_se_usa", "description": "Objetos de la base que usan a un objeto (dependencias del catálogo y menciones por texto) y objetos que él usa. Acepta objetos de otras bases.",
+          "inputSchema": { "type": "object", "properties": { "nombre": s("objeto: esquema.nombre, base.esquema.objeto o solo el nombre") }, "required": ["nombre"] } }
     ])
 }
 

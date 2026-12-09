@@ -10,7 +10,8 @@ export type Policy = 'off' | 'schema' | 'data'
 export interface Rows { columns: string[]; rows: (string | number | boolean | null)[][]; truncated: boolean }
 export interface LintLine { rule: string; level: string; line: number; title: string }
 export interface Related { db: string; schema: string; name: string; type: string; how: string }
-export interface ObjRef { kind: 'table' | 'module'; schema: string; name: string }
+/** Objeto ya resuelto: `db` es siempre la base donde está (puede no ser la activa). */
+export interface ObjRef { kind: 'table' | 'module'; db: string; schema: string; name: string }
 
 export interface ToolDeps {
   policy: Policy
@@ -18,27 +19,32 @@ export interface ToolDeps {
   conn: string
   db: string
   tab(): { sql: string; selection: string; message: string; error: boolean } | null
-  catalog(): Promise<Catalog>
+  /** catálogo de una base del servidor de la pestaña (sin argumento: la base activa); rechaza si no existe o no hay acceso */
+  catalog(db?: string): Promise<Catalog>
+  /** nombres de las bases del servidor */
+  databases(): Promise<string[]>
   definition(o: ObjRef): Promise<string>
   /** ejecuta un SELECT ya validado; el límite de filas lo aplica quien implementa */
   query(sql: string): Promise<Rows>
   confirm(message: string): Promise<boolean>
   lint(sql: string): Promise<LintLine[]>
   plan(sql: string): Promise<Plan>
-  related(o: { schema: string; name: string }): Promise<{ usedBy: Related[]; uses: Related[] }>
+  related(o: { db: string; schema: string; name: string }): Promise<{ usedBy: Related[]; uses: Related[] }>
 }
 export interface ToolOut { text: string; isError: boolean }
 
 export const MAX_ROWS = 50
-const CAP_DEF = 30_000
+export const DEF_LINES = 400 // líneas por defecto de ver_definicion
+const MAX_LINES = 1500
+const CAP_DEF = 30_000 // tope de caracteres por respuesta de ver_definicion
 const CAP_TAB = 20_000
 const ok = (text: string): ToolOut => ({ text, isError: false })
 const fail = (text: string): ToolOut => ({ text, isError: true })
 const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n… (recortado: ${s.length - n} caracteres más)` : s)
 const POLICY_TXT: Record<Policy, string> = { off: 'desactivado', schema: 'solo estructura (sin filas de datos)', data: 'estructura y filas de muestra' }
-const TYPE_TXT = { table: 'tabla', view: 'vista', proc: 'procedimiento', func: 'funcion' } as const
+const int = (v: unknown, def: number, min: number, max: number) => Math.min(max, Math.max(min, Math.floor(Number(v)) || def))
 
-interface Found { kind: keyof typeof TYPE_TXT; schema: string; name: string; table?: Table; routine?: Routine }
+interface Found { kind: 'table' | 'view' | 'proc' | 'func'; schema: string; name: string; table?: Table; routine?: Routine }
 
 /** «dbo.Tabla», «[dbo].[Tabla]» o «Tabla» → el objeto del catálogo (tablas y vistas primero, luego rutinas). */
 export function findObject(cat: Catalog, name: string): Found | null {
@@ -53,13 +59,42 @@ export function findObject(cat: Catalog, name: string): Found | null {
   return r ? { kind: r.kind === 'Function' ? 'func' : 'proc', schema: r.schema, name: r.name, routine: r } : null
 }
 
-const notFound = (cat: Catalog, name: string): ToolOut => {
+/**
+ * Un nombre de objeto escrito como en T-SQL: `base.esquema.objeto`, `base..objeto` (esquema por defecto), `esquema.objeto` u `objeto`, con o sin corchetes.
+ * `db` vacío = la base activa.
+ */
+export function splitName(name: string): { db: string; schema: string; name: string } | null {
+  const parts = name.trim().split('.').map(p => p.trim().replace(/^\[|\]$/g, ''))
+  const obj = parts[parts.length - 1]
+  if (!obj) return null
+  if (parts.length >= 3) return { db: parts[parts.length - 3], schema: parts[parts.length - 2], name: obj }
+  if (parts.length === 2) return { db: '', schema: parts[0], name: obj }
+  return { db: '', schema: '', name: obj }
+}
+
+interface Located { found: Found; db: string; cat: Catalog }
+/** Busca el objeto en la base que diga el nombre (o la activa). Devuelve el objeto o el error listo para el modelo. */
+async function locate(name: string, d: ToolDeps): Promise<Located | ToolOut> {
+  const sp = splitName(name)
+  if (!sp) return fail('Falta «nombre».')
+  const db = sp.db || d.db
+  let cat: Catalog
+  try { cat = await d.catalog(sp.db || undefined) } catch (e) {
+    return fail(sp.db ? `No pude leer la base «${sp.db}» (¿existe y hay acceso?): ${e instanceof Error ? e.message : String(e)}. Usa listar_bases para ver las que hay.` : (e instanceof Error ? e.message : String(e)))
+  }
+  const found = findObject(cat, sp.schema ? `${sp.schema}.${sp.name}` : sp.name)
+  return found ? { found, db, cat } : notFound(cat, name, db)
+}
+const isOut = (x: Located | ToolOut): x is ToolOut => 'isError' in x
+
+const notFound = (cat: Catalog, name: string, db: string): ToolOut => {
   const n = name.split('.').pop()!.replace(/[[\]]/g, '').toLowerCase()
   const near = [...cat.tables.map(t => `${t.schema}.${t.name}`), ...cat.routines.map(r => `${r.schema}.${r.name}`)].filter(x => n.length >= 3 && x.toLowerCase().includes(n.slice(0, Math.max(3, Math.floor(n.length / 2))))).slice(0, 8)
-  return fail(`No existe «${name}» en esta base.${near.length ? ` Nombres parecidos: ${near.join(', ')}.` : ' Usa listar_objetos con un filtro para buscarlo.'}`)
+  return fail(`No existe «${name}» en la base «${db}».${near.length ? ` Nombres parecidos: ${near.join(', ')}.` : ' Usa listar_objetos con un filtro para buscarlo.'}`)
 }
 
 const cell = (v: string | number | boolean | null) => (v === null ? 'NULL' : String(v).replace(/\s+/g, ' ').slice(0, 200))
+const full = (db: string, activa: string, f: { schema: string; name: string }) => `${db !== activa ? db + '.' : ''}${f.schema}.${f.name}`
 
 export function summarizePlan(plan: Plan): string {
   if (!plan.statements.length) return 'El servidor no devolvió operadores.'
@@ -74,6 +109,39 @@ export function summarizePlan(plan: Plan): string {
     for (const m of s.missing) lines.push(`Índice faltante sugerido (impacto ${m.impact.toFixed(1)} %) en ${m.table}: ${m.sql.replace(/\s+/g, ' ')}`)
     return lines.join('\n')
   }).join('\n\n')
+}
+
+/** Un trozo de una definición larga: líneas `from`.. (hasta `n` líneas y CAP_DEF caracteres), con el rango y cómo pedir lo que sigue. */
+export function pageDefinition(text: string, from: number, n: number): string {
+  const lines = text.split('\n')
+  if (from > lines.length) return `La definición tiene ${lines.length} líneas: desde_linea=${from} está fuera de rango.`
+  let end = Math.min(lines.length, from - 1 + n)
+  let body = lines.slice(from - 1, end).join('\n')
+  if (body.length > CAP_DEF) { // por caracteres: se corta en el último salto de línea que quepa
+    const cut = body.lastIndexOf('\n', CAP_DEF)
+    body = body.slice(0, cut > 0 ? cut : CAP_DEF)
+    end = from - 1 + body.split('\n').length
+  }
+  const more = end < lines.length
+  return `Líneas ${from}–${end} de ${lines.length}${more ? ` — hay más: vuelve a llamar con desde_linea=${end + 1}` : ' (fin)'}\n${body}`
+}
+
+/** Las líneas que contienen `texto` (sin distinguir mayúsculas), con contexto, para no tener que leer una definición entera. */
+export function searchDefinition(text: string, needle: string, ctx: number, max: number): string {
+  const lines = text.split('\n')
+  const n = needle.toLowerCase()
+  const hits: number[] = []
+  lines.forEach((l, i) => { if (l.toLowerCase().includes(n)) hits.push(i) })
+  if (!hits.length) return `«${needle}» no aparece en la definición (${lines.length} líneas).`
+  const blocks: [number, number][] = []
+  for (const h of hits.slice(0, max)) {
+    const a = Math.max(0, h - ctx), b = Math.min(lines.length - 1, h + ctx)
+    const last = blocks[blocks.length - 1]
+    if (last && a <= last[1] + 1) last[1] = b
+    else blocks.push([a, b])
+  }
+  const out = blocks.map(([a, b]) => lines.slice(a, b + 1).map((l, k) => `${a + k + 1}${hits.includes(a + k) ? ':' : '-'} ${l}`).join('\n'))
+  return `${hits.length} línea(s) con «${needle}»${hits.length > max ? ` (se muestran las ${max} primeras)` : ''}; «N:» marca la coincidencia y «N-» el contexto:\n${out.join('\n…\n')}`
 }
 
 export async function runTool(name: string, args: Record<string, unknown>, d: ToolDeps): Promise<ToolOut> {
@@ -92,8 +160,17 @@ export async function runTool(name: string, args: Record<string, unknown>, d: To
       ].filter(Boolean).join('\n\n'))
     }
 
+    case 'listar_bases': {
+      try {
+        const dbs = await d.databases()
+        return ok(`${dbs.length} base(s) en el servidor (activa: ${d.db || '—'}):\n${dbs.map(x => `${x}${x.toLowerCase() === d.db.toLowerCase() ? ' (activa)' : ''}`).join('\n')}`)
+      } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
+    }
+
     case 'listar_objetos': {
-      const cat = await d.catalog()
+      const base = str('base')
+      let cat: Catalog
+      try { cat = await d.catalog(base || undefined) } catch (e) { return fail(base ? `No pude leer la base «${base}»: ${e instanceof Error ? e.message : String(e)}. Usa listar_bases.` : (e instanceof Error ? e.message : String(e))) }
       const filtro = str('filtro').toLowerCase()
       const tipo = str('tipo')
       const all: { text: string; type: string }[] = [
@@ -102,37 +179,42 @@ export async function runTool(name: string, args: Record<string, unknown>, d: To
       ].filter(o => (!filtro || o.text.toLowerCase().includes(filtro)) && (!tipo || o.type === tipo)).sort((a, b) => a.text.localeCompare(b.text))
       if (!all.length) return ok('Sin coincidencias.')
       const shown = all.slice(0, 200)
-      return ok(`${all.length} objeto(s) en ${d.db}${all.length > shown.length ? ` (se muestran 200; afina con un filtro)` : ''}:\n${shown.map(o => `${o.text} (${o.type})`).join('\n')}`)
+      return ok(`${all.length} objeto(s) en ${base || d.db}${all.length > shown.length ? ` (se muestran 200; afina con un filtro)` : ''}:\n${shown.map(o => `${o.text} (${o.type})`).join('\n')}`)
     }
 
     case 'describir_objeto': {
       const nombre = str('nombre')
       if (!nombre) return fail('Falta «nombre».')
-      const cat = await d.catalog()
-      const f = findObject(cat, nombre)
-      if (!f) return notFound(cat, nombre)
+      const loc = await locate(nombre, d)
+      if (isOut(loc)) return loc
+      const { found: f, db } = loc
       if (f.table) {
         const t = f.table
         const cols = t.cols.slice(0, 300).map(c => `- ${c.name} ${c.type}${c.nullable ? '' : ' NOT NULL'}${c.pk ? ' PK' : ''}${c.identity ? ' IDENTITY' : ''}${c.computed ? ' (calculada)' : ''}`)
-        return ok(`${f.kind === 'view' ? 'Vista' : 'Tabla'} ${t.schema}.${t.name}${t.synonym ? ` (sinónimo de ${t.synonym})` : ''} · ${t.cols.length} columna(s):\n${cols.join('\n') || '(sin columnas)'}${t.cols.length > 300 ? '\n… (más columnas)' : ''}`)
+        return ok(`${f.kind === 'view' ? 'Vista' : 'Tabla'} ${full(db, d.db, t)}${t.synonym ? ` (sinónimo de ${t.synonym})` : ''} · ${t.cols.length} columna(s):\n${cols.join('\n') || '(sin columnas)'}${t.cols.length > 300 ? '\n… (más columnas)' : ''}`)
       }
       const r = f.routine!
-      return ok(`${r.kind === 'Function' ? 'Función' : 'Procedimiento'} ${r.schema}.${r.name} · ${r.params.length} parámetro(s):\n${r.params.map(p => `- ${p.name} ${p.type}${p.out ? ' OUTPUT' : ''}`).join('\n') || '(sin parámetros)'}`)
+      return ok(`${r.kind === 'Function' ? 'Función' : 'Procedimiento'} ${full(db, d.db, r)} · ${r.params.length} parámetro(s):\n${r.params.map(p => `- ${p.name} ${p.type}${p.out ? ' OUTPUT' : ''}`).join('\n') || '(sin parámetros)'}`)
     }
 
-    case 'ver_definicion': {
+    case 'ver_definicion':
+    case 'buscar_en_definicion': {
       const nombre = str('nombre')
       if (!nombre) return fail('Falta «nombre».')
-      const cat = await d.catalog()
-      const f = findObject(cat, nombre)
-      if (!f) return notFound(cat, nombre)
-      try {
-        return ok(cap(await d.definition({ kind: f.kind === 'table' ? 'table' : 'module', schema: f.schema, name: f.name }), CAP_DEF))
-      } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
+      const needle = str('texto')
+      if (name === 'buscar_en_definicion' && !needle) return fail('Falta «texto» (lo que se busca dentro de la definición).')
+      const loc = await locate(nombre, d)
+      if (isOut(loc)) return loc
+      const { found: f, db } = loc
+      let text: string
+      try { text = await d.definition({ kind: f.kind === 'table' ? 'table' : 'module', db, schema: f.schema, name: f.name }) } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
+      return ok(name === 'buscar_en_definicion'
+        ? `${full(db, d.db, f)}: ${searchDefinition(text, needle, int(args.contexto, 2, 0, 10), int(args.max, 20, 1, 60))}`
+        : `${full(db, d.db, f)} · ${pageDefinition(text, int(args.desde_linea, 1, 1, 1_000_000), int(args.lineas, DEF_LINES, 1, MAX_LINES))}`)
     }
 
     case 'consultar': {
-      if (d.policy !== 'data') return fail('La política de esta conexión no permite que el asistente lea filas de datos (solo estructura). Puedes seguir con la estructura, las definiciones y los planes; si el usuario quiere datos, puede cambiarlo en la conexión («Asistente (Claude)» → «Estructura y filas»).')
+      if (d.policy !== 'data') return fail('La política de esta conexión no permite que el asistente lea filas de datos (solo estructura). No uses consultar para leer metadatos ni definiciones: para eso están listar_bases, listar_objetos, describir_objeto, ver_definicion (con desde_linea para leer por trozos) y buscar_en_definicion. Si el usuario quiere datos, puede cambiarlo en la conexión («Asistente (Claude)» → «Estructura y filas»).')
       const sql = str('sql')
       if (!sql) return fail('Falta «sql».')
       if (sql.length > 8000) return fail('La consulta es demasiado larga (máximo 8000 caracteres).')
@@ -163,13 +245,13 @@ export async function runTool(name: string, args: Record<string, unknown>, d: To
     case 'donde_se_usa': {
       const nombre = str('nombre')
       if (!nombre) return fail('Falta «nombre».')
-      const cat = await d.catalog()
-      const f = findObject(cat, nombre)
-      if (!f) return notFound(cat, nombre)
+      const loc = await locate(nombre, d)
+      if (isOut(loc)) return loc
+      const { found: f, db } = loc
       try {
-        const r = await d.related({ schema: f.schema, name: f.name })
-        const fmt = (x: Related) => `- ${x.db !== d.db ? x.db + '.' : ''}${x.schema ? x.schema + '.' : ''}${x.name}${x.type ? ` (${x.type.replace(/^SQL_/, '').replace(/_/g, ' ').toLowerCase()})` : ''}${x.how && x.how !== 'dependencia' ? ` · ${x.how}` : ''}`
-        return ok(`Lo usan (${r.usedBy.length}):\n${r.usedBy.map(fmt).join('\n') || '(nadie, según el catálogo)'}\n\nUsa (${r.uses.length}):\n${r.uses.map(fmt).join('\n') || '(nada)'}`)
+        const r = await d.related({ db, schema: f.schema, name: f.name })
+        const fmt = (x: Related) => `- ${x.db !== db ? x.db + '.' : ''}${x.schema ? x.schema + '.' : ''}${x.name}${x.type ? ` (${x.type.replace(/^SQL_/, '').replace(/_/g, ' ').toLowerCase()})` : ''}${x.how && x.how !== 'dependencia' ? ` · ${x.how}` : ''}`
+        return ok(`${full(db, d.db, f)}\nLo usan (${r.usedBy.length}):\n${r.usedBy.map(fmt).join('\n') || '(nadie, según el catálogo)'}\n\nUsa (${r.uses.length}):\n${r.uses.map(fmt).join('\n') || '(nada)'}`)
       } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
     }
 
@@ -183,10 +265,13 @@ export const SYSTEM_PROMPT = `Eres el asistente de SQL Server integrado en rust-
 
 Cómo trabajar:
 - Responde en español, claro y breve. No repitas la pregunta.
-- Tienes herramientas (mcp__sms__*) que leen la conexión y la base activas de la aplicación: contexto, listar_objetos, describir_objeto, ver_definicion, consultar, revisar_sql, plan_estimado y donde_se_usa. Úsalas en vez de suponer. Si la pregunta es sobre «esta consulta» o «esta pestaña», empieza con contexto.
+- Tienes herramientas (mcp__sms__*) que leen la conexión y las bases del servidor: contexto, listar_bases, listar_objetos, describir_objeto, ver_definicion, buscar_en_definicion, consultar, revisar_sql, plan_estimado y donde_se_usa. Úsalas en vez de suponer. Si la pregunta es sobre «esta consulta» o «esta pestaña», empieza con contexto.
+- Los objetos de otras bases se nombran como en T-SQL: base.esquema.objeto o base..objeto (esquema por defecto). Funcionan en describir_objeto, ver_definicion, buscar_en_definicion y donde_se_usa; listar_objetos acepta «base». Si un nombre del SQL lleva prefijo de base, úsalo tal cual.
+- Una definición larga se lee por trozos: ver_definicion devuelve un rango de líneas e indica el desde_linea para continuar. Para localizar algo concreto dentro de una definición grande usa buscar_en_definicion en vez de leerla entera.
+- NO uses consultar para leer metadatos ni definiciones (OBJECT_DEFINITION, sys.*, INFORMATION_SCHEMA): para eso están las otras herramientas, y consultar puede estar desactivada en la conexión.
 - Antes de escribir una consulta sobre tablas, comprueba nombres y columnas con describir_objeto o listar_objetos. No inventes nombres.
 - NO puedes modificar nada. Toda sentencia que cambie datos o esquema (INSERT, UPDATE, DELETE, DDL…) la propones en un bloque \`\`\`sql para que la persona la revise y la ejecute; adviértele de lo que afecta, de si falta WHERE o conviene una transacción.
 - Propón el SQL en un solo bloque \`\`\`sql con el script completo, listo para pegar en el editor (T-SQL, nombres con esquema).
 - consultar solo lee (máximo 50 filas). Si una herramienta dice que la política de la conexión no lo permite, explícalo y sigue sin esos datos.
 - Para optimizar, apóyate en plan_estimado y revisar_sql, y explica el porqué de cada cambio.
-- Si no estás seguro de algo, dilo; no afirmes lo que no verificaste con las herramientas.`
+- Si no estás seguro de algo, o no pudiste leer una parte, dilo; no afirmes lo que no verificaste con las herramientas.`
