@@ -10,6 +10,10 @@ const defaults = {
   lintOff: [] as string[],
   /** Nivel propio por regla (solo las que difieren del de fábrica); también se reemplaza entero al cambiarlo. */
   lintLevels: {} as Record<string, 'error' | 'warning' | 'info'>,
+  /** Asistente (Claude Code): ruta de claude.exe (vacía = automática), modelo (vacío = el del CLI) y si ya se aceptó el aviso de datos. */
+  assistantPath: '',
+  assistantModel: '',
+  assistantAck: false,
   /** Tema de color (ver themes.ts). */
   theme: 'dark',
   /** Tamaño de fuente del editor SQL. */

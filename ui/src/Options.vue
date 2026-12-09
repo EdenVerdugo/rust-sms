@@ -6,6 +6,7 @@ import { resetSettings, settings } from './settings'
 import { THEMES } from './themes'
 import { RULES } from './sql/lint'
 import LintRules from './LintRules.vue'
+import { assistantCheck } from './assistant/client'
 import { checkNow } from './updates'
 
 const emit = defineEmits<{ close: [] }>()
@@ -19,6 +20,13 @@ const onRows = (e: Event) => (settings.maxRows = clamp((e.target as HTMLInputEle
 const onFont = (e: Event) => (settings.fontSize = clamp((e.target as HTMLInputElement).value, 10, 28, 14))
 
 const showLint = ref(false)
+// asistente: comprobar que Claude Code responde
+const asMsg = ref('')
+const asBad = ref(false)
+async function checkAssistant() {
+  asMsg.value = 'Comprobando…'; asBad.value = false
+  try { asMsg.value = `Listo: ${await assistantCheck(settings.assistantPath)}` } catch (e) { asMsg.value = String(e); asBad.value = true }
+}
 const themeGroups = ['Oscuros', 'Claros'].map((label, i) => ({ label, ids: Object.keys(THEMES).filter(id => !!THEMES[id].light === (i === 1)) }))
 
 // registro de la app para abrir archivos .sql (solo Windows)
@@ -110,6 +118,18 @@ onUnmounted(() => window.removeEventListener('keydown', esc))
           <button @click="showLint = true">Configurar reglas…</button>
         </div>
         <small>Subraya en el editor el código dudoso (UPDATE sin WHERE, SELECT *, tablas inexistentes…) con la explicación en el tooltip.</small>
+      </section>
+
+      <section>
+        <h3>Asistente (Claude)</h3>
+        <label>Ruta de claude (vacía = automática)
+          <input v-model="settings.assistantPath" style="width: 100%" placeholder="p. ej. C:\Users\tu-usuario\.local\bin\claude.exe" />
+        </label>
+        <label>Modelo (vacío = el que use Claude Code)
+          <input v-model="settings.assistantModel" placeholder="p. ej. sonnet" />
+        </label>
+        <div class="row"><span :class="{ bad: asBad }">{{ asMsg || 'Requiere Claude Code instalado y con sesión iniciada.' }}</span><button @click="checkAssistant">Comprobar</button></div>
+        <small>Se abre con «✦ Asistente» o Ctrl+Shift+A. Qué datos puede ver se elige en cada conexión.</small>
       </section>
 
       <section v-if="assocAvailable">

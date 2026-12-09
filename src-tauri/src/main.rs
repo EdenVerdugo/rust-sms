@@ -12,6 +12,8 @@ use std::{
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tokio::{sync::Mutex, task::AbortHandle};
 
+mod assistant;
+
 /// Una conexión por pestaña (conserva USE/transacciones). Cancelar = abortar la tarea y soltar la conexión.
 #[derive(Default)]
 struct App {
@@ -52,6 +54,13 @@ struct Profile {
     /// solo lectura: la interfaz rechaza las sentencias que escriben (el servidor no lo impone)
     #[serde(default)]
     read_only: bool,
+    /// asistente (Claude): qué puede salir de esta conexión: "off" nada, "schema" solo estructura (por defecto), "data" estructura y filas de muestra
+    #[serde(default = "assistant_schema")]
+    assistant: String,
+}
+
+fn assistant_schema() -> String {
+    "schema".to_string()
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -674,9 +683,11 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(App::default())
+        .manage(assistant::Assistant::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready
+            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
+            assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

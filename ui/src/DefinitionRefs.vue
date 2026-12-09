@@ -1,49 +1,27 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { execute } from './api'
+import { depsSql, parseDeps, type Related } from './deps'
 
 // «Dónde se usa» (Shift+F12): objetos que usan al objeto (sys.sql_expression_dependencies y, aparte, módulos que mencionan su nombre)
 // y objetos que él usa. Un clic abre la definición del objeto elegido.
 const props = defineProps<{ db: string; schema: string; name: string; profile?: string }>()
 const emit = defineEmits<{ close: []; open: [item: { db: string; schema: string; name: string; type: string }] }>()
 
-interface Row { db: string; schema: string; name: string; type: string; how: string }
+type Row = Related
 const usedBy = ref<Row[]>([])
 const uses = ref<Row[]>([])
 const tab = ref<'by' | 'uses'>('by')
 const busy = ref(true)
 const err = ref('')
 
-const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
-const lit = (s: string) => s.replace(/'/g, "''")
-
 onMounted(async () => {
   window.addEventListener('keydown', esc, true) // captura: ver DefinitionPeek.vue
-  const d = q(props.db)
-  const full = lit(`${q(props.db)}.${q(props.schema)}.${q(props.name)}`)
-  // la búsqueda por texto necesita un nombre con cuerpo: con 1–3 letras solo daría coincidencias falsas
-  const text = props.name.length >= 4
-    ? `UNION
-SELECT s.name, o.name, o.type_desc, N'menciona el nombre'
-FROM ${d}.sys.sql_modules m JOIN ${d}.sys.objects o ON o.object_id = m.object_id JOIN ${d}.sys.schemas s ON s.schema_id = o.schema_id
-WHERE m.object_id <> @id AND CHARINDEX(N'${lit(props.name)}', m.definition) > 0
-  AND NOT EXISTS (SELECT 1 FROM ${d}.sys.sql_expression_dependencies x WHERE x.referencing_id = m.object_id AND x.referenced_id = @id)`
-    : ''
-  const sql = `DECLARE @id int = OBJECT_ID(N'${full}');
-SELECT s.name, o.name, o.type_desc, N'dependencia'
-FROM ${d}.sys.sql_expression_dependencies x JOIN ${d}.sys.objects o ON o.object_id = x.referencing_id JOIN ${d}.sys.schemas s ON s.schema_id = o.schema_id
-WHERE x.referenced_id = @id AND x.referencing_id <> @id
-${text}
-ORDER BY 3, 1, 2;
-SELECT ISNULL(x.referenced_database_name, N''), ISNULL(x.referenced_schema_name, N''), x.referenced_entity_name, ISNULL(o.type_desc, N'')
-FROM ${d}.sys.sql_expression_dependencies x LEFT JOIN ${d}.sys.objects o ON o.object_id = x.referenced_id
-WHERE x.referencing_id = @id
-GROUP BY x.referenced_database_name, x.referenced_schema_name, x.referenced_entity_name, o.type_desc
-ORDER BY 4, 2, 3;`
   try {
-    const [a, b] = await execute(props.profile ? `_script::${props.profile}` : '_script', sql, undefined, undefined, props.profile)
-    usedBy.value = (a?.rows ?? []).map(r => ({ db: props.db, schema: String(r[0]), name: String(r[1]), type: String(r[2]), how: String(r[3]) }))
-    uses.value = (b?.rows ?? []).map(r => ({ db: String(r[0]) || props.db, schema: String(r[1]), name: String(r[2]), type: String(r[3]), how: '' }))
+    const [a, b] = await execute(props.profile ? `_script::${props.profile}` : '_script', depsSql(props.db, props.schema, props.name), undefined, undefined, props.profile)
+    const r = parseDeps(props.db, a, b)
+    usedBy.value = r.usedBy
+    uses.value = r.uses
   } catch (e) { err.value = String(e) } finally { busy.value = false }
 })
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')

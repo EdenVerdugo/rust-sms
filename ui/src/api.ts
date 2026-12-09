@@ -14,6 +14,8 @@ export interface Profile {
   color?: string | null; prod?: boolean
   /** solo lectura: la app rechaza sentencias que escriben (ver readonly.ts) */
   read_only?: boolean
+  /** asistente (Claude): qué puede salir de la conexión — off: nada, schema: solo estructura (por defecto), data: estructura y filas de muestra */
+  assistant?: 'off' | 'schema' | 'data'
 }
 export interface Store { last: string | null; profiles: Profile[] }
 

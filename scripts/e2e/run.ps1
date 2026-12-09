@@ -38,6 +38,15 @@ try {
     $p | Add-Member -NotePropertyName prod -NotePropertyValue $true -Force
     Write-Utf8 (Join-Path $data 'profiles.json') ($store | ConvertTo-Json -Depth 10)
   }
+  if ($Script -eq 'assistant-data.mjs') {
+    # la conexión local permite filas al asistente mientras dura la prueba (profiles.json se restaura al final)
+    $store = Get-Content (Join-Path $data 'profiles.json') -Raw | ConvertFrom-Json
+    $p = $store.profiles | Where-Object { $_.name -eq $Profile }
+    if (-not $p) { throw "No hay una conexión llamada «$Profile»." }
+    if ($p.prod) { throw "«$Profile» ya es de producción: esta prueba solo corre en local." }
+    $p | Add-Member -NotePropertyName assistant -NotePropertyValue 'data' -Force
+    Write-Utf8 (Join-Path $data 'profiles.json') ($store | ConvertTo-Json -Depth 10)
+  }
   if ($Script -eq 'snippets.mjs') {
     # snippets de prueba: Alt+8 inserta, Alt+9 inserta y ejecuta, Alt+7 ejecuta llenando el primer marcador con la selección
     $seed = [ordered]@{ v = 1; vars = @{}; snippets = @(

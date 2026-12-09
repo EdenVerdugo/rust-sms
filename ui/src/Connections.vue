@@ -19,7 +19,7 @@ const pwInput = ref<HTMLInputElement>()
 
 const COLORS = ['#b91c1c', '#c2410c', '#15803d', '#0e7490', '#7e22ce', '#475569']
 function blank(): Profile {
-  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true, color: null, prod: false, read_only: false }
+  return { id: crypto.randomUUID(), name: '', host: 'localhost', port: 1433, user: 'sa', database: null, trust_cert: true, encrypt: true, save_password: true, color: null, prod: false, read_only: false, assistant: 'schema' }
 }
 
 const isNew = computed(() => !profiles.value.some(p => p.id === form.value.id))
@@ -156,6 +156,14 @@ onMounted(() => refresh())
         </div>
         <label class="check"><input v-model="form.prod" type="checkbox" /> Producción: confirmar siempre las sentencias destructivas (UPDATE, DELETE, DROP…) y los errores del linter</label>
         <label class="check"><input v-model="form.read_only" type="checkbox" /> Solo lectura: rechazar INSERT, UPDATE, DELETE, DDL y procedimientos que no sean de consulta</label>
+        <label>Asistente (Claude): qué puede salir de esta conexión
+          <select v-model="form.assistant">
+            <option value="off">Sin acceso</option>
+            <option value="schema">Solo estructura (nombres, columnas, definiciones, planes)</option>
+            <option value="data">Estructura y filas de muestra</option>
+          </select>
+          <small>Nunca modifica nada. Con filas de muestra, en producción cada consulta pide tu permiso.</small>
+        </label>
         <label class="check"><input v-model="form.save_password" type="checkbox" /> Guardar contraseña en este equipo (almacén seguro de Windows)</label>
         <label class="check"><input v-model="form.trust_cert" type="checkbox" :disabled="!form.encrypt" /> Confiar en el certificado del servidor</label>
         <label class="check"><input v-model="form.encrypt" type="checkbox" /> Cifrar la conexión (TLS)</label>

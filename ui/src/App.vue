@@ -19,7 +19,7 @@ import PromptDialog from './PromptDialog.vue'
 import { connKey, summary, targetKey, type Target } from './multi'
 import { describe, findDestructive, needsConfirmation, severe } from './guard'
 import { snapshot, StatsAcc, type Stats } from './stats'
-import { isPlanXml } from './plan'
+import { isPlanXml, parsePlans } from './plan'
 import { addEntry, type Entry } from './history'
 import { appReady, cancel, closeTab, listProfiles, setTabProfile, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
@@ -42,6 +42,10 @@ import { readOnlyGuard } from './readonly'
 import { hover, nameAt, type Catalog } from './sql/intellisense'
 import { loadDefinition, loadTableDdl } from './ddl'
 import { scriptCreateTable } from './scriptgen'
+import Assistant from './Assistant.vue'
+import { assistantToolResult, onToolCall } from './assistant/client'
+import { MAX_ROWS, runTool, type Policy, type Rows, type ToolDeps } from './assistant/tools'
+import { depsSql, parseDeps } from './deps'
 import DefinitionPeek from './DefinitionPeek.vue'
 import DefinitionRefs from './DefinitionRefs.vue'
 import { nameParts } from './catalog'
@@ -1002,6 +1006,12 @@ onMounted(() => {
   watch(() => settings.lintLevels, v => setLintLevels(v), { immediate: true }) // niveles propios: antes de recalcular los subrayados
   watch(() => [settings.lint, settings.lintOff, settings.lintLevels, cur.value?.db, cur.value?.server], () => void runLint())
   void runLint()
+  // asistente: llamadas a herramientas desde Claude Code (servidor MCP local → evento → aquí)
+  onToolCall(async c => {
+    let out: { text: string; isError: boolean }
+    try { out = await runTool(c.name, c.args, assistantDeps()) } catch (e) { out = { text: e instanceof Error ? e.message : String(e), isError: true } }
+    await assistantToolResult(c.id, out.text, out.isError).catch(() => { /* el backend ya no esperaba */ })
+  }).then(u => { unlistenTool = u }).catch(() => { /* fuera de Tauri (vista previa del frontend) */ })
   // gancho para las pruebas E2E (scripts/e2e): lee los subrayados del linter de la pestaña activa sin tener que pasar el cursor sobre cada uno
   ;(window as unknown as { __sms: unknown }).__sms = {
     markers: () => monaco.editor.getModelMarkers({ resource: editor.getModel()?.uri }).filter(m => m.source === 'lint').map(m => ({ rule: m.code, severity: m.severity, line: m.startLineNumber, col: m.startColumn, message: m.message.split('\n').slice(0, 2).join(' | ') })),
@@ -1067,6 +1077,7 @@ onMounted(() => {
 let stopWatching: (() => void) | undefined
 let providers: ({ dispose(): void } | (() => void))[] = []
 onUnmounted(() => {
+  unlistenTool?.()
   providers.forEach(p => (typeof p === 'function' ? p() : p.dispose()))
   providers = []
   stopWatching?.()
@@ -1139,6 +1150,7 @@ const menus = computed(() => {
         { label: 'Snippets…', action: openSnippets },
         { label: 'Variables binarias (imágenes, archivos)…', action: () => (showBinVars.value = true) },
         { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
+        { label: 'Asistente (Claude)…', hint: 'Ctrl+Shift+A', action: () => (showAssistant.value = !showAssistant.value) },
         { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
     },
@@ -1176,6 +1188,7 @@ function onDragDrop(text: string, x: number, y: number) {
 
 // atajos de archivo: funcionan con el foco en el editor, en la grilla o en cualquier parte
 function onKey(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.code === 'KeyA') { e.preventDefault(); e.stopPropagation(); showAssistant.value = !showAssistant.value; return }
   // atajo de un snippet (solo con el cursor en el editor y sin diálogos encima)
   const sk = keyOf(e)
   if (sk && editor?.hasTextFocus() && !(showOptions.value || showHistory.value || showMonitor.value || snippetSeed.value !== null || showBinVars.value || confirmState.value)) {
@@ -1260,6 +1273,73 @@ async function goToDefinition() {
   if (f) await openFound(f)
 }
 
+// ---------- asistente (Claude Code): las herramientas las atiende la app ----------
+// El backend (servidor MCP local) reenvía cada llamada de Claude como evento; aquí se resuelve con el catálogo, el linter y las guardas de la app
+// y se responde. La política de datos de la conexión de la pestaña activa decide qué puede ver (ver assistant/tools.ts).
+const showAssistant = ref(false)
+function assistantDeps(): ToolDeps {
+  const t = cur.value
+  const p = tabProfile.value
+  const db = t?.db ?? ''
+  const server = t?.server ?? undefined
+  const key = server ? `_assistant::${server}` : '_assistant' // conexión propia: no toca la de la pestaña
+  const needDb = () => { if (!db) throw new Error('La pestaña no tiene una base de datos elegida'); return db }
+  const useDb = () => execute(key, 'USE ' + q(needDb()), undefined, undefined, server) // la conexión se reinicia tras un tope de filas: se fija la base cada vez
+  return {
+    policy: (p?.assistant ?? 'schema') as Policy,
+    prod: !!p?.prod,
+    conn: p?.name ?? '',
+    db,
+    tab: () => (t ? { sql: editor.getValue(), selection: editor.getSelection() && !editor.getSelection()!.isEmpty() ? editor.getModel()!.getValueInRange(editor.getSelection()!) : '', message: t.msg, error: t.err } : null),
+    catalog: () => getCatalog(needDb(), server),
+    definition: o => definitionOf({ db: needDb(), ...o }, t?.server),
+    query: async sql => {
+      await useDb()
+      const rows: Rows['rows'] = []
+      let columns: string[] = []
+      let truncated = false
+      const timer = setTimeout(() => void cancel(key), 20_000)
+      try {
+        await runQuery(key, sql, e => {
+          if (e.kind === 'columns' && e.set === 0) columns = e.columns
+          else if (e.kind === 'rows' && e.set === 0) { for (const r of e.rows) if (rows.length <= MAX_ROWS) rows.push(r) }
+          else if (e.kind === 'truncated') truncated = true
+        }, { maxRows: MAX_ROWS + 1, db, profile: server })
+      } finally { clearTimeout(timer) }
+      return { columns, rows, truncated }
+    },
+    confirm: async message => (await ask('Asistente: consulta en producción', message, [{ label: 'Cancelar', value: 'no', focus: true }, { label: 'Permitir esta consulta', value: 'si', primary: true }])) === 'si',
+    lint: async sql => {
+      let ds = lint(sql, settings.lintOff)
+      try { if (db) ds = ds.concat(catalogDiags(sql, await getCatalog(db, server), db, settings.lintOff)) } catch { /* sin catálogo: solo las reglas del texto */ }
+      return ds.map(d => ({ rule: d.rule, level: d.level, line: sql.slice(0, d.s).split('\n').length, title: d.message.split('\n').slice(0, 2).filter(Boolean).join(' — ') }))
+    },
+    plan: async sql => {
+      await useDb()
+      let on = false
+      try {
+        await execute(key, 'SET SHOWPLAN_XML ON', undefined, true, server)
+        on = true
+        const sets = await execute(key, sql, undefined, true, server) // sin reintento: una conexión nueva no tendría el SET y la consulta se ejecutaría de verdad
+        const xmls = sets.flatMap(s => s.rows.map(r => r[0])).filter(isPlanXml)
+        if (!xmls.length) throw new Error('El servidor no devolvió un plan para esta consulta')
+        return parsePlans(xmls)
+      } finally { if (on) await execute(key, 'SET SHOWPLAN_XML OFF', undefined, true, server).catch(() => { /* conexión perdida: el SET se va con ella */ }) }
+    },
+    related: async o => { const [a, b] = await execute(key, depsSql(needDb(), o.schema, o.name), undefined, undefined, server); return parseDeps(db, a, b) },
+  }
+}
+/** SQL que propone el asistente: se inserta tal cual en el cursor (sin interpretarlo como plantilla de snippet). */
+function insertPlain(sql: string) {
+  const sel = editor.getSelection()
+  const pos = editor.getPosition()
+  const range = sel ?? (pos ? new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column) : null)
+  if (!range) return
+  editor.executeEdits('assistant', [{ range, text: sql, forceMoveMarkers: true }])
+  editor.focus()
+}
+let unlistenTool: (() => void) | undefined
+
 const peek = ref<{ found: Found; sql: string } | null>(null)
 async function peekDefinition() {
   const f = await objectAtCursor()
@@ -1298,6 +1378,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <div v-if="tabProfile" class="pill"><i class="dot" :style="tabProfile.color ? { background: tabProfile.color } : undefined" />{{ tabProfile.name }} <b v-if="tabProfile.prod" class="prodtag">PROD</b> <b v-if="tabProfile.read_only" class="rotag" title="Solo lectura: se rechazan las sentencias que escriben">SOLO LECTURA</b> <small>{{ tabProfile.host }},{{ tabProfile.port }}</small></div>
       <span class="sp" />
       <button v-if="update" class="update" :disabled="updating" @click="installUpdate">{{ updating ? updText : `⬆ Actualizar a ${update.version}` }}</button>
+      <button :class="['ghost', { on: showAssistant }]" title="Asistente (Claude): preguntas sobre la base y la consulta (Ctrl+Shift+A)" @click="showAssistant = !showAssistant">✦ Asistente</button>
       <button class="ghost" @click="showOptions = true">⚙ Opciones</button>
       <button class="ghost" @click="switchConn">⇄ Cambiar conexión</button>
     </header>
@@ -1428,6 +1509,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </template>
         </div>
       </section>
+      <Assistant v-if="showAssistant" :conn="tabProfile?.name ?? ''" :db="cur?.db ?? ''" :policy="(tabProfile?.assistant ?? 'schema') as Policy" :prod="!!tabProfile?.prod" @close="showAssistant = false; editor.focus()" @insert="insertPlain" @open="sql => openTab(sql)" />
     </div>
 
     <footer class="status" :style="tabProfile?.color ? { background: tabProfile.color } : undefined">
@@ -1486,7 +1568,7 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .x:hover { opacity: 1; color: var(--danger); }
 .plus { align-self: center; padding: 2px 9px; font-size: 16px; }
 
-.toolbar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .hint { margin-left: auto; color: var(--muted); font-size: 12px; }
 
 .editor { flex: 1; min-height: 80px; }
@@ -1504,6 +1586,7 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .targets .st.bad { background: var(--danger); }
 .targets .st.run { background: var(--accent); animation: pulse 1s infinite; }
 @keyframes pulse { 50% { opacity: 0.3; } }
+.toolbar button { white-space: nowrap; }
 .toolbar .on { background: var(--accent-bg); border-color: var(--accent); }
 .sets { align-items: center; }
 .sets small, .muted { margin-left: 4px; color: var(--muted); }

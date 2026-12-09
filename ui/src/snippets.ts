@@ -88,7 +88,7 @@ export function validate(all: Snippet[], s: Snippet): string | null {
 
 // ---------- atajos de teclado ----------
 // Se aceptan Alt+tecla y Ctrl+Shift+tecla (tecla = A–Z, 0–9 o F1–F12). Ctrl+Alt no: en teclados con AltGr (español, p. ej. AltGr+2 = @) es lo mismo que AltGr y rompería escribir.
-const RESERVED = new Set(['Alt+F4', 'Alt+F12', 'Alt+Shift+F', 'Ctrl+Shift+F', 'Ctrl+Shift+H', 'Ctrl+Shift+S', 'Ctrl+Shift+K', 'Ctrl+Shift+L', 'Ctrl+Shift+Z', 'Ctrl+Shift+O', 'Ctrl+Shift+P', 'Ctrl+Shift+F12'])
+const RESERVED = new Set(['Alt+F4', 'Alt+F12', 'Alt+Shift+F', 'Ctrl+Shift+F', 'Ctrl+Shift+H', 'Ctrl+Shift+S', 'Ctrl+Shift+K', 'Ctrl+Shift+L', 'Ctrl+Shift+Z', 'Ctrl+Shift+O', 'Ctrl+Shift+P', 'Ctrl+Shift+F12', 'Ctrl+Shift+A'])
 const KEY_NAME = /^([A-Z0-9]|F([1-9]|1[0-2]))$/
 
 /** Combinación de un evento de teclado en forma normalizada («Ctrl+Alt+Shift+Tecla»), o null si no es una tecla válida (letra, dígito o F1–F12). */
