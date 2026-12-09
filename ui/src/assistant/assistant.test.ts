@@ -60,7 +60,8 @@ assert.equal(inline('usa `SELECT *` y **cuidado** con <script>alert(1)</script> 
   assert.equal((snapshotItems([{ kind: 'tool', id: 't', label: 'x', state: 'run' }])[0] as { state: string }).state, 'err')
   assert.equal(snapshotItems(Array.from({ length: MAX_ITEMS + 50 }, (_, i) => q(String(i)))).length, MAX_ITEMS)
   assert.equal((snapshotItems(Array.from({ length: MAX_ITEMS + 50 }, (_, i) => q(String(i))))[0] as { text: string }).text, '50') // se quedan los últimos
-  assert.ok((snapshotItems([a('y'.repeat(MAX_TEXT + 500))])[0] as { text: string }).text.endsWith('(recortado)'))
+  const big = (snapshotItems([a('<ini>' + 'y'.repeat(MAX_TEXT + 500) + '<fin>')])[0] as { text: string }).text
+  assert.ok(big.startsWith('<ini>') && big.endsWith('<fin>') && big.includes('(recortado)') && big.length < MAX_TEXT + 50) // se conserva el principio y el final
 
   // upsert: reemplaza por id, ordena y limita
   let list = upsert([], c1)

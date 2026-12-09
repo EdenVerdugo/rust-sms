@@ -178,6 +178,39 @@ console.log('cte ok')
   assert.equal(q('SELECT 1 + |2'), null)
 }
 
+// cursores: FETCH … FROM cursor no es una tabla que falte, y el cursor muestra las columnas de su SELECT
+{
+  const miss = (sql: string) => missingTables(sql, cat).map(x => x.full)
+  const decl = "DECLARE curCheques CURSOR LOCAL FAST_FORWARD FOR\n  SELECT Id, ClienteId AS Cte, Total FROM dbo.Ventas WHERE Total > 0\nOPEN curCheques\n"
+  const fetch = 'FETCH NEXT FROM curCheques INTO @nOrden, @cFactura, @CteDoc'
+  const at = (sql: string, word: string, from = 0) => hover(sql, sql.indexOf(word, from) + 2, cat)
+
+  // el caso reportado: ni con el cursor declarado ni sin declarar (global, o de otro lote) se avisa de una tabla inexistente
+  assert.deepEqual(miss(decl + fetch), [])
+  assert.deepEqual(miss(fetch), [])
+  assert.deepEqual(miss('FETCH PRIOR FROM cur INTO @a; FETCH ABSOLUTE 3 FROM cur INTO @a; FETCH RELATIVE -1 FROM cur INTO @a; FETCH LAST FROM cur INTO @a'), [])
+  assert.deepEqual(miss(decl + 'WHILE @@FETCH_STATUS = 0\nBEGIN\n  UPDATE dbo.Ventas SET Total = 1 WHERE Id = @nOrden\n  ' + fetch + '\nEND\nCLOSE curCheques DEALLOCATE curCheques'), [])
+  // otros FROM que no llevan una tabla
+  assert.deepEqual(miss("RESTORE DATABASE Otra FROM DISK = N'C:\\b.bak'"), [])
+  assert.deepEqual(miss('REVOKE SELECT ON dbo.Ventas FROM bob'), [])
+  assert.deepEqual(miss('DENY SELECT ON dbo.Ventas FROM bob, ana'), [])
+  // y lo que sí es una tabla inexistente se sigue avisando, también justo después de un FETCH
+  assert.deepEqual(miss(fetch + '\nSELECT * FROM dbo.Fantasma'), ['dbo.Fantasma'])
+  assert.deepEqual(miss('REVOKE SELECT ON dbo.Ventas FROM bob\nSELECT * FROM dbo.Fantasma'), ['dbo.Fantasma'])
+  assert.deepEqual(miss('SELECT * FROM dbo.Fantasma\nFETCH NEXT FROM cur INTO @a'), ['dbo.Fantasma'])
+
+  // el tooltip del cursor: sus columnas, con nombre de alias y tipo cuando es una columna directa
+  const h = at(decl + fetch, 'curCheques', decl.length)
+  assert.equal(h?.kind, 'table')
+  assert.equal(h?.table?.kind, 'Cursor')
+  assert.deepEqual(h?.table?.cols.map(c => `${c.name}:${c.type}`), ['Id:int', 'Cte:int', 'Total:decimal(10,2)'])
+  assert.ok(!at(fetch, 'curCheques'), 'sin DECLARE no hay columnas que mostrar (no se inventan)')
+  // un cursor no se sugiere como tabla al escribir un FROM
+  assert.ok(!complete(decl + 'SELECT * FROM |'.replace('|', ''), (decl + 'SELECT * FROM ').length, cat).some(i => i.label === 'curCheques'))
+  // …y su SELECT sigue resolviendo bien las tablas de dentro (no se rompe el resto del análisis)
+  assert.equal(at(decl + fetch, 'Ventas', 0)?.table?.name, 'Ventas')
+}
+
 // catalogIssues: reglas del linter que usan el catálogo
 {
   const iss = (sql: string) => catalogIssues(sql, cat).map(x => `${x.rule}:${sql.slice(x.s, x.e)}`)

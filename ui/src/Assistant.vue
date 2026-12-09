@@ -34,6 +34,7 @@ const q = ref('')
 const confirmClear = ref(false)
 const shown = computed(() => search(convs.value, q.value))
 const cost = computed(() => totalCost(items.value))
+const COST_HINT = 'Solo de referencia: lo que costaría esta conversación a precios de la API, según informa Claude Code. No se está cobrando nada; el uso cuenta contra el límite de tu plan.'
 const openTool = ref<string | null>(null) // herramienta cuyo resultado se está viendo
 const recents = computed(() => convs.value.filter(c => c.id !== convId.value).slice(0, 3))
 let saveTimer = 0
@@ -145,7 +146,7 @@ function onEvent(line: string, errs: string[]) {
       if (e.isError) errs.push(e.text || 'Claude Code terminó con un error.')
       else if (!items.value.some((i, k) => k > lastUser() && i.kind === 'assistant') && e.text) items.value.push({ kind: 'assistant', text: e.text })
       const secs = e.ms ? `${(e.ms / 1000).toFixed(1)} s` : ''
-      const cost = e.costUsd !== undefined ? `~$${e.costUsd.toFixed(3)}` : ''
+      const cost = e.costUsd !== undefined ? `equiv. API ~$${e.costUsd.toFixed(3)}` : ''
       if (!e.isError && (secs || cost)) items.value.push({ kind: 'meta', text: [secs, cost].filter(Boolean).join(' · '), ...(e.costUsd !== undefined ? { cost: e.costUsd } : {}) })
     }
   }
@@ -234,7 +235,7 @@ defineExpose({ send, newConversation })
         <b>✦ Asistente</b>
         <span :class="['chip', policy, { prod }]" :title="`Datos de «${conn}» que puede ver: ${POLICY[policy]}. Se cambia en la conexión.`">{{ conn || 'sin conexión' }} · {{ POLICY[policy] }}{{ prod ? ' · PROD' : '' }}</span>
         <span class="sp" />
-        <span v-if="cost > 0" class="cost" title="Costo aproximado de esta conversación (lo que informa Claude Code por cada respuesta)">~${{ cost.toFixed(2) }}</span>
+        <span v-if="cost > 0" class="cost" :title="COST_HINT">equiv. API ~${{ cost.toFixed(2) }}</span>
         <button :class="['ghost', { on: view === 'list' }]" title="Conversaciones anteriores" @click="view = view === 'list' ? 'chat' : 'list'; confirmClear = false">☰</button>
         <button class="ghost" title="Nueva conversación" @click="newConversation">＋</button>
         <button class="ghost" title="Colapsar a una franja (la conversación se conserva)" @click="collapsed = true">»</button>
@@ -307,7 +308,7 @@ defineExpose({ send, newConversation })
             <pre v-if="openTool === it.id && it.detail" class="tdetail">{{ it.detail }}</pre>
           </div>
           <div v-else-if="it.kind === 'error'" class="err">{{ it.text }}</div>
-          <div v-else class="meta">{{ it.text }}</div>
+          <div v-else class="meta" :title="it.cost !== undefined ? COST_HINT : undefined">{{ it.text }}</div>
         </template>
         <div v-if="busy" class="think">Pensando…</div>
       </div>

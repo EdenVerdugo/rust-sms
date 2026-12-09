@@ -23,11 +23,12 @@ export interface Conversation {
 
 export const MAX_CONVERSATIONS = 100
 export const MAX_ITEMS = 300
-export const MAX_TEXT = 20_000
+export const MAX_TEXT = 200_000
 export const MAX_DETAIL = 600
 
 const KINDS = new Set(['user', 'assistant', 'tool', 'error', 'meta'])
-const clip = (s: string) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + '\n… (recortado)' : s)
+// si algo se pasa del tope se corta por el medio: el final (conclusiones, avisos) es lo que más se busca al volver
+const clip = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT * 0.6)}\n… (recortado) …\n${s.slice(s.length - MAX_TEXT * 0.4)}` : s)
 
 /** Título: la primera línea de la primera pregunta, hasta 60 caracteres. */
 export function titleOf(items: Item[]): string {

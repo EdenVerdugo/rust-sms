@@ -4,7 +4,7 @@
 import { isWordChar, lex, unq, type Tok } from './lexer.ts'
 
 export interface Col { name: string; type: string; nullable: boolean; pk: boolean; identity?: boolean; computed?: boolean }
-export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable' | 'Derived'
+export type TableKind = 'Table' | 'View' | 'TableVariable' | 'TempTable' | 'Derived' | 'Cursor'
 export interface Table { schema: string; name: string; kind: TableKind; cols: Col[]; /** sinónimo: objeto al que apunta (base.esquema.objeto) */ synonym?: string }
 export interface Param { name: string; type: string; out: boolean }
 export interface Routine { schema: string; name: string; kind: 'Procedure' | 'Function'; params: Param[] }
@@ -144,7 +144,7 @@ function bounds(toks: Tok[], cursor: number) {
 
 // ---------- declaraciones locales (variables, tablas @x y #x, parámetros de la rutina) ----------
 
-interface Locals { tables: Table[]; vars: { name: string; type: string; off: number }[]; intos: { name: string; items: Tok[][]; tail: Tok[]; names?: string[] }[] }
+interface Locals { tables: Table[]; vars: { name: string; type: string; off: number }[]; intos: { name: string; items: Tok[][]; tail: Tok[]; names?: string[]; cursor?: boolean }[] }
 
 function extractParen(toks: Tok[], open: number) {
   const inner: Tok[] = []
@@ -200,6 +200,23 @@ export function collectLocals(toks: Tok[]): Locals {
   const L: Locals = { tables: [], vars: [], intos: [] }
   try {
     for (let i = 0; i < toks.length; i++) {
+      // DECLARE cur CURSOR [opciones] FOR SELECT … → el cursor se ve como una «tabla» con las columnas de ese SELECT (FETCH … FROM cur)
+      if (kw(toks[i], 'DECLARE') && isId(toks[i + 1]) && toks[i + 1].t !== 'var' && kw(toks[i + 2], 'CURSOR')) {
+        let k = i + 3
+        while (k < toks.length && !kw(toks[k], 'FOR') && toks[k].t !== 'semi' && toks[k].t !== 'go') k++
+        if (kw(toks[k], 'FOR') && kw(toks[k + 1], 'SELECT')) {
+          let end = k + 2, dd = 0
+          for (; end < toks.length; end++) {
+            const t = toks[end]
+            if (t.t === 'lp') dd++
+            else if (t.t === 'rp') dd--
+            else if (dd <= 0 && (t.t === 'semi' || t.t === 'go' || kw(t, 'FOR', 'OPEN', 'FETCH', 'DECLARE', 'SET', 'WHILE', 'IF', 'BEGIN', 'PRINT', 'CLOSE', 'DEALLOCATE', 'EXEC', 'EXECUTE'))) break
+          }
+          const sp = selectParts(toks.slice(k + 1, end))
+          if (sp) L.intos.push({ name: unq(toks[i + 1]), ...sp, cursor: true })
+        }
+        continue
+      }
       if (kw(toks[i], 'DECLARE')) {
         let idx = i + 1
         while (toks[idx]?.t === 'var') {
@@ -347,7 +364,7 @@ function intoTable(x: Locals['intos'][number], cat: Catalog): Table {
     }
   }
   if (x.names) x.names.forEach((n, i) => { if (cols[i]) cols[i] = { ...cols[i], name: n } })
-  return { schema: '', name: x.name, kind: x.name.startsWith('#') ? 'TempTable' : 'Derived', cols }
+  return { schema: '', name: x.name, kind: x.cursor ? 'Cursor' : x.name.startsWith('#') ? 'TempTable' : 'Derived', cols }
 }
 
 const withLocals = (cat: Catalog, loc: Locals): Catalog => {
@@ -435,7 +452,7 @@ const routineText = (r: Routine) => (eq(r.schema, 'dbo') ? qn(r.name) : `${qn(r.
 const routineLabel = (r: Routine) => `${r.schema}.${r.name}`
 
 function tableItems(cat: Catalog, alias: boolean, nameOnly = false): Item[] {
-  const items: Item[] = cat.tables.map(t => {
+  const items: Item[] = cat.tables.filter(t => t.kind !== 'Cursor').map(t => {
     const text = nameOnly ? qn(t.name) : tableText(t)
     return {
       label: t.schema ? `${t.schema}.${t.name}` : t.name,
@@ -738,8 +755,25 @@ function usedAsAlias(stmt: Tok[], name: string) {
   return stmt.some((t, i) => kw(t, 'FROM', 'JOIN') && (() => { const r = readTableRef(stmt, i + 1); return !!r?.alias && eq(r.alias, name) })())
 }
 
+/**
+ * ¿Este FROM va seguido de algo que no es una tabla? FETCH [NEXT…] FROM cursor · REVOKE/DENY … FROM usuario · RESTORE … FROM DISK/URL.
+ * Se mira hacia atrás en el script entero (las sentencias se cortan en SELECT/INSERT/…, y un REVOKE SELECT quedaría fuera de la suya).
+ */
+function notTableFrom(all: Tok[], from: Tok | undefined): boolean {
+  const at = from ? all.findIndex(t => t.s === from.s) : -1
+  if (at < 0 || !kw(all[at], 'FROM')) return false
+  for (let k = at - 1, n = 0; k >= 0 && n < 30; k--, n++) {
+    const t = all[k]
+    if (t.t === 'semi' || t.t === 'go' || kw(t, 'FROM')) break // otra sentencia (o el FROM de la anterior): ahí termina lo que podría explicar este FROM
+    if (kw(t, 'FETCH')) return n < 4
+    if (kw(t, 'REVOKE', 'DENY', 'RESTORE')) return true
+  }
+  return false
+}
+
 /** ¿el nombre tras FROM/JOIN/UPDATE (o INSERT INTO) debería ser una tabla de esta base? Excluye bases ajenas, #temporales, @variables, funciones de tabla (el UPDATE de un alias se descarta en quien llama) y TRIM(x FROM y). */
-function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: number }) {
+function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: number }, all: Tok[] = stmt) {
+  if (notTableFrom(all, stmt[i])) return false
   if (nm.parts.length > 2 || /^[#@]/.test(nm.parts[nm.parts.length - 1]) || (stmt[nm.next]?.t === 'lp' && !kw(stmt[i], 'INTO'))) return false
   if (kw(stmt[i], 'INTO') && !kw(stmt[i - 1], 'INSERT')) return false // SELECT ... INTO crea la tabla
   let depth = 0
@@ -1048,7 +1082,7 @@ export function hover(sql: string, off: number, base: Catalog): Hover | null {
       const table = findTable(cat, r.name.parts)
       if (table && (same(stmt[r.name.at[r.name.at.length - 1]]) || (r.aliasIdx >= 0 && same(stmt[r.aliasIdx])))) return { ...range(h), kind: 'table', name, table }
       // tabla que no está en el catálogo: se avisa (si el catálogo cargó, el nombre es de esta base y no es una función ni un TRIM(x FROM y))
-      if (!table && cat.tables.length && same(stmt[r.name.at[r.name.at.length - 1]]) && missingCandidate(stmt, i, r.name) && !usedAsAlias(stmt, name)) return { ...range(h), kind: 'missing', name, full: r.name.parts.join('.') }
+      if (!table && cat.tables.length && same(stmt[r.name.at[r.name.at.length - 1]]) && missingCandidate(stmt, i, r.name, toks) && !usedAsAlias(stmt, name)) return { ...range(h), kind: 'missing', name, full: r.name.parts.join('.') }
       if (kw(stmt[i], 'FROM') && stmt[r.next]?.t === 'comma') { j = r.next + 1; continue }
       break
     }

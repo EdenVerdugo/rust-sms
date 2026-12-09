@@ -284,6 +284,7 @@ const TABLE_KIND: Record<Table['kind'], [string, string]> = {
   View: ['👁️', 'Vista'],
   TableVariable: ['🧮', 'Variable tabla'],
   TempTable: ['🗃️', 'Tabla temporal'],
+  Cursor: ['🔁', 'Cursor (columnas de su SELECT)'],
   Derived: ['🧩', 'CTE / subconsulta'],
 }
 

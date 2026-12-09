@@ -124,7 +124,7 @@ try {
 
   if (process.env.E2E_OUT) { try { await c.shot(`${process.env.E2E_OUT}/asistente-herramientas.png`) } catch { /* sin captura */ } }
   const cost = await c.ev(`document.querySelector('.as header .cost')?.innerText ?? ''`)
-  check('el encabezado muestra el costo aproximado de la conversación', /^~\$\d+\.\d\d$/.test(cost), cost)
+  check('el encabezado muestra el costo como equivalente a la API (referencia)', /^equiv\. API ~\$\d+\.\d\d$/.test(cost), cost)
 
   const errs = c.logs()
   check('sin errores de JavaScript en la consola', errs.length === 0, errs[0] ?? '')
