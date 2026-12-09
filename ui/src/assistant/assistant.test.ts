@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { parseLine, toolState, toolSummary } from './stream.ts'
 import { blocks, inline, render } from './md.ts'
+import type { TableMeta } from '../tablemeta.ts'
 import { MAX_ROWS, findObject, pageDefinition, runTool, searchDefinition, splitName, summarizePlan, type ToolDeps } from './tools.ts'
 import { parsePlans } from '../plan.ts'
 import { MAX_CONVERSATIONS, MAX_DETAIL, MAX_ITEMS, MAX_TEXT, contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, totalCost, upsert, type Conversation, type Item } from './history.ts'
@@ -150,6 +151,26 @@ const cat: Catalog = {
   databases: [],
 }
 const calls: string[] = []
+const meta: TableMeta = {
+  rows: 5000,
+  indexes: [{ name: 'PK_Ventas', type: 'CLUSTERED', unique: true, pk: true, uq: false, disabled: false, filter: '', keys: 'Id', include: '', usage: { seeks: 10, scans: 0, lookups: 0, updates: 50 } }, { name: 'IX_Cli', type: 'NONCLUSTERED', unique: false, pk: false, uq: false, disabled: false, filter: '', keys: 'ClienteId', include: 'Total' }],
+  fks: [{ name: 'FK_Ventas_Cli', refTable: 'dbo.CatClientes', cols: 'ClienteId', refCols: 'Id', onDelete: 'NO_ACTION', onUpdate: 'NO_ACTION', disabled: false, untrusted: false }],
+  referencedBy: [{ name: 'FK_Det_Ventas', table: 'dbo.VentasDet', cols: 'VentaId', refCols: 'Id' }],
+  checks: [], defaults: [], triggers: [],
+}
+// el panel de resultados: dos result sets (el segundo se ve) y mensajes del servidor
+const resultsView = {
+  sets: [
+    { columns: ['Id', 'Total'], types: ['int', 'decimal'], total: 2, rows: (a: number, b: number) => [[1, 10.5], [2, null]].slice(a, b) },
+    { columns: ['n'], types: ['int'], total: 120, rows: (a: number, b: number) => Array.from({ length: 120 }, (_, i) => [i + 1]).slice(a, b) },
+  ],
+  selected: 1,
+  messages: [{ text: '(120 filas afectadas)' }, { text: 'Msg 8134: división por cero', error: true }, { text: 'Aviso: valor nulo eliminado', warn: true }],
+  lastSql: 'SELECT n FROM nums',
+  status: '120 filas · 12 ms',
+  running: false,
+  db: 'Base',
+}
 // otra base del servidor, como «Sid» en las bases reales: sus objetos se nombran Sid.dbo.X o Sid..X
 const sid: Catalog = { tables: [{ schema: 'dbo', name: 'CatClientesGruposDet', kind: 'Table', cols: [col('CodCliente', 'int', { nullable: false, pk: true }), col('Grupo', 'int')] }], routines: [{ schema: 'dbo', name: 'fnGrupo', kind: 'Function', params: [] }], databases: [] }
 const catalogs: Record<string, Catalog> = { base: cat, sid }
@@ -163,6 +184,9 @@ const deps = (over: Partial<ToolDeps> = {}): ToolDeps => ({
   confirm: async () => true,
   lint: async () => [{ rule: 'select-star', level: 'warning', line: 1, title: 'SELECT *' }],
   plan: async () => parsePlans([]),
+  planReal: async () => parsePlans([]),
+  tableMeta: async () => meta,
+  results: () => resultsView,
   related: async () => ({ usedBy: [{ db: 'Base', schema: 'dbo', name: 'GetVentas', type: 'SQL_STORED_PROCEDURE', how: 'dependencia' }], uses: [] }),
   ...over,
 })
@@ -288,6 +312,67 @@ const run = (name: string, args: Record<string, unknown>, over: Partial<ToolDeps
   const rel = await run('donde_se_usa', { nombre: 'dbo.Ventas' })
   assert.ok(rel.text.includes('Lo usan (1)') && rel.text.includes('- dbo.GetVentas (stored procedure)') && rel.text.includes('Usa (0)'))
   assert.ok((await run('inventada', {})).isError)
+
+  // describir_objeto: además de columnas, índices, claves foráneas (las dos direcciones) y filas
+  const dt = await run('describir_objeto', { nombre: 'dbo.Ventas' })
+  assert.ok(dt.text.includes('Filas (estimadas por el catálogo): 5') && dt.text.includes('Índices (2):') && dt.text.includes('- PK_Ventas · clustered · PK · (Id) · uso desde el último reinicio: 10 búsquedas'), dt.text)
+  assert.ok(dt.text.includes('- IX_Cli · nonclustered · (ClienteId) INCLUDE (Total)') && dt.text.includes('Claves foráneas que salen de la tabla (1):') && dt.text.includes('Claves foráneas que llegan a la tabla (1):'))
+  assert.ok(dt.text.indexOf('- Total decimal') < dt.text.indexOf('Índices (2):')) // primero las columnas
+  let metaCalls = 0
+  await run('describir_objeto', { nombre: 'sales.VistaVentas' }, { tableMeta: async () => { metaCalls++; return meta } })
+  await run('describir_objeto', { nombre: 'GetVentas' }, { tableMeta: async () => { metaCalls++; return meta } })
+  assert.equal(metaCalls, 0) // vistas y procedimientos no piden índices
+  const noMeta = await run('describir_objeto', { nombre: 'dbo.Ventas' }, { tableMeta: async () => { throw new Error('permiso denegado') } })
+  assert.ok(!noMeta.isError && noMeta.text.includes('- Total decimal') && noMeta.text.includes('No pude leer índices ni claves foráneas: permiso denegado'))
+  const onOther = await run('describir_objeto', { nombre: 'Sid..CatClientesGruposDet' }, { tableMeta: async o => { calls.push(`meta ${o.db}.${o.schema}.${o.name}`); return meta } })
+  assert.ok(!onOther.isError && calls.includes('meta Sid.dbo.CatClientesGruposDet')) // en la base que dice el nombre
+
+  // ver_resultados: con política «solo estructura» no salen las filas; con «data» sí, y se puede paginar
+  const vs = await run('ver_resultados', {})
+  assert.ok(!vs.isError && vs.text.includes('SELECT n FROM nums') && vs.text.includes('Resultado 2 de 2 (el que se ve): 120 fila(s) · columnas: n (int)') && vs.text.includes('Estado: 120 filas · 12 ms'), vs.text)
+  assert.ok(vs.text.includes('Las filas no se envían') && !vs.text.includes('Filas 1–') && !vs.text.includes('| 10.5'))
+  assert.ok(vs.text.includes('- (120 filas afectadas)') && vs.text.includes('- [error] Msg 8134: división por cero') && vs.text.includes('- [aviso] Aviso: valor nulo eliminado')) // los mensajes sí (errores y avisos)
+  const vd = await run('ver_resultados', {}, { policy: 'data' })
+  assert.ok(vd.text.includes('Filas 1–20 de 120') && vd.text.includes('desde_fila=21') && vd.text.includes('\n1\n2\n') && !vd.text.includes('Las filas no se envían'), vd.text)
+  const vd2 = await run('ver_resultados', { desde_fila: 119, filas: 5 }, { policy: 'data' })
+  assert.ok(vd2.text.includes('Filas 119–120 de 120') && !vd2.text.includes('desde_fila=') && vd2.text.includes('\n119\n120'), vd2.text)
+  const vd3 = await run('ver_resultados', { conjunto: 1 }, { policy: 'data' })
+  assert.ok(vd3.text.includes('Resultado 1 de 2:') && vd3.text.includes('1 | 10.5') && vd3.text.includes('2 | NULL') && vd3.text.includes('Id (int), Total (decimal)'), vd3.text)
+  assert.ok((await run('ver_resultados', { filas: 999 }, { policy: 'data' })).text.split('\n').filter(l => /^\d+$/.test(l)).length <= MAX_ROWS) // tope de filas por llamada
+  assert.ok((await run('ver_resultados', {}, { results: () => ({ ...resultsView, sets: [], messages: [] }) })).text.includes('está vacío'))
+  assert.ok((await run('ver_resultados', {}, { results: () => null })).isError)
+  assert.ok((await run('ver_resultados', {}, { results: () => ({ ...resultsView, sets: [], messages: [{ text: 'Msg 208: Invalid object name', error: true }], status: 'error: Msg 208' }) })).text.includes('[error] Msg 208')) // solo mensajes (una consulta que falló)
+
+  // plan_real: ejecuta la consulta, así que solo SELECT; en producción se pide permiso; y trae lo real y las desviaciones
+  const realXml = `<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>
+    <StmtSimple StatementText="SELECT * FROM t" StatementSubTreeCost="1.5" StatementEstRows="10" StatementType="SELECT"><QueryPlan>
+      <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join" EstimateRows="10" EstimatedTotalSubtreeCost="1.5" EstimateIO="0" EstimateCPU="0.1"><RunTimeInformation><RunTimeCountersPerThread Thread="0" ActualRows="50000" ActualExecutions="1" ActualElapsedms="420"/></RunTimeInformation><NestedLoops>
+        <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan" EstimateRows="10" EstimatedTotalSubtreeCost="1.2" EstimateIO="1" EstimateCPU="0.2"><RunTimeInformation><RunTimeCountersPerThread Thread="0" ActualRows="50000" ActualExecutions="1" ActualElapsedms="300"/></RunTimeInformation><IndexScan><Object Database="[B]" Schema="[dbo]" Table="[t]" Index="[PK]"/></IndexScan></RelOp>
+      </NestedLoops></RelOp>
+    </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>`
+  const pr = await run('plan_real', { sql: 'SELECT * FROM t' }, { planReal: async () => parsePlans([realXml]) })
+  assert.ok(!pr.isError && pr.text.startsWith('Plan REAL (la consulta se ejecutó'), pr.text)
+  assert.ok(pr.text.includes('Clustered Index Scan sobre B.dbo.t.PK') && pr.text.includes('50.000 filas reales') && pr.text.includes('300 ms') && pr.text.includes('10 filas estimadas') || pr.text.includes('50,000 filas reales'), pr.text)
+  assert.ok(pr.text.includes('Estimaciones muy desviadas') && /estimó 10, leyó 50[.,]000/.test(pr.text), pr.text) // la estimación se desvía 5000 veces
+  // el plan estimado no muestra «reales» ni desviaciones
+  const est = summarizePlan(parsePlans([realXml.replace(/<RunTimeInformation>.*?<\/RunTimeInformation>/g, '')]))
+  assert.ok(!est.includes('filas reales') && !est.includes('desviadas'))
+  for (const w of ['DELETE FROM t', 'UPDATE t SET a = 1', 'EXEC dbo.usp_Procesar', 'SELECT a INTO dbo.Copia FROM t']) {
+    calls.length = 0
+    const r = await run('plan_real', { sql: w }, { planReal: async () => { calls.push('real ' + w); return parsePlans([]) } })
+    assert.ok(r.isError && r.text.includes('EJECUTA') && r.text.includes('plan_estimado'), w)
+    assert.equal(calls.length, 0, `no debe ejecutar: ${w}`)
+  }
+  let asked2 = ''
+  const prodDenied = await run('plan_real', { sql: 'SELECT 1' }, { prod: true, confirm: async m => { asked2 = m; return false } })
+  assert.ok(prodDenied.isError && prodDenied.text.includes('no autorizó') && asked2.includes('PRODUCCIÓN') && asked2.includes('EJECUTA'))
+  assert.ok(!(await run('plan_real', { sql: 'SELECT 1' }, { prod: true, confirm: async () => true, planReal: async () => parsePlans([realXml]) })).isError)
+  // el plan real es de lectura: no necesita la política «data» (no devuelve filas)
+  assert.ok(!(await run('plan_real', { sql: 'SELECT 1' }, { policy: 'schema', planReal: async () => parsePlans([realXml]) })).isError)
+  assert.ok((await run('plan_real', { sql: 'SELECT 1' }, { planReal: async () => { throw new Error('tardó más de 60 s') } })).text.includes('60 s'))
+  assert.ok((await run('plan_real', {})).isError)
+  assert.ok((await run('plan_real', { sql: 'SELECT 1' }, { policy: 'off' })).text.includes('desactivado'))
+  assert.ok((await run('ver_resultados', {}, { policy: 'off' })).text.includes('desactivado'))
 
   // resumen de un plan real
   const xml = `<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence><Batch><Statements>

@@ -5,6 +5,7 @@
 import type { Catalog, Routine, Table } from '../sql/intellisense.ts'
 import { flatten, type Plan } from '../plan.ts'
 import { writeFindings } from '../readonly.ts'
+import { formatTableMeta, type TableMeta } from '../tablemeta.ts'
 
 export type Policy = 'off' | 'schema' | 'data'
 export interface Rows { columns: string[]; rows: (string | number | boolean | null)[][]; truncated: boolean }
@@ -29,7 +30,23 @@ export interface ToolDeps {
   confirm(message: string): Promise<boolean>
   lint(sql: string): Promise<LintLine[]>
   plan(sql: string): Promise<Plan>
+  /** plan de ejecución REAL: ejecuta la consulta (SELECT) y descarta sus filas; solo trae el plan */
+  planReal(sql: string): Promise<Plan>
+  /** índices, claves foráneas, restricciones y triggers de una tabla */
+  tableMeta(o: { db: string; schema: string; name: string }): Promise<TableMeta>
+  /** el panel de resultados de la pestaña activa (null si no hay pestaña) */
+  results(): ResultsView | null
   related(o: { db: string; schema: string; name: string }): Promise<{ usedBy: Related[]; uses: Related[] }>
+}
+/** Lo que muestra el panel de resultados de la pestaña activa (la consulta, sus result sets y los mensajes del servidor). */
+export interface ResultsView {
+  sets: { columns: string[]; types: string[]; total: number; rows(from: number, to: number): (string | number | boolean | null)[][] }[]
+  selected: number
+  messages: { text: string; error?: boolean; warn?: boolean }[]
+  lastSql: string
+  status: string
+  running: boolean
+  db: string
 }
 export interface ToolOut { text: string; isError: boolean }
 
@@ -96,15 +113,29 @@ const notFound = (cat: Catalog, name: string, db: string): ToolOut => {
 const cell = (v: string | number | boolean | null) => (v === null ? 'NULL' : String(v).replace(/\s+/g, ' ').slice(0, 200))
 const full = (db: string, activa: string, f: { schema: string; name: string }) => `${db !== activa ? db + '.' : ''}${f.schema}.${f.name}`
 
+/** Resumen de un plan. Si es real (la consulta se ejecutó) añade las filas reales de cada operador y dónde la estimación se desvió mucho. */
 export function summarizePlan(plan: Plan): string {
   if (!plan.statements.length) return 'El servidor no devolvió operadores.'
+  const r0 = (x: number) => Math.round(x).toLocaleString('es')
   return plan.statements.map((s, i) => {
-    const ops = s.root ? [...flatten(s.root)].sort((a, b) => b.own - a.own).slice(0, 5) : []
-    const lines = [`Sentencia ${i + 1}${s.type ? ` (${s.type})` : ''}: costo estimado ${s.cost.toFixed(4)}${s.estRows !== null ? `, filas estimadas ${Math.round(s.estRows)}` : ''}${s.dop ? `, DOP ${s.dop}` : ''}`]
+    const all = s.root ? [...flatten(s.root)] : []
+    const ops = [...all].sort((a, b) => b.own - a.own).slice(0, 5)
+    const lines = [`Sentencia ${i + 1}${s.type ? ` (${s.type})` : ''}: costo estimado ${s.cost.toFixed(4)}${s.estRows !== null ? `, filas estimadas ${r0(s.estRows)}` : ''}${s.dop ? `, DOP ${s.dop}` : ''}`]
     if (s.warnings.length) lines.push(`Avisos del plan: ${s.warnings.join('; ')}`)
     if (ops.length) {
       lines.push('Operadores más caros:')
-      for (const o of ops) lines.push(`- ${o.physical}${o.logical && o.logical !== o.physical ? ` (${o.logical})` : ''}${o.object ? ` sobre ${o.object}` : ''}: ${o.pct.toFixed(1)} % del costo${o.estRows !== null ? `, ${Math.round(o.estRows)} filas estimadas` : ''}${o.warnings.length ? `, avisos: ${o.warnings.join('; ')}` : ''}`)
+      for (const o of ops) {
+        const real = plan.actual && o.actRows !== null ? `, ${r0(o.actRows)} filas reales${o.actExec !== null && o.actExec > 1 ? ` en ${r0(o.actExec)} ejecuciones` : ''}${o.elapsedMs !== null ? `, ${r0(o.elapsedMs)} ms` : ''}` : ''
+        lines.push(`- ${o.physical}${o.logical && o.logical !== o.physical ? ` (${o.logical})` : ''}${o.object ? ` sobre ${o.object}` : ''}: ${o.pct.toFixed(1)} % del costo${o.estRows !== null ? `, ${r0(o.estRows)} filas estimadas` : ''}${real}${o.warnings.length ? `, avisos: ${o.warnings.join('; ')}` : ''}`)
+      }
+    }
+    if (plan.actual) {
+      // la estimación se desvía mucho de lo real (≥ 10 veces y con volumen): suele ser estadísticas viejas o un predicado que el optimizador no entiende
+      const off = all.filter(o => o.actRows !== null && o.estRows !== null && Math.max(o.actRows, o.estRows) >= 100 && Math.max(o.actRows, o.estRows) / Math.max(1, Math.min(o.actRows, o.estRows)) >= 10)
+      if (off.length) {
+        lines.push('Estimaciones muy desviadas (estadísticas o predicados que el optimizador no estima bien):')
+        for (const o of off.slice(0, 5)) lines.push(`- ${o.physical}${o.object ? ` sobre ${o.object}` : ''}: estimó ${r0(o.estRows!)}, leyó ${r0(o.actRows!)}`)
+      }
     }
     for (const m of s.missing) lines.push(`Índice faltante sugerido (impacto ${m.impact.toFixed(1)} %) en ${m.table}: ${m.sql.replace(/\s+/g, ' ')}`)
     return lines.join('\n')
@@ -191,7 +222,12 @@ export async function runTool(name: string, args: Record<string, unknown>, d: To
       if (f.table) {
         const t = f.table
         const cols = t.cols.slice(0, 300).map(c => `- ${c.name} ${c.type}${c.nullable ? '' : ' NOT NULL'}${c.pk ? ' PK' : ''}${c.identity ? ' IDENTITY' : ''}${c.computed ? ' (calculada)' : ''}`)
-        return ok(`${f.kind === 'view' ? 'Vista' : 'Tabla'} ${full(db, d.db, t)}${t.synonym ? ` (sinónimo de ${t.synonym})` : ''} · ${t.cols.length} columna(s):\n${cols.join('\n') || '(sin columnas)'}${t.cols.length > 300 ? '\n… (más columnas)' : ''}`)
+        // índices, claves foráneas, restricciones y triggers (solo tablas): lo que hace falta para optimizar y entender el modelo
+        let extra = ''
+        if (f.kind === 'table' && !t.synonym) {
+          try { extra = `\n\n${formatTableMeta(await d.tableMeta({ db, schema: t.schema, name: t.name }))}` } catch (e) { extra = `\n\n(No pude leer índices ni claves foráneas: ${e instanceof Error ? e.message : String(e)})` }
+        }
+        return ok(`${f.kind === 'view' ? 'Vista' : 'Tabla'} ${full(db, d.db, t)}${t.synonym ? ` (sinónimo de ${t.synonym})` : ''} · ${t.cols.length} columna(s):\n${cols.join('\n') || '(sin columnas)'}${t.cols.length > 300 ? '\n… (más columnas)' : ''}${extra}`)
       }
       const r = f.routine!
       return ok(`${r.kind === 'Function' ? 'Función' : 'Procedimiento'} ${full(db, d.db, r)} · ${r.params.length} parámetro(s):\n${r.params.map(p => `- ${p.name} ${p.type}${p.out ? ' OUTPUT' : ''}`).join('\n') || '(sin parámetros)'}`)
@@ -227,6 +263,37 @@ export async function runTool(name: string, args: Record<string, unknown>, d: To
         const rows = r.rows.slice(0, MAX_ROWS)
         return ok(`${r.columns.join(' | ')}\n${rows.map(row => row.map(cell).join(' | ')).join('\n') || '(0 filas)'}\n${r.truncated || r.rows.length > MAX_ROWS ? `(solo las primeras ${MAX_ROWS} filas; hay más)` : `(${rows.length} fila(s))`}`)
       } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
+    }
+
+    case 'ver_resultados': {
+      const rv = d.results()
+      if (!rv) return fail('No hay una pestaña abierta.')
+      if (!rv.sets.length && !rv.messages.length) return ok(`El panel de resultados está vacío: en esta pestaña no se ha ejecutado nada${rv.running ? ' (hay una ejecución en curso)' : ''}.`)
+      const out: string[] = []
+      if (rv.lastSql.trim()) out.push(`Última consulta ejecutada${rv.db ? ` (base ${rv.db})` : ''}:\n${cap(rv.lastSql.trim(), 4000)}`)
+      out.push(`Estado: ${rv.status || (rv.running ? 'ejecutando…' : 'listo')}`)
+      const k = rv.sets.length ? int(args.conjunto, rv.selected + 1, 1, rv.sets.length) - 1 : -1
+      if (k >= 0) {
+        const ds = rv.sets[k]
+        out.push(`Resultado ${k + 1} de ${rv.sets.length}${k === rv.selected ? ' (el que se ve)' : ''}: ${ds.total.toLocaleString('es')} fila(s) · columnas: ${ds.columns.map((c, i) => `${c}${ds.types[i] ? ` (${ds.types[i]})` : ''}`).join(', ')}`)
+        if (d.policy === 'data') {
+          const from = int(args.desde_fila, 1, 1, Math.max(1, ds.total)), n = int(args.filas, 20, 1, MAX_ROWS)
+          const rows = ds.rows(from - 1, from - 1 + n)
+          out.push(rows.length ? `Filas ${from}–${from + rows.length - 1} de ${ds.total.toLocaleString('es')} (tal como llegaron, sin el filtro ni el orden de la grilla)${from + rows.length - 1 < ds.total ? `; para seguir usa desde_fila=${from + rows.length}` : ''}:\n${rows.map(r => r.map(cell).join(' | ')).join('\n')}` : '(sin filas)')
+        } else out.push('(Las filas no se envían: la política de esta conexión es solo estructura. Puedes seguir con las columnas, el número de filas y los mensajes.)')
+      }
+      if (rv.messages.length) out.push(`Mensajes del servidor (${rv.messages.length}):\n${rv.messages.slice(0, 30).map(m => `- ${m.error ? '[error] ' : m.warn ? '[aviso] ' : ''}${cap(m.text, 600)}`).join('\n')}${rv.messages.length > 30 ? '\n… (más mensajes)' : ''}`)
+      return ok(out.join('\n\n'))
+    }
+
+    case 'plan_real': {
+      const sql = str('sql')
+      if (!sql) return fail('Falta «sql».')
+      if (sql.length > 8000) return fail('La consulta es demasiado larga (máximo 8000 caracteres).')
+      const w = writeFindings(sql)
+      if (w.length) return fail(`El plan real EJECUTA la consulta, así que solo se permite lectura (SELECT): ${[...new Set(w.map(h => h.what))].slice(0, 3).join('; ')}. Para ver el plan de algo que escribe o de un procedimiento usa plan_estimado, que no ejecuta nada.`)
+      if (d.prod && !(await d.confirm(`El asistente quiere obtener el PLAN REAL de esta consulta en PRODUCCIÓN (${d.conn} / ${d.db}). Eso la EJECUTA de verdad (las filas se descartan, pero la consulta corre completa y puede tardar o cargar el servidor):\n\n${cap(sql, 1500)}`))) return fail('El usuario no autorizó ejecutar esta consulta.')
+      try { return ok(`Plan REAL (la consulta se ejecutó; las filas no se envían):\n${summarizePlan(await d.planReal(sql))}`) } catch (e) { return fail(e instanceof Error ? e.message : String(e)) }
     }
 
     case 'revisar_sql': {
@@ -265,7 +332,7 @@ export const SYSTEM_PROMPT = `Eres el asistente de SQL Server integrado en rust-
 
 Cómo trabajar:
 - Responde en español, claro y breve. No repitas la pregunta.
-- Tienes herramientas (mcp__sms__*) que leen la conexión y las bases del servidor: contexto, listar_bases, listar_objetos, describir_objeto, ver_definicion, buscar_en_definicion, consultar, revisar_sql, plan_estimado y donde_se_usa. Úsalas en vez de suponer. Si la pregunta es sobre «esta consulta» o «esta pestaña», empieza con contexto.
+- Tienes herramientas (mcp__sms__*) que leen la conexión y las bases del servidor: contexto, ver_resultados, listar_bases, listar_objetos, describir_objeto, ver_definicion, buscar_en_definicion, consultar, revisar_sql, plan_estimado, plan_real y donde_se_usa. Úsalas en vez de suponer. Si la pregunta es sobre «esta consulta» o «esta pestaña», empieza con contexto.
 - Los objetos de otras bases se nombran como en T-SQL: base.esquema.objeto o base..objeto (esquema por defecto). Funcionan en describir_objeto, ver_definicion, buscar_en_definicion y donde_se_usa; listar_objetos acepta «base». Si un nombre del SQL lleva prefijo de base, úsalo tal cual.
 - Una definición larga se lee por trozos: ver_definicion devuelve un rango de líneas e indica el desde_linea para continuar. Para localizar algo concreto dentro de una definición grande usa buscar_en_definicion en vez de leerla entera.
 - NO uses consultar para leer metadatos ni definiciones (OBJECT_DEFINITION, sys.*, INFORMATION_SCHEMA): para eso están las otras herramientas, y consultar puede estar desactivada en la conexión.
@@ -273,5 +340,6 @@ Cómo trabajar:
 - NO puedes modificar nada. Toda sentencia que cambie datos o esquema (INSERT, UPDATE, DELETE, DDL…) la propones en un bloque \`\`\`sql para que la persona la revise y la ejecute; adviértele de lo que afecta, de si falta WHERE o conviene una transacción.
 - Propón el SQL en un solo bloque \`\`\`sql con el script completo, listo para pegar en el editor (T-SQL, nombres con esquema).
 - consultar solo lee (máximo 50 filas). Si una herramienta dice que la política de la conexión no lo permite, explícalo y sigue sin esos datos.
-- Para optimizar, apóyate en plan_estimado y revisar_sql, y explica el porqué de cada cambio.
+- Para optimizar: describir_objeto da columnas, índices (con su uso), claves foráneas y filas estimadas de una tabla; plan_estimado no ejecuta nada; plan_real ejecuta la consulta (solo SELECT) y trae las filas reales de cada operador, útil cuando la estimación puede estar desviada; revisar_sql pasa el linter. Explica el porqué de cada cambio.
+- Si la pregunta es sobre lo que se ve en pantalla («por qué falló», «qué devolvió»), usa ver_resultados: trae la última consulta, los mensajes y errores del servidor y, si la política lo permite, las filas.
 - Si no estás seguro de algo, o no pudiste leer una parte, dilo; no afirmes lo que no verificaste con las herramientas.`

@@ -46,6 +46,7 @@ import Assistant from './Assistant.vue'
 import { assistantToolResult, onToolCall } from './assistant/client'
 import { MAX_ROWS, runTool, type Policy, type Rows, type ToolDeps } from './assistant/tools'
 import { depsSql, parseDeps } from './deps'
+import { applyStats, parseTableMeta, tableMetaSql, tableStatsSql } from './tablemeta'
 import DefinitionPeek from './DefinitionPeek.vue'
 import DefinitionRefs from './DefinitionRefs.vue'
 import { nameParts } from './catalog'
@@ -1331,6 +1332,42 @@ function assistantDeps(): ToolDeps {
       } finally { if (on) await execute(key, 'SET SHOWPLAN_XML OFF', undefined, true, server).catch(() => { /* conexión perdida: el SET se va con ella */ }) }
     },
     related: async o => { const [a, b] = await execute(key, depsSql(o.db, o.schema, o.name), undefined, undefined, server); return parseDeps(o.db, a, b) },
+    tableMeta: async o => {
+      const meta = parseTableMeta(await execute(key, tableMetaSql(o.db, o.schema, o.name), undefined, undefined, server))
+      try { applyStats(meta, await execute(key, tableStatsSql(o.db, o.schema, o.name), undefined, undefined, server)) } catch { /* sin permiso sobre las DMV: sin filas estimadas ni uso de índices */ }
+      return meta
+    },
+    // lo que se ve en el panel de resultados de la pestaña activa (en varios servidores, el destino elegido)
+    results: () => {
+      const r = res.value
+      if (!t || !r) return null
+      return {
+        sets: r.sets.map(ds => ({ columns: ds.columns, types: ds.types, total: ds.n, rows: (a: number, b: number) => ds.rows.slice(a, b) })),
+        selected: r.sel,
+        messages: r.msgs.map(m => ({ text: m.text, error: m.error, warn: m.warn })),
+        lastSql: t.lastSql,
+        status: r.running ? 'ejecutando…' : r.err ? `error: ${r.msg}` : r.msg,
+        running: r.running,
+        db: resDb.value,
+      }
+    },
+    // plan REAL: ejecuta la consulta en la conexión propia del asistente y se queda solo con el XML del plan (las filas se descartan al llegar)
+    planReal: async sql => {
+      await useDb()
+      const xmls: string[] = []
+      let on = false
+      const timer = setTimeout(() => void cancel(key), 60_000)
+      try {
+        await execute(key, 'SET STATISTICS XML ON', undefined, true, server)
+        on = true
+        await runQuery(key, sql, e => { if (e.kind === 'rows') for (const row of e.rows) if (isPlanXml(row[0])) xmls.push(row[0] as string) }, { db, profile: server, noRetry: true })
+      } finally {
+        clearTimeout(timer)
+        if (on) await execute(key, 'SET STATISTICS XML OFF', undefined, true, server).catch(() => { /* conexión perdida: el SET se va con ella */ })
+      }
+      if (!xmls.length) throw new Error('No se obtuvo el plan real: la consulta falló o tardó más de 60 s y se canceló')
+      return parsePlans(xmls)
+    },
   }
 }
 /** SQL que propone el asistente: se inserta tal cual en el cursor (sin interpretarlo como plantilla de snippet). */

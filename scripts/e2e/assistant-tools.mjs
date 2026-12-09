@@ -1,6 +1,6 @@
 // E2E de las herramientas del asistente que salieron de una prueba real: objetos de otra base (Base..Tabla), lectura de definiciones por trozos,
 // búsqueda dentro de una definición y cómo se muestran los resultados (aviso en ámbar, no panel rojo; motivo al pulsar; costo).
-// Llamadas reales a Claude (4 preguntas cortas). Lo lanza run.ps1 -Script assistant-tools.mjs (respalda y restaura el historial).
+// Llamadas reales a Claude (8 preguntas cortas). Lo lanza run.ps1 -Script assistant-tools.mjs (respalda y restaura el historial).
 import { connect } from './cdp.mjs'
 
 const PROFILE = process.env.E2E_PROFILE || 'Local'
@@ -28,6 +28,16 @@ async function detailOf(name) {
   await c.ev(`(() => { const rows = [...document.querySelectorAll('.as .tool .trow')].filter(r => r.innerText.includes(${JSON.stringify(name)})); rows[rows.length - 1].click() })()`)
   await sleep(300)
   return c.ev(`[...document.querySelectorAll('.as .tdetail')].pop()?.innerText ?? ''`)
+}
+/** Ejecuta una consulta de una sola celda en el editor (F5) y devuelve el valor de la primera fila. */
+async function runAndRead(sql) {
+  await c.ev(`document.querySelector('.native-edit-context').focus()`)
+  await c.key('a', 'KeyA', 65, 2); await c.key('Delete', 'Delete', 46)
+  await c.type(sql)
+  await c.key('F5', 'F5', 116)
+  await c.waitFor(`document.querySelector('.grid') && document.querySelector('.grid').innerText.includes('⇅')`, 15000)
+  const cells = (await c.ev(`document.querySelector('.grid').innerText`)).split(NL).map(x => x.trim()).filter(Boolean)
+  return cells[cells.lastIndexOf('⇅') + 2]
 }
 async function firstTable(db) {
   await c.ev(`document.querySelector('.native-edit-context').focus()`)
@@ -82,6 +92,35 @@ try {
   check('la herramienta bloqueada no se pinta como panel rojo', bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent', bg)
   d = await detailOf('consultar')
   check('el motivo del bloqueo se ve al pulsar y dice qué usar en su lugar', /política/.test(d) && /ver_definicion/.test(d), d.slice(0, 200))
+
+  // 5) índices y claves de una tabla de la base activa (una con llave primaria)
+  const pkTable = await runAndRead(`SELECT TOP 1 t.name FROM sys.tables t WHERE EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = t.object_id AND i.is_primary_key = 1) ORDER BY t.name`)
+  await ask(`Usa describir_objeto con ${pkTable} y dime cuántos índices tiene. Responde solo con el número.`)
+  d = await detailOf('describir_objeto')
+  check('describir_objeto trae los índices de la tabla (con su llave primaria)', /Índices \(\d+\):/.test(d) && /· PK ·/.test(d), d.slice(0, 300))
+  check('y las filas estimadas del catálogo', /Filas \(estimadas por el catálogo\)/.test(d), d.slice(0, 200))
+
+  // 6) el panel de resultados: lo que se ve (política «solo estructura»: sin filas)
+  await runAndRead('SELECT TOP 3 name, object_id FROM sys.objects ORDER BY name')
+  await ask('Usa ver_resultados y dime cuántas columnas tiene el resultado que se ve. Responde solo con el número.')
+  d = await detailOf('ver_resultados')
+  check('ver_resultados trae las columnas y el número de filas, sin las filas', /Resultado 1 de 1/.test(d) && /name \(/.test(d) && /Las filas no se envían/.test(d) && /SELECT TOP 3 name, object_id/.test(d), d.slice(0, 300))
+
+  // 7) ver_resultados con una consulta que falló: el error del servidor
+  await c.ev(`document.querySelector('.native-edit-context').focus()`)
+  await c.key('a', 'KeyA', 65, 2); await c.key('Delete', 'Delete', 46)
+  await c.type('SELECT * FROM dbo.TablaQueNoExisteE2EX')
+  await c.key('F5', 'F5', 116)
+  await sleep(2500)
+  await ask('Usa ver_resultados y dime qué error dio la consulta que acabo de ejecutar.')
+  d = await detailOf('ver_resultados')
+  check('ver_resultados trae el mensaje de error del servidor', /\[error\]/.test(d) && /Invalid object name/i.test(d), d.slice(0, 300))
+
+  // 8) plan real: ejecuta la consulta y trae las filas reales
+  await ask('Usa plan_real con SELECT TOP 10 name FROM sys.objects ORDER BY name y dime cuántas filas reales leyó el operador más caro. Responde en una frase.')
+  t = await tools()
+  d = await detailOf('plan_real')
+  check('plan_real devuelve el plan REAL con filas reales', t.some(x => x.text.includes('plan_real') && x.cls.includes('st-ok')) && /Plan REAL/.test(d) && /filas reales/.test(d), d.slice(0, 300))
 
   if (process.env.E2E_OUT) { try { await c.shot(`${process.env.E2E_OUT}/asistente-herramientas.png`) } catch { /* sin captura */ } }
   const cost = await c.ev(`document.querySelector('.as header .cost')?.innerText ?? ''`)

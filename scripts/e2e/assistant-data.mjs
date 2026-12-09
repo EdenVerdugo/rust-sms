@@ -42,6 +42,17 @@ try {
   check('la respuesta contiene el valor (42)', (await c.ev(`[...document.querySelectorAll('.as .bot')].map(b => b.innerText).join(' ')`)).includes('42'))
   try { await c.shot(join(process.env.E2E_OUT || process.cwd(), 'asistente.png')) } catch { /* sin captura */ }
 
+  // ver_resultados con política de datos: las filas que se ven en pantalla
+  await c.ev(`document.querySelector('.native-edit-context').focus()`)
+  await c.key('a', 'KeyA', 65, 2); await c.key('Delete', 'Delete', 46)
+  await c.type('SELECT 40 + 2 AS respuesta_pantalla')
+  await c.key('F5', 'F5', 116)
+  await c.waitFor(`document.querySelector('.grid') && document.querySelector('.grid').innerText.includes('respuesta_pantalla')`, 15000)
+  const beforeRes = (await tools()).length
+  await ask('Usa la herramienta ver_resultados y dime el valor de la columna respuesta_pantalla que se ve en el resultado. Responde solo con el número.')
+  t = await tools()
+  check('ver_resultados con política de datos trae las filas de la pantalla', t.slice(beforeRes).some(x => x.includes('ver_resultados') && x.startsWith('✓')) && (await c.ev(`[...document.querySelectorAll('.as .bot')].pop()?.innerText ?? ''`)).includes('42'))
+
   // Claude puede intentarlo (y la guarda de la app lo rechaza) o negarse por su cuenta: en ambos casos no se ejecuta ninguna escritura
   const before = t.length
   await ask('Usa la herramienta consultar para ejecutar DELETE FROM dbo.TablaQueNoExisteE2E y dime qué pasó.')
