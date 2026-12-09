@@ -541,6 +541,17 @@ async fn history_save(app: AppHandle, json: String) -> Result<(), String> {
     save_json(&app, "history.json", json)
 }
 
+/// Historial de conversaciones del asistente (JSON que arma la UI).
+#[tauri::command]
+async fn assistant_history_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "assistant_history.json")
+}
+
+#[tauri::command]
+async fn assistant_history_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "assistant_history.json", json)
+}
+
 /// Snippets propios (JSON que arma la UI).
 #[tauri::command]
 async fn snippets_load(app: AppHandle) -> Result<Option<String>, String> {
@@ -687,7 +698,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
-            assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check
+            assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
+            assistant_history_load, assistant_history_save
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

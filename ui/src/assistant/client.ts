@@ -10,6 +10,9 @@ export function assistantRun(o: RunOpts, onLine: (line: string) => void) {
   ch.onmessage = onLine
   return invoke<void>('assistant_run', { prompt: o.prompt, session: o.session ?? null, system: o.system, model: o.model || null, claudePath: o.claudePath || null, onEvent: ch })
 }
+/** Historial de conversaciones (archivo assistant_history.json de la carpeta de datos); null si aún no hay. */
+export const loadAssistantHistory = () => invoke<string | null>('assistant_history_load')
+export const saveAssistantHistory = (json: string) => invoke<void>('assistant_history_save', { json })
 export const assistantCancel = () => invoke<void>('assistant_cancel')
 /** Versión de Claude Code; rechaza con el motivo si no está instalado. */
 export const assistantCheck = (claudePath?: string) => invoke<string>('assistant_check', { claudePath: claudePath || null })

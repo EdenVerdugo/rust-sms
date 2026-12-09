@@ -1277,6 +1277,9 @@ async function goToDefinition() {
 // El backend (servidor MCP local) reenvía cada llamada de Claude como evento; aquí se resuelve con el catálogo, el linter y las guardas de la app
 // y se responde. La política de datos de la conexión de la pestaña activa decide qué puede ver (ver assistant/tools.ts).
 const showAssistant = ref(false)
+// se monta la primera vez que se abre y después solo se oculta: cerrar y abrir no pierde la conversación que se está viendo
+const assistantMounted = ref(false)
+watch(showAssistant, v => { if (v) assistantMounted.value = true })
 function assistantDeps(): ToolDeps {
   const t = cur.value
   const p = tabProfile.value
@@ -1509,7 +1512,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </template>
         </div>
       </section>
-      <Assistant v-if="showAssistant" :conn="tabProfile?.name ?? ''" :db="cur?.db ?? ''" :policy="(tabProfile?.assistant ?? 'schema') as Policy" :prod="!!tabProfile?.prod" @close="showAssistant = false; editor.focus()" @insert="insertPlain" @open="sql => openTab(sql)" />
+      <Assistant v-if="assistantMounted" v-show="showAssistant" :conn="tabProfile?.name ?? ''" :db="cur?.db ?? ''" :policy="(tabProfile?.assistant ?? 'schema') as Policy" :prod="!!tabProfile?.prod" @close="showAssistant = false; editor.focus()" @insert="insertPlain" @open="sql => openTab(sql)" />
     </div>
 
     <footer class="status" :style="tabProfile?.color ? { background: tabProfile.color } : undefined">

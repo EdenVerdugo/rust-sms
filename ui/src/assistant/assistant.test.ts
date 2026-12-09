@@ -5,6 +5,7 @@ import { parseLine, toolSummary } from './stream.ts'
 import { blocks, inline, render } from './md.ts'
 import { MAX_ROWS, findObject, runTool, summarizePlan, type ToolDeps } from './tools.ts'
 import { parsePlans } from '../plan.ts'
+import { MAX_CONVERSATIONS, MAX_ITEMS, MAX_TEXT, contextPrefix, countQuestions, parseHistory, remove, search, serializeHistory, snapshotItems, titleOf, upsert, type Conversation, type Item } from './history.ts'
 import type { Catalog } from '../sql/intellisense.ts'
 
 // ---------- flujo stream-json (formato real de `claude -p --output-format stream-json --verbose`) ----------
@@ -29,6 +30,64 @@ assert.deepEqual(blocks('```sql\nSELECT 1'), [{ kind: 'code', lang: 'sql', text:
 assert.equal(blocks('solo texto').length, 1)
 assert.equal(blocks('a\n```sql\nx\n```\n```tsql\ny\n```').filter(b => b.kind === 'code').length, 2)
 assert.equal(inline('usa `SELECT *` y **cuidado** con <script>alert(1)</script> & "comillas"'), 'usa <code>SELECT *</code> y <b>cuidado</b> con &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;comillas&quot;')
+
+// ---------- historial de conversaciones ----------
+{
+  const conv = (id: string, updated: number, items: Item[], over: Partial<Conversation> = {}): Conversation => ({ id, title: titleOf(items), session: 'sess-' + id, created: updated - 10, updated, conn: 'Local', db: 'Base', items, ...over })
+  const q = (text: string): Item => ({ kind: 'user', text })
+  const a = (text: string): Item => ({ kind: 'assistant', text })
+
+  // título: primera línea de la primera pregunta
+  assert.equal(titleOf([q('\n  ¿Por qué es lenta esta consulta?\nsegunda línea')]), '¿Por qué es lenta esta consulta?')
+  assert.equal(titleOf([q('x'.repeat(100))]).length, 60)
+  assert.ok(titleOf([q('x'.repeat(100))]).endsWith('…'))
+  assert.equal(titleOf([a('hola')]), 'Conversación')
+
+  // ida y vuelta, orden por fecha y descarte de lo dañado
+  const c1 = conv('a', 100, [q('uno'), a('respuesta'), { kind: 'tool', id: 't1', label: 'listar_objetos', state: 'ok' }, { kind: 'meta', text: '2.1 s' }])
+  const c2 = conv('b', 200, [q('dos')])
+  const back = parseHistory(serializeHistory([c1, c2]))
+  assert.deepEqual(back.map(c => c.id), ['b', 'a']) // la más reciente primero
+  assert.deepEqual(back[1], c1)
+  assert.deepEqual(parseHistory('basura'), [])
+  assert.deepEqual(parseHistory(null), [])
+  assert.deepEqual(parseHistory('{"v":2,"conversations":[]}'), [])
+  const dirty = JSON.stringify({ v: 1, conversations: [{ id: 'x', items: [{ kind: 'user', text: 'ok' }, { kind: 'raro' }, { kind: 'tool', id: 1 }, 7] }, { sinId: true }, { id: 'y', items: 'no' }] })
+  assert.deepEqual(parseHistory(dirty).map(c => [c.id, c.items.length, c.session]), [['x', 1, '']]) // lo inválido se descarta, no rompe
+
+  // guardar: sin herramientas en curso, con tope de elementos y de texto
+  assert.equal((snapshotItems([{ kind: 'tool', id: 't', label: 'x', state: 'run' }])[0] as { state: string }).state, 'err')
+  assert.equal(snapshotItems(Array.from({ length: MAX_ITEMS + 50 }, (_, i) => q(String(i)))).length, MAX_ITEMS)
+  assert.equal((snapshotItems(Array.from({ length: MAX_ITEMS + 50 }, (_, i) => q(String(i))))[0] as { text: string }).text, '50') // se quedan los últimos
+  assert.ok((snapshotItems([a('y'.repeat(MAX_TEXT + 500))])[0] as { text: string }).text.endsWith('(recortado)'))
+
+  // upsert: reemplaza por id, ordena y limita
+  let list = upsert([], c1)
+  list = upsert(list, c2)
+  list = upsert(list, { ...c1, updated: 300, title: 'cambiado' })
+  assert.deepEqual(list.map(c => [c.id, c.title]), [['a', 'cambiado'], ['b', 'dos']])
+  let many: Conversation[] = []
+  for (let i = 0; i < MAX_CONVERSATIONS + 5; i++) many = upsert(many, conv('c' + i, i, [q('p' + i)]))
+  assert.equal(many.length, MAX_CONVERSATIONS)
+  assert.equal(many[0].id, 'c' + (MAX_CONVERSATIONS + 4)) // sobreviven las más nuevas
+  assert.deepEqual(remove(list, 'a').map(c => c.id), ['b'])
+
+  // búsqueda: todas las palabras, sin acentos ni mayúsculas, en el título, la conexión o el texto
+  const hist = [conv('1', 3, [q('Optimizar la consulta de ventas'), a('Usa un índice por Fecha')]), conv('2', 2, [q('Explícame este error')], { conn: 'Producción' }), conv('3', 1, [q('hola')])]
+  assert.deepEqual(search(hist, 'EXPLICAME error').map(c => c.id), ['2'])
+  assert.deepEqual(search(hist, 'indice fecha').map(c => c.id), ['1']) // en una respuesta
+  assert.deepEqual(search(hist, 'produccion').map(c => c.id), ['2']) // en la conexión
+  assert.deepEqual(search(hist, 'ventas zzz'), [])
+  assert.equal(search(hist, '  ').length, 3)
+  assert.equal(countQuestions(hist[0]), 1)
+
+  // retomar sin la sesión de Claude Code: contexto con pregunta y respuesta, sin herramientas, recortado por el principio
+  const ctx = contextPrefix([q('¿Qué hace dbo.Ventas?'), { kind: 'tool', id: 't', label: 'describir_objeto', state: 'ok' }, a('Guarda las ventas.'), { kind: 'meta', text: '1 s' }])
+  assert.ok(ctx.includes('Usuario: ¿Qué hace dbo.Ventas?') && ctx.includes('Asistente: Guarda las ventas.') && !ctx.includes('describir_objeto') && ctx.endsWith('responde a lo siguiente:'))
+  assert.equal(contextPrefix([{ kind: 'meta', text: 'x' }]), '')
+  const long = contextPrefix([a('z'.repeat(10_000))], 500)
+  assert.ok(long.includes('…z') && long.length < 900)
+}
 
 // ---------- Markdown ----------
 {
