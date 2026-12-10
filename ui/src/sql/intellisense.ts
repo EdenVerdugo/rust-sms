@@ -771,9 +771,14 @@ function notTableFrom(all: Tok[], from: Tok | undefined): boolean {
   return false
 }
 
+const LEGACY_SYS = /^sys(objects|columns|indexes|indexkeys|keys|users|databases|comments|types|depends|constraints|foreignkeys|files|filegroups|servers|processes|logins|usertypes|references|properties|cursors|languages|messages|configures|altfiles|charsets|collations|perfinfo|protects|memberships|fulltextcatalogs)$/i
+
 /** ¿el nombre tras FROM/JOIN/UPDATE (o INSERT INTO) debería ser una tabla de esta base? Excluye bases ajenas, #temporales, @variables, funciones de tabla (el UPDATE de un alias se descarta en quien llama) y TRIM(x FROM y). */
 function missingCandidate(stmt: Tok[], i: number, nm: { parts: string[]; next: number }, all: Tok[] = stmt) {
   if (notTableFrom(all, stmt[i])) return false
+  // el catálogo solo trae objetos de usuario: sys.*, INFORMATION_SCHEMA.* y las vistas heredadas (sysobjects…) existen siempre
+  if (nm.parts.length === 2 && /^(sys|information_schema)$/i.test(nm.parts[0])) return false
+  if (nm.parts.length === 1 && LEGACY_SYS.test(nm.parts[0])) return false
   if (nm.parts.length > 2 || /^[#@]/.test(nm.parts[nm.parts.length - 1]) || (stmt[nm.next]?.t === 'lp' && !kw(stmt[i], 'INTO'))) return false
   if (kw(stmt[i], 'INTO') && !kw(stmt[i - 1], 'INSERT')) return false // SELECT ... INTO crea la tabla
   let depth = 0

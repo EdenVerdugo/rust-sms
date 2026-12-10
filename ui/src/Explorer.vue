@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { execute } from './api'
 import { getCatalog, invalidate } from './catalog'
+import BackupDialog from './BackupDialog.vue'
 import ContextMenu from './ContextMenu.vue'
 import { loadDefinition, loadTableDdl } from './ddl'
 import ObjectSearch from './ObjectSearch.vue'
@@ -14,7 +15,7 @@ type Kind = 'db' | 'folder' | 'table' | 'view' | 'proc' | 'func' | 'col' | 'sec'
 interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string; name?: string; open: boolean; loaded: boolean; children: N[]; filter?: string; trigger?: boolean; table?: string }
 
 // `profile`: servidor de este explorador (vacío = el activo). Con varios servidores hay un explorador por cada uno.
-const props = defineProps<{ connected: boolean; connKey: string; profile?: string }>()
+const props = defineProps<{ connected: boolean; connKey: string; profile?: string; prod?: boolean; server?: string }>()
 const pf = props.profile || undefined
 const emit = defineEmits<{
   open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; compareData: [db: string, table: string]
@@ -156,6 +157,7 @@ async function doRenameCol(n: N, to: string) {
   } catch (e) { err.value = String(e) }
 }
 
+const backup = ref<{ mode: 'backup' | 'restore'; db: string } | null>(null)
 const renamingDb = ref<N | null>(null)
 async function doRenameDb(n: N, to: string) {
   renamingDb.value = null
@@ -269,7 +271,7 @@ const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
 const SEP: MenuItem = { sep: true }
 
 function menuFor(n: N): MenuItem[] {
-  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Renombrar…', action: () => (renamingDb.value = n) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Renombrar…', action: () => (renamingDb.value = n) }, { label: 'Respaldar…', action: () => (backup.value = { mode: 'backup', db: n.db }) }, { label: 'Restaurar desde .bak…', action: () => (backup.value = { mode: 'restore', db: n.db }) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
   if (n.kind === 'meta' && n.trigger) return [{ label: 'Ver definición', action: () => void activate(n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' && n.table) return [{ label: 'Renombrar…', action: () => (renamingCol.value = n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' || n.kind === 'meta') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
@@ -506,6 +508,7 @@ defineExpose({ openSearch: () => roots.value.length && (searching.value = { db: 
     <PromptDialog v-if="renamingCol" :title="`Renombrar columna «${renamingCol.name}»`" label="Nombre nuevo" :value="renamingCol.name ?? ''" ok="Renombrar" note="Usa sp_rename. Vistas, rutinas y aplicaciones que usen el nombre anterior dejarán de funcionar hasta que las corrijas." @submit="v => doRenameCol(renamingCol!, v)" @cancel="renamingCol = null" />
     <PromptDialog v-if="renamingDb" :title="`Renombrar base «${renamingDb.db}»`" label="Nombre nuevo" :value="renamingDb.db" ok="Renombrar" note="ALTER DATABASE … MODIFY NAME. Falla si hay otras conexiones usando la base. Los archivos físicos conservan su nombre." @submit="v => doRenameDb(renamingDb!, v)" @cancel="renamingDb = null" />
     <PromptDialog v-if="renaming" :title="`Renombrar «${renaming.label}»`" label="Nombre nuevo (sin esquema)" :value="renaming.name ?? ''" ok="Renombrar" note="Usa sp_rename. El texto de la definición (CREATE) no se actualiza solo: si otras rutinas, vistas o aplicaciones usan el nombre anterior, dejarán de funcionar hasta que las corrijas." @submit="v => doRename(renaming!, v)" @cancel="renaming = null" />
+    <BackupDialog v-if="backup" :mode="backup.mode" :db="backup.db" :server="server ?? ''" :profile="profile" :prod="!!prod" @close="backup = null" @done="load" />
     <ObjectSearch v-if="searching" :dbs="dbNames" :db="searching.db" :profile="profile" @close="searching = null" @open="(sql, db) => { searching = null; emit('open', sql, db) }" />
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="closeMenu" />
     <!-- lo que se está arrastrando, siguiendo al mouse -->

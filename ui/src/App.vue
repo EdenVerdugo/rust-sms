@@ -59,7 +59,7 @@ import { expand, keyOf, setVars, toPlain, type Snippet, type Vars } from './snip
 
 const MAX_MSGS = 5000 // un bucle con PRINT no debe llenar la memoria ni la pantalla
 // db = base elegida; applied = base en la que está realmente la conexión de la pestaña
-interface Msg { text: string; error?: boolean; warn?: boolean }
+interface Msg { text: string; error?: boolean; warn?: boolean; line?: number } // line: línea del editor a la que apunta el error
 // resultado de una ejecución: la pestaña misma (una conexión) o uno de sus destinos (varios servidores)
 type Res = Pick<Tab, 'sets' | 'sel' | 'msgs' | 'view' | 'plan' | 'stats' | 'msg' | 'err' | 'running'>
 const emptyRes = (): Res => ({ sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, msg: '', err: false, running: false })
@@ -215,6 +215,7 @@ const active = ref('')
 const host = ref<HTMLElement>()
 const models = new Map<string, monaco.editor.ITextModel>() // fuera de Vue: los modelos no deben ser reactivos
 let editor: monaco.editor.IStandaloneCodeEditor
+const selLines = ref(0) // líneas seleccionadas en el editor (0 = sin selección)
 let n = 0
 
 // ancho y estado del explorador, recordados entre sesiones (localStorage puede no estar disponible)
@@ -604,7 +605,14 @@ async function showEstimated() {
  * Ejecuta `sql` volcando el resultado en `r`: la propia pestaña (una conexión, `tgt` = null) o uno de sus destinos (varios servidores).
  * `key` identifica la conexión en el backend. Devuelve si se canceló o se truncó.
  */
+let runOffset: number | null = null // líneas previas al SQL ejecutado (selección o espacios iniciales); null = no se sabe
+// «línea N» del servidor → línea del editor. Dentro de un EXEC la línea es del procedimiento, no del editor.
+const errLine = (text: string, off: number | null, sql: string) => {
+  const m = off === null || /^\s*exec(ute)?\b/i.test(sql) ? null : /nivel \d+, línea (\d+):/.exec(text)
+  return m ? Number(m[1]) + off! : undefined
+}
 async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | null) {
+  const off = runOffset; runOffset = null
   const profileId = tgt?.profileId
   const db = tgt ? tgt.db : t.db
   const ex = (s: string, d?: string) => execute(key, s, d, undefined, profileId)
@@ -612,6 +620,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
   r.sets = []; r.sel = 0; r.msgs = []; r.view = 'grid'; r.plan = null; r.stats = null
   const t0 = performance.now()
   let truncated = false, dropped = 0, memoryFull = false
+  let inSet = false, affected = 0 // el conteo que sigue a un result set es de su SELECT; los demás son de INSERT/UPDATE/DELETE
   const note = (m: Msg) => { if (r.msgs.length < MAX_MSGS) r.msgs.push(m); else dropped++ }
   const withPlan = actualPlan.value
   const withStats = statsOn.value
@@ -624,6 +633,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
     if (e.kind === 'columns') {
       // con "plan real" cada instrucción devuelve además un result set con su plan en XML: no es un resultado, va a la pestaña Plan
       if (withPlan && e.columns.length === 1 && /showplan/i.test(e.columns[0])) { planSets.add(e.set); return }
+      inSet = true
       slot.set(e.set, r.sets.length)
       r.sets.push({ columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
     } else if (e.kind === 'rows') {
@@ -651,8 +661,10 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
       }
     } else if (e.kind === 'message') {
       if (withStats && acc.add(e.text)) return // va a la pestaña Estadísticas, no a Mensajes
-      note({ text: e.number ? `Msg ${e.number}, nivel ${e.class}, línea ${e.line}: ${e.text}` : e.text })
+      { const text = e.number ? `Msg ${e.number}, nivel ${e.class}, línea ${e.line}: ${e.text}` : e.text; note({ text, line: e.class > 10 ? errLine(text, off, sql) : undefined }) }
     } else if (e.kind === 'affected') {
+      if (inSet) inSet = false
+      else affected += e.count
       note({ text: `(${e.count} filas afectadas)` })
     } else if (e.kind === 'truncated') {
       truncated = true
@@ -666,11 +678,11 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
     if (withStats) await ex('SET STATISTICS IO ON; SET STATISTICS TIME ON')
     await runQuery(key, await sqlToSend(sql), onEv, { maxRows: settings.maxRows, db, profile: profileId })
     if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db, t.server ?? undefined) // el catálogo del autocompletado quedó viejo
-    r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
+    r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas${affected ? ` · ${affected.toLocaleString()} afectadas` : ''} · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
   } catch (e) {
     r.msg = String(e); r.err = true
     const cancelled = r.msg === 'cancelado'
-    r.msgs.push({ text: cancelled ? 'Consulta cancelada.' : r.msg, error: !cancelled })
+    r.msgs.push({ text: cancelled ? 'Consulta cancelada.' : r.msg, error: !cancelled, line: cancelled ? undefined : errLine(r.msg, off, sql) })
     r.view = 'msgs'
     if (cancelled && !tgt) t.applied = '' // conexión descartada: se reaplica USE en la próxima ejecución
   } finally {
@@ -734,6 +746,10 @@ async function countRows(t: Tab, sql: string): Promise<number | null> {
 }
 const whereOf = (t: Tab) => `${tabProfile.value?.name ?? ''} / ${t.db || '(base actual)'}`
 
+function goToLine(n: number) {
+  const line = Math.min(n, editor.getModel()!.getLineCount())
+  editor.setPosition({ lineNumber: line, column: 1 }); editor.revealLineInCenter(line); editor.setSelection({ startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: editor.getModel()!.getLineMaxColumn(line) }); editor.focus()
+}
 const selectedSql = () => {
   const sel = editor.getSelection()
   return (sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()).trim()
@@ -749,6 +765,8 @@ async function run() {
   if (!(await readOnlyGate(sql, t)) || !(await confirmDestructive(sql, whereOf(t), t)) || !(await lintGate(sql, t))) { t.running = false; return }
   t.lastSql = sql
   if (resCollapsed.value) setResCollapsed(false) // al ejecutar se quiere ver el resultado
+  const sel = editor.getSelection(), raw = sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : editor.getValue()
+  runOffset = (sel && !sel.isEmpty() ? sel.startLineNumber - 1 : 0) + (raw.slice(0, raw.length - raw.trimStart().length).match(/\n/g)?.length ?? 0)
   const { cancelled, truncated, ms } = await execInto(t, t, t.id, sql, null)
   if (!cancelled) {
     history.value = addEntry(history.value, { sql, at: Date.now(), server: tabProfile.value?.name ?? '', db: t.db, ms, rows: t.err ? null : t.sets.reduce((a, x) => a + x.n, 0), ...(t.err ? { error: t.msg } : {}) })
@@ -933,7 +951,7 @@ watch([connected, active], () => cur.value && refreshDb(cur.value))
 // calienta el catálogo de la base activa para que el primer autocompletado no espere
 watch(() => [connected.value, cur.value?.db, cur.value?.server] as const, ([ok, db, server]) => { if (ok && db) getCatalog(db, server ?? undefined).catch(() => {}) }, { immediate: true })
 
-function onConnected(p: Profile) {
+function onConnected(p: Profile, targets?: Target[]) {
   profile.value = p
   void refreshProfileNames()
   // las conexiones de las pestañas son nuevas. Con el mismo servidor de la sesión guardada conservan su base (el USE se
@@ -943,6 +961,7 @@ function onConnected(p: Profile) {
   sessionProfile = p.id
   scheduleSave()
   void restoreServers()
+  if (targets?.length) openTab('', undefined, { multi: targets, title: `Multi (${targets.length})` })
 }
 
 /** ¿Seguir? Si alguna pestaña tiene una transacción abierta, avisa que se revertirá. */
@@ -1004,6 +1023,7 @@ onMounted(() => {
   }
   editor.onDidChangeModelContent(() => { clearTimeout(lintTimer); lintTimer = window.setTimeout(() => void runLint(), 400) })
   editor.onDidChangeModel(() => void runLint())
+  editor.onDidChangeCursorSelection(e => { const x = e.selection; selLines.value = x.isEmpty() ? 0 : x.endLineNumber - x.startLineNumber + (x.endColumn === 1 && x.endLineNumber > x.startLineNumber ? 0 : 1) }) // si termina en la columna 1 esa última línea no cuenta
   watch(() => settings.lintLevels, v => setLintLevels(v), { immediate: true }) // niveles propios: antes de recalcular los subrayados
   watch(() => [settings.lint, settings.lintOff, settings.lintLevels, cur.value?.db, cur.value?.server], () => void runLint())
   void runLint()
@@ -1426,7 +1446,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <DataCompare v-if="dataCmp" :source="dataCmp.source" :table="dataCmp.table" @close="dataCmp = null; editor.focus()" @open="sql => { dataCmp = null; openTab(sql) }" />
     <CompareResults v-if="showCmpResults" :entries="cmpEntries" @close="showCmpResults = false; editor.focus()" />
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
-    <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
+    <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @newtab="l => { showTargets = false; openTab('', undefined, { multi: l, title: `Multi (${l.length})` }) }" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
     <BinVars v-if="showBinVars" :vars="binVars" @close="showBinVars = false; editor.focus()" @save="saveBinVarList" @insert="insertBinVar" />
@@ -1455,7 +1475,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             <button v-if="sv.id !== primaryId" class="ghost" title="Quitar este servidor del explorador (las pestañas que lo usan vuelven al servidor activo)" @click.stop="removeServer(sv.id)">×</button>
           </div>
           <Explorer
-            v-show="!folded.has(sv.id) || servers.length < 2" :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id"
+            v-show="!folded.has(sv.id) || servers.length < 2" :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id" :prod="!!sv.prod" :server="sv.name"
             @open="(sql, db) => openTab(sql, db, { server: asServer(sv.id) })" @export-table="(sql, db, name) => (exportJob = { sql, db, name, profile: asServer(sv.id) ?? undefined })"
             @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })"
             @compare-data="(db, table) => (dataCmp = { source: { profileId: sv.id, db }, table })" @dragmove="onDragMove" @dragdrop="onDragDrop"
@@ -1540,10 +1560,10 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
                 <PlanView :xmls="res.plan.xmls" :kind="res.plan.kind" @open="sql => openTab(sql)" />
               </div>
               <div v-else-if="res.view === 'msgs'" class="msgs">
-                <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn }">{{ m.text }}</div>
+                <div v-for="(m, i) in res.msgs" :key="i" :class="{ bad: m.error, warn: m.warn, link: m.line }" :title="m.line ? `Doble clic para ir a la línea ${m.line} del editor` : undefined" @dblclick="m.line && goToLine(m.line)">{{ m.text }}</div>
               </div>
               <div v-else-if="res.sets[res.sel]" class="grid-wrap">
-                <GridHost :rs="res.sets[res.sel]" :running="cur?.running" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :server="cur?.server ?? undefined" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="m => { if (cur) cur.msg = m }" />
+                <GridHost :rs="res.sets[res.sel]" :running="cur?.running" :apply="applyGridEdits" :sql="cur!.lastSql" :db="resDb" :server="cur?.server ?? undefined" :key="active + (cur?.multi?.active ?? '') + res.sel" @open="openText" @notify="flash" />
               </div>
             </template>
             <div v-else class="msg">{{ cur?.running ? 'Ejecutando…' : 'Escribe una consulta y pulsa F5' }}</div>
@@ -1558,6 +1578,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
       <span v-if="cur?.db">▤ {{ cur.db }}</span>
       <span v-if="cur?.tran" class="tran" title="La conexión de esta pestaña tiene una transacción sin confirmar: haz COMMIT o ROLLBACK">⚠ Transacción abierta ({{ cur.tran }})</span>
       <span class="sp" />
+      <span v-if="selLines">{{ selLines }} {{ selLines === 1 ? 'línea seleccionada' : 'líneas seleccionadas' }}</span>
       <span :class="{ bad: cur?.err }">{{ statusText }}</span>
     </footer>
   </div>
@@ -1633,6 +1654,8 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .sets small, .muted { margin-left: 4px; color: var(--muted); }
 .msgs { flex: 1; padding: 10px 14px; overflow: auto; font: 13px/1.6 Consolas, monospace; white-space: pre-wrap; user-select: text; }
 .msgs .bad { color: var(--danger); }
+.msgs .link { cursor: pointer; }
+.msgs .link:hover { text-decoration: underline; }
 .msgs .warn { color: var(--warn-fg); }
 .msg { flex: 1; margin: 0; padding: 16px; overflow: auto; color: var(--muted); font: 13px Consolas, monospace; white-space: pre-wrap; }
 .msg.bad { color: var(--danger); }

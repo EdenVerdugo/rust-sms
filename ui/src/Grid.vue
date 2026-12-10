@@ -200,7 +200,8 @@ const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 const validKeys = (t: { cols: { name: string }[] }, names: string[]) => (names.every(n => t.cols.some(c => eq(c.name, n))) ? names : [])
 
 /** Tabla de origen y su llave (primaria, la elegida por el usuario o, si no hay, columnas IDENTITY), leída del catálogo. Devuelve un mensaje si algo falta. */
-async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | string> {
+let afterKey: (() => void) | null = null // acción que esperaba la llave: se repite al elegirla
+async function tableKeys(retry?: () => void): Promise<{ tableRef: string; keys: string[] } | string> {
   const raw = extractTableName(props.sql ?? '')
   const ref = raw ? parseTableRef(raw) : null
   if (!ref) return 'No se pudo determinar la tabla de origen de la consulta.'
@@ -211,7 +212,10 @@ async function tableKeys(): Promise<{ tableRef: string; keys: string[] } | strin
     const t = cat.tables.find(x => eq(x.name, ref.table) && eq(x.schema, ref.schema)) ?? cat.tables.find(x => eq(x.name, ref.table))
     if (!t) return `No se encontró ${ref.table} en ${db}.`
     const picked = pickKeys(t.cols.filter(c => c.pk).map(c => c.name), t.cols.filter(c => c.identity).map(c => c.name), validKeys(t, loadKeys(`${db}.${t.schema}.${t.name}`)))
-    if (!picked) return `${t.name} no tiene llave primaria ni columna IDENTITY: elígela en «Editar datos» → Elegir llave.`
+    if (!picked) {
+      if (keyTable.value) { afterKey = retry ?? null; keyDlg.value = true } // sin llave: se abre el selector y luego se repite la acción
+      return `${t.name} no tiene llave primaria ni columna IDENTITY: elige la llave (🔑 Elegir llave…).`
+    }
     const keys = picked.names
     return { tableRef: ref.database ? `[${db}].[${t.schema}].[${t.name}]` : `[${t.schema}].[${t.name}]`, keys }
   } catch (e) {
@@ -316,6 +320,8 @@ function applyKeys(names: string[]) {
   saveKeys(keyTable.value.id, names)
   keyDlg.value = false
   void analyze()
+  const next = afterKey; afterKey = null
+  if (names.length) next?.()
 }
 
 function selectCell(r: number, c: number) {
@@ -483,7 +489,7 @@ function toInsertSql(scope: 'sel' | 'all') {
 async function toUpdateSql() {
   const { R, C } = selRC()
   if (R.length !== 1) return
-  const tk = await tableKeys()
+  const tk = await tableKeys(toUpdateSql)
   if (typeof tk === 'string') return notify(tk)
   const sql = toUpdate(props.rs.columns, props.rs.types, props.rs.rows.row(R[0]), C, tk.tableRef, tk.keys)
   if (!sql) return notify(`Faltan columnas: el resultado debe incluir la llave (${tk.keys.join(', ')}) y alguna columna más seleccionada.`)
@@ -493,7 +499,7 @@ async function toUpdateSql() {
 async function toDeleteSql() {
   const { R } = selRC()
   if (!R.length) return
-  const tk = await tableKeys()
+  const tk = await tableKeys(toDeleteSql)
   if (typeof tk === 'string') return notify(tk)
   const sql = toDelete(props.rs.columns, props.rs.types, sparse(R), R, tk.tableRef, tk.keys)
   if (!sql) return notify(`El resultado no incluye las columnas de la llave (${tk.keys.join(', ')}).`)
@@ -864,7 +870,7 @@ function fit(i: number) {
     <span v-else-if="why" class="ro" :title="why">🔒 Solo lectura</span>
     <button v-if="keyTable && !changes" class="sm" :title="plan ? 'Cambiar las columnas que identifican una fila al editar' : why" @click="keyDlg = true">🔑 {{ plan ? `Llave: ${keyTable.picked.join(', ')}${plan.keyKind === 'identity' ? ' (IDENTITY)' : ''}` : 'Elegir llave…' }}</button>
   </div>
-  <KeyPicker v-if="keyDlg && keyTable" :table="keyTable.label" :columns="keyTable.all" :selected="keyTable.picked" :has-saved="keyTable.saved" @apply="applyKeys" @reset="applyKeys([])" @close="keyDlg = false" />
+  <KeyPicker v-if="keyDlg && keyTable" :table="keyTable.label" :columns="keyTable.all" :selected="keyTable.picked" :has-saved="keyTable.saved" @apply="applyKeys" @reset="applyKeys([])" @close="keyDlg = false; afterKey = null" />
   <EditReview v-if="review" :script="review.script" :updates="review.updates" :deletes="review.deletes" :inserts="review.inserts" :error="review.error" :busy="review.busy" :where="plan?.label ?? ''" @apply="applyReview" @cancel="review = null" />
   <ValueViewer v-if="viewer" :title="viewer.title" :value="viewer.value" :kind="viewer.kind" @close="viewer = null" @notify="notify" />
   </div>

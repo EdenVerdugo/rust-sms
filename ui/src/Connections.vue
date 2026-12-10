@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { connectProfile, deleteProfile, listProfiles, saveProfile, testConnection, type Profile } from './api'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { addGroup, connectProfile, deleteProfile, groupNames, listProfiles, renameGroup, saveProfile, testConnection, type Profile } from './api'
+import PromptDialog from './PromptDialog.vue'
+import MultiTargets from './MultiTargets.vue'
+import type { Target } from './multi'
 import { connectionHint } from './connhint'
 
 import { update, updating, updText } from './updates'
-const emit = defineEmits<{ connected: [p: Profile]; update: [] }>()
+const emit = defineEmits<{ connected: [p: Profile, targets?: Target[]]; update: [] }>()
 
 const profiles = ref<Profile[]>([])
+const groups = ref<string[]>([])
 const last = ref<string | null>(null)
 const sel = ref<string | null>(null) // id seleccionado; null = perfil nuevo
 const form = ref<Profile>(blank())
@@ -33,10 +37,17 @@ function pick(p: Profile | null) {
   form.value = p ? { ...p } : blank()
 }
 
-async function refresh(select?: string | null) {
+// recarga las listas sin tocar el formulario
+async function reload() {
   const st = await listProfiles()
   profiles.value = st.profiles
+  groups.value = groupNames(st)
   last.value = st.last
+  return st
+}
+
+async function refresh(select?: string | null) {
+  const st = await reload()
   pick(st.profiles.find(p => p.id === (select ?? st.last)) ?? st.profiles[0] ?? null)
 }
 
@@ -58,13 +69,71 @@ async function test() {
   }
 }
 
+// perfiles agrupados: sin grupo primero, luego grupos por nombre
+const grouped = computed(() => {
+  const by = (g: string) => profiles.value.filter(p => (p.group?.trim() || '') === g)
+  return [['', by('')] as const, ...groups.value.map(g => [g, by(g)] as const)].filter(([g, l]) => g ? true : l.length) // los grupos vacíos también se ven
+})
+
+// abrir un grupo: se eligen servidores y bases, se conecta con el primero y la app abre una pestaña con todos los destinos
+const multiGroup = ref<string | null>(null)
+async function openGroup(targets: Target[]) {
+  multiGroup.value = null
+  const p = profiles.value.find(x => x.id === targets[0]?.profileId)
+  if (!p) return
+  busy.value = true; err.value = ''; ok.value = ''
+  try {
+    await connectProfile(p.id, null) // la contraseña pedida al elegir bases queda en la sesión
+    emit('connected', p, targets)
+  } catch (e) {
+    err.value = hint(String(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+// carpetas de grupos: plegar, crear, renombrar, eliminar (las conexiones del grupo eliminado quedan sin grupo)
+const folded = ref(new Set<string>())
+const toggleFold = (g: string) => { folded.value.has(g) ? folded.value.delete(g) : folded.value.add(g) }
+const gPrompt = ref<{ from: string | null } | null>(null) // from null = grupo nuevo
+async function submitGroup(name: string) {
+  const from = gPrompt.value!.from
+  gPrompt.value = null
+  if (!name) return
+  try {
+    if (from === null) await addGroup(name)
+    else if (name !== from) { await renameGroup(from, name); if (form.value.group === from) form.value.group = name }
+    await reload()
+  } catch (e) { err.value = String(e) }
+}
+async function dropGroup(g: string) {
+  try { await renameGroup(g, null); if (form.value.group === g) form.value.group = null; await reload() } catch (e) { err.value = String(e) }
+}
+
+// guarda los cambios sin conectar
+async function save() {
+  const f = form.value
+  if (!f.host.trim() || !f.user.trim()) { err.value = 'Servidor y usuario son obligatorios'; return }
+  busy.value = true; err.value = ''; ok.value = ''
+  try {
+    const p: Profile = { ...f, name: f.name.trim() || `${f.user}@${f.host}`, database: f.database?.trim() || null, group: f.group?.trim() || null }
+    await saveProfile(p, password.value || null)
+    await refresh(p.id)
+    ok.value = 'Guardado'
+  } catch (e) {
+    err.value = String(e)
+  } finally {
+    busy.value = false
+  }
+}
+
 // guarda el perfil (si lo escrito cambió) y conecta; sin contraseña guardada ni escrita la pide
 async function connect() {
   const f = form.value
   if (!f.host.trim() || !f.user.trim()) { err.value = 'Servidor y usuario son obligatorios'; return }
   busy.value = true; err.value = ''; ok.value = ''
   try {
-    const p: Profile = { ...f, name: f.name.trim() || `${f.user}@${f.host}`, database: f.database?.trim() || null }
+    const p: Profile = { ...f, name: f.name.trim() || `${f.user}@${f.host}`, database: f.database?.trim() || null, group: f.group?.trim() || null }
     // una contraseña ya guardada no se toca si el campo va vacío
     await saveProfile(p, password.value || null)
     try {
@@ -100,7 +169,26 @@ async function open(p: Profile) {
   else pwInput.value?.focus()
 }
 
-onMounted(() => refresh())
+// tamaño de la tarjeta: se guarda solo si el usuario la redimensionó (pointerdown/up con tamaño distinto)
+const KEY = 'conn-card-size'
+const card = ref<HTMLElement>()
+let w0 = 0, h0 = 0
+const down = () => { w0 = card.value!.offsetWidth; h0 = card.value!.offsetHeight }
+const up = () => {
+  const el = card.value
+  if (!el || !w0) return
+  if (el.offsetWidth === w0 && el.offsetHeight === h0) return
+  try { localStorage.setItem(KEY, JSON.stringify({ w: el.offsetWidth, h: el.offsetHeight })) } catch { /* sin almacenamiento */ }
+}
+onMounted(() => {
+  try {
+    const s = JSON.parse(localStorage.getItem(KEY) ?? 'null')
+    if (s?.w > 0 && s?.h > 0) { card.value!.style.width = s.w + 'px'; card.value!.style.height = s.h + 'px' }
+  } catch { /* guardado dañado: tamaño por defecto */ }
+  window.addEventListener('pointerup', up) // el soltar del tirador puede caer fuera de la tarjeta
+  void refresh()
+})
+onUnmounted(() => window.removeEventListener('pointerup', up))
 </script>
 
 <template>
@@ -109,29 +197,49 @@ onMounted(() => refresh())
       <span>Hay una versión nueva de rust-sms: <b>{{ update.version }}</b></span>
       <button class="primary" :disabled="updating" @click="emit('update')">{{ updating ? updText : '⬆ Actualizar' }}</button>
     </div>
-    <div class="card">
+    <div ref="card" class="card" @pointerdown="down">
       <aside>
         <div class="brand"><span class="logo">SQL</span><div><b>rust-sms</b><small>Conexiones</small></div></div>
         <div class="list">
-          <div
-            v-for="p in profiles"
-            :key="p.id"
-            :class="['item', { on: p.id === sel }]"
-            @click="pick(p)"
-            @dblclick="open(p)"
-          >
-            <div class="name">{{ p.name }} <span v-if="p.id === last" class="badge">último</span></div>
-            <small>{{ p.user }}@{{ p.host }},{{ p.port }}</small>
-            <span v-if="p.save_password" class="key" title="Contraseña guardada">🔑</span>
-          </div>
+          <template v-for="[g, list] in grouped" :key="g">
+            <div v-if="g" class="grp" @click="toggleFold(g)">
+              <span class="arrow">{{ folded.has(g) ? '▸' : '▾' }}</span> {{ g }} <small>{{ list.length }}</small>
+              <span class="sp" />
+              <button type="button" class="ghost" title="Abrir el grupo: elegir servidores y bases en una pestaña nueva" @click.stop="multiGroup = g">⛁</button>
+              <button type="button" class="ghost" title="Renombrar grupo" @click.stop="gPrompt = { from: g }">✎</button>
+              <button type="button" class="ghost" title="Eliminar grupo (las conexiones quedan sin grupo)" @click.stop="dropGroup(g)">✕</button>
+            </div>
+            <div
+              v-for="p in folded.has(g) ? [] : list"
+              :key="p.id"
+              :class="['item', { on: p.id === sel }]"
+              @click="pick(p)"
+              @dblclick="open(p)"
+            >
+              <div class="name">{{ p.name }} <span v-if="p.id === last" class="badge">último</span></div>
+              <small>{{ p.user }}@{{ p.host }},{{ p.port }}</small>
+              <span v-if="p.save_password" class="key" title="Contraseña guardada">🔑</span>
+            </div>
+          </template>
           <div v-if="!profiles.length" class="empty">Aún no hay conexiones guardadas</div>
         </div>
-        <button class="new" @click="pick(null)">+ Nueva conexión</button>
+        <div class="newrow">
+          <button class="new" @click="pick(null)">+ Nueva conexión</button>
+          <button class="new" title="Crear un grupo para ordenar las conexiones" @click="gPrompt = { from: null }">+ Grupo</button>
+        </div>
       </aside>
 
       <form @submit.prevent="connect">
         <h2>{{ isNew ? 'Nueva conexión' : 'Editar conexión' }}</h2>
-        <label>Nombre <input v-model="form.name" placeholder="Ej. Local Docker" /></label>
+        <div class="row">
+          <label class="grow">Nombre <input v-model="form.name" placeholder="Ej. Local Docker" /></label>
+          <label class="grow">Grupo
+            <select :value="form.group ?? ''" @change="form.group = ($event.target as HTMLSelectElement).value || null">
+              <option value="">(sin grupo)</option>
+              <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
+            </select>
+          </label>
+        </div>
         <div class="row">
           <label class="grow">Servidor <input v-model="form.host" placeholder="servidor  ·  servidor\instancia" title="Para una instancia con nombre escribe servidor\instancia (por ejemplo localhost\SQLEXPRESS): el puerto lo resuelve el servicio SQL Browser" /></label>
           <label class="port">Puerto <input v-model.number="form.port" type="number" :disabled="named" :placeholder="named ? 'auto' : ''" :title="named ? 'Con una instancia con nombre el puerto lo da SQL Browser' : ''" /></label>
@@ -179,22 +287,32 @@ onMounted(() => refresh())
           <button type="button" class="danger ghost" :disabled="busy || isNew" @click="remove">Eliminar</button>
           <span class="sp" />
           <button type="button" :disabled="busy || testing" title="Comprueba servidor, puerto y credenciales sin guardar ni conectar" @click="test">{{ testing ? 'Probando…' : 'Probar' }}</button>
+          <button type="button" :disabled="busy" title="Guarda los cambios sin conectar" @click="save">Guardar</button>
           <button class="primary" :disabled="busy">{{ busy ? 'Conectando…' : 'Conectar' }}</button>
         </div>
       </form>
     </div>
+    <MultiTargets v-if="multiGroup" :targets="[]" :multi="false" fresh :group="multiGroup" @newtab="openGroup" @close="multiGroup = null" />
+    <PromptDialog v-if="gPrompt" :title="gPrompt.from === null ? 'Nuevo grupo' : `Renombrar «${gPrompt.from}»`" label="Nombre del grupo" :value="gPrompt.from ?? ''" ok="Guardar" @submit="submitGroup" @cancel="gPrompt = null" />
   </div>
 </template>
 
 <style scoped>
 .upd { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 1; display: flex; align-items: center; gap: 14px; padding: 8px 8px 8px 16px; border: 1px solid var(--accent); border-radius: 10px; background: var(--accent-bg); box-shadow: 0 6px 24px var(--overlay); }
 .screen { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: radial-gradient(circle at 30% 20%, var(--panel2), var(--bg) 60%); }
-.card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px var(--overlay); overflow: hidden; }
+.card { display: flex; width: min(860px, 94vw); height: min(520px, 90vh); resize: both; min-width: 640px; min-height: 420px; max-width: 98vw; max-height: 98vh; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 12px 40px var(--overlay); overflow: hidden; }
 aside { width: 280px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); }
 .brand { display: flex; gap: 10px; align-items: center; padding: 16px; }
 .brand small { display: block; color: var(--muted); }
 .logo { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 11px; }
 .list { flex: 1; overflow: auto; padding: 0 8px; }
+.grp { display: flex; align-items: center; gap: 4px; margin-top: 6px; padding: 4px 6px; border-radius: 6px; background: var(--panel2); color: var(--muted); font-size: 12px; font-weight: 700; cursor: pointer; }
+.grp small { font-weight: 400; }
+.grp button { padding: 0 5px; font-size: 12px; opacity: 0; }
+.grp:hover button { opacity: 1; }
+.arrow { display: inline-block; width: 12px; }
+.newrow { display: flex; }
+.newrow .new { flex: 1; }
 .item { position: relative; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
 .item:hover { background: var(--hover); }
 .item.on { background: var(--accent-bg); }

@@ -199,6 +199,13 @@ console.log('cte ok')
   assert.deepEqual(miss('REVOKE SELECT ON dbo.Ventas FROM bob\nSELECT * FROM dbo.Fantasma'), ['dbo.Fantasma'])
   assert.deepEqual(miss('SELECT * FROM dbo.Fantasma\nFETCH NEXT FROM cur INTO @a'), ['dbo.Fantasma'])
 
+  // vistas del sistema: el catálogo solo trae objetos de usuario, pero sys.*, INFORMATION_SCHEMA.* y sysobjects existen siempre
+  assert.deepEqual(miss('SELECT name FROM sys.tables t JOIN SYS.schemas s ON s.schema_id = t.schema_id'), [])
+  assert.deepEqual(miss('SELECT * FROM [sys].[objects] o, Information_Schema.COLUMNS c'), [])
+  assert.deepEqual(miss('SELECT * FROM sysobjects o JOIN syscolumns c ON c.id = o.id'), [])
+  assert.deepEqual(miss('SELECT * FROM sys.tables; SELECT * FROM dbo.Fantasma'), ['dbo.Fantasma'])
+  assert.deepEqual(miss('SELECT * FROM sysnoexiste'), ['sysnoexiste']) // lo demás se sigue avisando
+
   // el tooltip del cursor: sus columnas, con nombre de alias y tipo cuando es una columna directa
   const h = at(decl + fetch, 'curCheques', decl.length)
   assert.equal(h?.kind, 'table')

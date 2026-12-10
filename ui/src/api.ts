@@ -16,8 +16,16 @@ export interface Profile {
   read_only?: boolean
   /** asistente (Claude): qué puede salir de la conexión — off: nada, schema: solo estructura (por defecto), data: estructura y filas de muestra */
   assistant?: 'off' | 'schema' | 'data'
+  /** grupo de servidores (texto libre); vacío = sin grupo */
+  group?: string | null
 }
-export interface Store { last: string | null; profiles: Profile[] }
+export interface Store { last: string | null; profiles: Profile[]; groups?: string[] }
+
+/** Nombres de grupo: los creados más los que usan las conexiones, ordenados. */
+export const groupNames = (st: Store) => [...new Set([...(st.groups ?? []), ...st.profiles.map(p => p.group?.trim() ?? '')].filter(Boolean))].sort((a, b) => a.localeCompare(b))
+export const addGroup = (name: string) => invoke<void>('add_group', { name })
+/** `to` null elimina el grupo (sus conexiones quedan sin grupo). */
+export const renameGroup = (from: string, to: string | null) => invoke<void>('rename_group', { from, to })
 
 export const listProfiles = () => invoke<Store>('list_profiles')
 export const saveProfile = (profile: Profile, password: string | null) => invoke<void>('save_profile', { profile, password })

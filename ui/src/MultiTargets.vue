@@ -5,8 +5,9 @@ import { closeTab, execute, listProfiles, unlockProfile, type Profile } from './
 import { connectionHint } from './connhint'
 import { targetKey, uniqueTargets, type Target } from './multi'
 
-const props = defineProps<{ targets: Target[]; multi: boolean }>()
-const emit = defineEmits<{ apply: [targets: Target[]]; clear: []; close: [] }>()
+// fresh: desde la pantalla de conexiones (aún sin pestaña): solo se puede abrir una pestaña nueva; group limita la lista a ese grupo
+const props = defineProps<{ targets: Target[]; multi: boolean; fresh?: boolean; group?: string }>()
+const emit = defineEmits<{ apply: [targets: Target[]]; newtab: [targets: Target[]]; clear: []; close: [] }>()
 
 const profiles = ref<Profile[]>([])
 const open = ref(new Set<string>())
@@ -65,13 +66,27 @@ async function toggleAll(p: Profile) {
   for (const d of list) { const t = { profileId: p.id, db: d }, k = targetKey(t); if (all) sel.value.delete(k); else { sel.value.add(k); byKey.set(k, t) } }
 }
 
+// grupos de servidores: sin grupo primero; marcar el grupo marca todas las bases de todas sus conexiones
+const grouped = computed(() => {
+  const gs = [...new Set(profiles.value.map(p => p.group?.trim()).filter(Boolean) as string[])].sort((a, b) => a.localeCompare(b))
+  return ['', ...gs].map(g => [g, profiles.value.filter(p => (p.group?.trim() || '') === g)] as const).filter(([, l]) => l.length)
+})
+const groupAll = (list: Profile[]) => list.every(allSelected)
+const groupSome = (list: Profile[]) => !groupAll(list) && list.some(someSelected)
+async function toggleGroup(list: Profile[]) {
+  const all = groupAll(list)
+  // en paralelo; sin contraseña guardada la conexión queda pendiente de desbloquear
+  await Promise.all(list.map(async p => { if (allSelected(p) === all) await toggleAll(p) }))
+}
+
 const count = computed(() => sel.value.size)
-const apply = () => emit('apply', uniqueTargets([...sel.value].map(k => byKey.get(k)!).filter(Boolean)))
+const picked = () => uniqueTargets([...sel.value].map(k => byKey.get(k)!).filter(Boolean))
+const apply = () => emit('apply', picked())
 
 const esc = (e: KeyboardEvent) => e.key === 'Escape' && emit('close')
 onMounted(async () => {
   window.addEventListener('keydown', esc)
-  profiles.value = (await listProfiles()).profiles
+  profiles.value = (await listProfiles()).profiles.filter(p => !props.group || p.group?.trim() === props.group)
   // los perfiles que ya tienen destinos elegidos se abren solos para verlos
   for (const p of profiles.value) if (someSelected(p)) { open.value.add(p.id); void loadDbs(p) }
 })
@@ -85,7 +100,12 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); void closeTab('_
       <p class="sub">Marca las bases donde se ejecutará la misma consulta, de una o de varias conexiones guardadas. Cada destino corre por separado y tiene su propio resultado.</p>
       <div class="list">
         <div v-if="!profiles.length" class="empty">No hay conexiones guardadas. Crea una en la pantalla de conexiones.</div>
-        <div v-for="p in profiles" :key="p.id" class="prof">
+        <template v-for="[g, plist] in grouped" :key="g">
+        <div v-if="g" class="row grp">
+          <input type="checkbox" :checked="groupAll(plist)" :indeterminate.prop="groupSome(plist)" title="Todas las bases de todas las conexiones del grupo" @change="toggleGroup(plist)" />
+          <b>{{ g }}</b> <small class="muted">{{ plist.length }} conexiones</small>
+        </div>
+        <div v-for="p in plist" :key="p.id" :class="['prof', { ing: g }]">
           <div class="row">
             <input type="checkbox" :checked="allSelected(p)" :indeterminate.prop="!allSelected(p) && someSelected(p)" title="Todas las bases de esta conexión" @change="toggleAll(p)" />
             <button class="name" @click="toggleOpen(p)"><span class="arrow">{{ open.has(p.id) ? '▾' : '▸' }}</span> {{ p.name }} <small>{{ p.host }}{{ p.host.includes(String.fromCharCode(92)) ? '' : ',' + p.port }}</small></button>
@@ -101,12 +121,14 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); void closeTab('_
             <div v-if="dbs[p.id] && !dbs[p.id]!.length" class="muted">Sin bases disponibles.</div>
           </div>
         </div>
+        </template>
       </div>
       <footer>
-        <button v-if="multi" class="danger ghost" title="La pestaña vuelve a ejecutar solo en su conexión" @click="emit('clear')">Dejar de usar varios</button>
+        <button v-if="multi && !fresh" class="danger ghost" title="La pestaña vuelve a ejecutar solo en su conexión" @click="emit('clear')">Dejar de usar varios</button>
         <span class="sp" />
         <button @click="emit('close')">Cancelar</button>
-        <button class="primary" :disabled="!count" @click="apply">Aplicar{{ count ? ` (${count})` : '' }}</button>
+        <button :class="{ primary: fresh }" :disabled="!count" title="Abre una pestaña nueva ejecutando en los destinos marcados; la actual no cambia" @click="emit('newtab', picked())">En pestaña nueva</button>
+        <button v-if="!fresh" class="primary" :disabled="!count" @click="apply">Aplicar{{ count ? ` (${count})` : '' }}</button>
       </footer>
     </div>
   </div>
@@ -120,6 +142,8 @@ h2 { margin: 0; font-size: 16px; }
 .sub { margin: 6px 16px 10px; color: var(--muted); line-height: 1.45; }
 .list { flex: 1; min-height: 120px; overflow: auto; padding: 0 12px; }
 .row { display: flex; align-items: center; gap: 8px; padding: 4px 4px; }
+.grp { margin-top: 6px; background: var(--panel2); border-radius: 5px; }
+.ing { margin-left: 16px; }
 .name { flex: 1; text-align: left; background: none; border: 0; font-weight: 600; }
 .name small { margin-left: 6px; color: var(--muted); font-weight: 400; }
 .arrow { display: inline-block; width: 12px; color: var(--muted); }

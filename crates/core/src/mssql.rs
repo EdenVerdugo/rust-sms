@@ -60,10 +60,10 @@ impl Driver for Mssql {
         // GO no es T-SQL sino separador de lotes de las herramientas cliente: el servidor da el error 102
         let batches = split_go(sql);
         if batches.len() <= 1 {
-            return self.query_batch(sql, max_rows, &mut on).await;
+            return self.query_batch(sql, 0, max_rows, &mut on).await;
         }
-        for b in &batches {
-            if self.query_batch(b, max_rows, &mut on).await? == Outcome::Truncated {
+        for (b, off) in &batches {
+            if self.query_batch(b, *off, max_rows, &mut on).await? == Outcome::Truncated {
                 return Ok(Outcome::Truncated);
             }
         }
@@ -72,10 +72,12 @@ impl Driver for Mssql {
 }
 
 /// Parte el script en lotes en cada línea que sea solo `GO [n]` (fuera de cadenas, comentarios de bloque e identificadores). `GO n` repite n veces.
-fn split_go(sql: &str) -> Vec<String> {
-    let (mut out, mut cur) = (Vec::new(), String::new());
+/// Cada lote lleva cuántas líneas hay antes de él: el servidor numera las líneas desde 1 dentro del lote.
+fn split_go(sql: &str) -> Vec<(String, u32)> {
+    let (mut out, mut cur, mut seen, mut start) = (Vec::new(), String::new(), 0u32, 0u32);
     let (mut block, mut quote, mut bracket) = (0usize, false, false);
     for line in sql.split_inclusive('\n') {
+        seen += 1;
         if block == 0 && !quote && !bracket {
             let mut w = line.trim().split_whitespace();
             if w.next().is_some_and(|g| g.eq_ignore_ascii_case("go")) {
@@ -89,10 +91,11 @@ fn split_go(sql: &str) -> Vec<String> {
                 if let Some(n) = n {
                     if !cur.trim().is_empty() {
                         for _ in 0..n.max(1) {
-                            out.push(cur.clone());
+                            out.push((cur.clone(), start));
                         }
                     }
                     cur.clear();
+                    start = seen;
                     continue;
                 }
             }
@@ -121,20 +124,20 @@ fn split_go(sql: &str) -> Vec<String> {
         cur.push_str(line);
     }
     if !cur.trim().is_empty() {
-        out.push(cur);
+        out.push((cur, start));
     }
     out
 }
 
 impl Mssql {
-    async fn query_batch(&mut self, sql: &str, max_rows: usize, mut on: &mut (impl FnMut(Event) + Send)) -> Result<Outcome> {
+    async fn query_batch(&mut self, sql: &str, line_off: u32, max_rows: usize, mut on: &mut (impl FnMut(Event) + Send)) -> Result<Outcome> {
         let mut stream = self.0.simple_query(sql).await.map_err(conv)?;
         let (mut set, mut buf, mut last, mut total) = (0, Vec::new(), Instant::now(), 0usize);
         let result = loop {
             let item = match stream.try_next().await {
                 Ok(Some(i)) => i,
                 Ok(None) => break Ok(Outcome::Complete),
-                Err(e) => break Err(conv(e)),
+                Err(e) => break Err(match conv(e) { Error::Server { number, class, line, message } => Error::Server { number, class, line: line + line_off, message }, o => o }),
             };
             match item {
                 QueryItem::Metadata(m) => {
@@ -159,7 +162,7 @@ impl Mssql {
                 }
                 QueryItem::Info { message: text, number, class, line, .. } => {
                     flush(&mut on, set, &mut buf);
-                    on(Event::Message { text, number, class, line });
+                    on(Event::Message { text, number, class, line: line + line_off });
                 }
                 QueryItem::Done(count) => {
                     flush(&mut on, set, &mut buf);
@@ -276,10 +279,10 @@ GO
 go 2
 SELECT 3");
         assert_eq!(r.len(), 4);
-        assert!(r[1].contains("GO
+        assert!(r[1].0.contains("GO
 '"));
         assert_eq!(r[1], r[2]);
-        assert_eq!(r[3], "SELECT 3");
+        assert_eq!(r[3], ("SELECT 3".to_string(), 9)); // 9 líneas antes: el error "línea 1" de ese lote es la 10 del script
     }
 
     use super::split_instance;

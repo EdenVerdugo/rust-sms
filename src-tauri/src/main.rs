@@ -57,6 +57,9 @@ struct Profile {
     /// asistente (Claude): qué puede salir de esta conexión: "off" nada, "schema" solo estructura (por defecto), "data" estructura y filas de muestra
     #[serde(default = "assistant_schema")]
     assistant: String,
+    /// grupo de servidores (texto libre) para ordenar la lista y elegir varios a la vez en multiservidor
+    #[serde(default)]
+    group: Option<String>,
 }
 
 fn assistant_schema() -> String {
@@ -67,6 +70,9 @@ fn assistant_schema() -> String {
 struct Store {
     last: Option<String>,
     profiles: Vec<Profile>,
+    /// grupos creados (incluye vacíos); la UI los une con los que usan las conexiones
+    #[serde(default)]
+    groups: Vec<String>,
 }
 
 fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -114,6 +120,32 @@ fn save_profile(app: AppHandle, profile: Profile, password: Option<String>) -> R
 }
 
 #[tauri::command]
+fn add_group(app: AppHandle, name: String) -> Result<(), String> {
+    let mut st = load(&app)?;
+    if !name.trim().is_empty() && !st.groups.contains(&name) {
+        st.groups.push(name);
+    }
+    save(&app, &st)
+}
+
+/// Renombra un grupo (y las conexiones que lo usan); con `to` vacío lo elimina y sus conexiones quedan sin grupo.
+#[tauri::command]
+fn rename_group(app: AppHandle, from: String, to: Option<String>) -> Result<(), String> {
+    let mut st = load(&app)?;
+    let to = to.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    st.groups.retain(|g| *g != from);
+    if let Some(t) = &to {
+        if !st.groups.contains(t) {
+            st.groups.push(t.clone());
+        }
+    }
+    for p in st.profiles.iter_mut().filter(|p| p.group.as_deref() == Some(&from)) {
+        p.group = to.clone();
+    }
+    save(&app, &st)
+}
+
+#[tauri::command]
 fn delete_profile(app: AppHandle, id: String) -> Result<(), String> {
     let mut st = load(&app)?;
     st.profiles.retain(|p| p.id != id);
@@ -132,7 +164,8 @@ async fn connect_profile(app: AppHandle, id: String, password: Option<String>, s
     let password = match password.filter(|p| !p.is_empty()) {
         Some(p) => p,
         None if p.save_password => secret(&id)?.get_password().map_err(|_| "PASSWORD_REQUIRED".to_string())?,
-        None => return Err("PASSWORD_REQUIRED".into()),
+        // sin contraseña guardada: la que se escribió antes en esta sesión (p. ej. al elegir destinos de un grupo)
+        None => state.pw.lock().unwrap().get(&id).cloned().ok_or("PASSWORD_REQUIRED")?,
     };
     let cfg = ConnConfig { host: p.host, port: p.port, user: p.user, password, database: p.database, trust_cert: p.trust_cert, encrypt: p.encrypt };
     Mssql::connect(&cfg).await.map_err(s)?; // prueba de conexión
@@ -696,7 +729,7 @@ fn main() {
         .manage(App::default())
         .manage(assistant::Assistant::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
             assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
             assistant_history_load, assistant_history_save
