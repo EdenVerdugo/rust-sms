@@ -115,7 +115,10 @@ const list = (cols: string[]) => cols.map(q).join(', ')
 const keyList = (keys: IndexDdl['keys']) => keys.map(k => `${q(k.name)} ${k.desc ? 'DESC' : 'ASC'}`).join(', ')
 
 /** CREATE TABLE con columnas, IDENTITY, valores por defecto, llave primaria y restricciones únicas; después los índices, claves foráneas y CHECK. */
-export function scriptCreateTable(m: TableDdl): string {
+export const scriptCreateTable = (m: TableDdl): string => [scriptCreateTableOnly(m), ...scriptTableExtras(m)].join('\n\n')
+
+/** Solo el CREATE TABLE (columnas, PK y UNIQUE): lo demás va en `scriptTableExtras`, para poder cargar los datos antes. */
+export function scriptCreateTableOnly(m: TableDdl): string {
   const tbl = fullName(m.schema, m.name)
   const lines = m.columns.map(c => {
     if (c.computed) return `    ${q(c.name)} AS ${c.computed}`
@@ -129,8 +132,14 @@ export function scriptCreateTable(m: TableDdl): string {
   for (const i of m.indexes.filter(x => x.primaryKey || x.uniqueConstraint)) {
     lines.push(`    CONSTRAINT ${q(i.name)} ${i.primaryKey ? 'PRIMARY KEY' : 'UNIQUE'} ${i.clustered ? 'CLUSTERED' : 'NONCLUSTERED'} (${keyList(i.keys)})`)
   }
-  const out = [`CREATE TABLE ${tbl} (\n${lines.join(',\n')}\n);`]
+  return `CREATE TABLE ${tbl} (\n${lines.join(',\n')}\n);`
+}
 
+/** Índices, claves foráneas y CHECK de la tabla, una sentencia cada uno. `nocheck`: FK y CHECK sin validar lo existente (datos copiados a medias). */
+export function scriptTableExtras(m: TableDdl, nocheck = false): string[] {
+  const tbl = fullName(m.schema, m.name)
+  const nc = nocheck ? 'WITH NOCHECK ' : ''
+  const out: string[] = []
   for (const i of m.indexes.filter(x => !x.primaryKey && !x.uniqueConstraint)) {
     out.push(
       `CREATE ${i.unique ? 'UNIQUE ' : ''}${i.clustered ? 'CLUSTERED' : 'NONCLUSTERED'} INDEX ${q(i.name)} ON ${tbl} (${keyList(i.keys)})` +
@@ -138,10 +147,10 @@ export function scriptCreateTable(m: TableDdl): string {
     )
   }
   for (const f of m.fks) {
-    out.push(`ALTER TABLE ${tbl} ADD CONSTRAINT ${q(f.name)} FOREIGN KEY (${list(f.cols)}) REFERENCES ${fullName(f.refSchema, f.refTable)} (${list(f.refCols)})${f.onDelete}${f.onUpdate};`)
+    out.push(`ALTER TABLE ${tbl} ${nc}ADD CONSTRAINT ${q(f.name)} FOREIGN KEY (${list(f.cols)}) REFERENCES ${fullName(f.refSchema, f.refTable)} (${list(f.refCols)})${f.onDelete}${f.onUpdate};`)
   }
-  for (const c of m.checks) out.push(`ALTER TABLE ${tbl} ADD CONSTRAINT ${q(c.name)} CHECK ${c.definition};`)
-  return out.join('\n\n')
+  for (const c of m.checks) out.push(`ALTER TABLE ${tbl} ${nc}ADD CONSTRAINT ${q(c.name)} CHECK ${c.definition};`)
+  return out
 }
 
 /** Acción referencial de sys.foreign_keys (0 = NO ACTION, 1 = CASCADE, 2 = SET NULL, 3 = SET DEFAULT) como cláusula. */

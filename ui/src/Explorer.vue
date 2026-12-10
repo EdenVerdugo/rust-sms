@@ -18,7 +18,7 @@ interface N { label: string; kind: Kind; db: string; sub?: Kind; schema?: string
 const props = defineProps<{ connected: boolean; connKey: string; profile?: string; prod?: boolean; server?: string }>()
 const pf = props.profile || undefined
 const emit = defineEmits<{
-  open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; compareData: [db: string, table: string]
+  open: [sql: string, db: string]; dbs: [names: string[]]; collapse: []; compare: [db: string]; copyDb: [db: string]; compareData: [db: string, table: string]
   exportTable: [sql: string, db: string, name: string]
   dragmove: [x: number, y: number] // mientras se arrastra un nombre: el editor mueve el cursor para mostrar dónde caerá
   dragdrop: [text: string, x: number, y: number]
@@ -271,7 +271,7 @@ const scriptTo = (n: N, build: () => string | Promise<string>) => async () => {
 const SEP: MenuItem = { sep: true }
 
 function menuFor(n: N): MenuItem[] {
-  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Renombrar…', action: () => (renamingDb.value = n) }, { label: 'Respaldar…', action: () => (backup.value = { mode: 'backup', db: n.db }) }, { label: 'Restaurar desde .bak…', action: () => (backup.value = { mode: 'restore', db: n.db }) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
+  if (n.kind === 'db') return [{ label: 'Nueva consulta', action: () => emit('open', '', n.db) }, { label: 'Buscar en objetos…', action: () => (searching.value = { db: n.db }) }, { label: 'Renombrar…', action: () => (renamingDb.value = n) }, { label: 'Respaldar…', action: () => (backup.value = { mode: 'backup', db: n.db }) }, { label: 'Restaurar desde .bak…', action: () => (backup.value = { mode: 'restore', db: n.db }) }, { label: 'Copiar a otra conexión…', action: () => emit('copyDb', n.db) }, { label: 'Comparar esquema con…', action: () => emit('compare', n.db) }, { label: 'Actualizar', action: load }]
   if (n.kind === 'meta' && n.trigger) return [{ label: 'Ver definición', action: () => void activate(n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' && n.table) return [{ label: 'Renombrar…', action: () => (renamingCol.value = n) }, { label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]
   if (n.kind === 'col' || n.kind === 'meta') return [{ label: 'Copiar nombre', action: () => void navigator.clipboard.writeText(n.name!) }]

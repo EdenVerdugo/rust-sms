@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas de la edición de datos en la grilla. Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { buildScript, isEditableType, parseInput, sameValue } from './gridedit.ts'
+import { buildScript, isEditableType, literal, parseInput, sameValue } from './gridedit.ts'
 
 const ok = (t: string, c: string) => { const r = parseInput(t, c); assert.ok(r.ok, `${c} «${t}» debía ser válido`); return (r as { value: unknown }).value }
 const no = (t: string, c: string) => assert.ok(!parseInput(t, c).ok, `${c} «${t}» debía fallar`)
@@ -26,6 +26,8 @@ assert.equal(ok('2026-12-01', 'datetime'), '2026-12-01')
 assert.equal(ok('10:20', 'time'), '10:20')
 no('01/12/2026', 'date'); no('2026-12-01 25', 'datetime'); no('10', 'time')
 assert.ok(ok('2026-12-01 10:00:00 +02:00', 'datetimeoffset'))
+assert.equal(literal('2026-12-01 10:00:00.5 +02:00', 'datetimeoffset'), "'2026-12-01T10:00:00.5+02:00'") // con T, SQL Server no admite el espacio antes de la zona
+assert.equal(literal('2026-12-01 10:00:00.123', 'datetime'), "'2026-12-01T10:00:00.123'")
 assert.equal(ok('6F9619FF-8B86-D011-B42D-00C04FC964FF', 'guid'), '6F9619FF-8B86-D011-B42D-00C04FC964FF'); no('123', 'guid')
 // texto: lo escrito tal cual, vacío incluido (no es NULL)
 assert.equal(ok('', 'string'), ''); assert.equal(ok('  hola ', 'string'), '  hola ')

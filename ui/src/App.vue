@@ -13,6 +13,7 @@ import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
 import MultiTargets from './MultiTargets.vue'
 import { NO_NAME, nameColumns } from './colnames'
+import CopyDb from './CopyDb.vue'
 import SchemaCompare from './SchemaCompare.vue'
 import CompareResults from './CompareResults.vue'
 import DataCompare from './DataCompare.vue'
@@ -793,6 +794,7 @@ async function refreshProfileNames() {
 const targetLabel = (g: Target) => `${profileNames.value[g.profileId] ?? g.profileId} / ${g.db}`
 
 const schemaCmp = ref<{ source: Target | null } | null>(null) // comparar esquemas
+const copyDb = ref<Target | null>(null) // copiar una base a otra conexión
 const showCmpResults = ref(false) // comparar resultados entre destinos
 const dataCmp = ref<{ source: Target | null; table: string } | null>(null) // comparar datos de tablas
 // destinos de la pestaña que ya tienen resultado (sin error): lo que se puede comparar
@@ -1447,6 +1449,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     </header>
     <DataCompare v-if="dataCmp" :source="dataCmp.source" :table="dataCmp.table" @close="dataCmp = null; editor.focus()" @open="sql => { dataCmp = null; openTab(sql) }" />
     <CompareResults v-if="showCmpResults" :entries="cmpEntries" @close="showCmpResults = false; editor.focus()" />
+    <CopyDb v-if="copyDb" :source="copyDb" @close="copyDb = null; editor.focus()" />
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @newtab="l => { showTargets = false; openTab('', undefined, { multi: l, title: `Multi (${l.length})` }) }" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
@@ -1479,7 +1482,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           <Explorer
             v-show="!folded.has(sv.id) || servers.length < 2" :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id" :prod="!!sv.prod" :server="sv.name"
             @open="(sql, db) => openTab(sql, db, { server: asServer(sv.id) })" @export-table="(sql, db, name) => (exportJob = { sql, db, name, profile: asServer(sv.id) ?? undefined })"
-            @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })"
+            @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })" @copy-db="db => (copyDb = { profileId: sv.id, db })"
             @compare-data="(db, table) => (dataCmp = { source: { profileId: sv.id, db }, table })" @dragmove="onDragMove" @dragdrop="onDragDrop"
           />
         </div>
