@@ -12,6 +12,7 @@ import MenuBar from './MenuBar.vue'
 import PlanView from './PlanView.vue'
 import StatsView from './StatsView.vue'
 import MultiTargets from './MultiTargets.vue'
+import { NO_NAME, nameColumns } from './colnames'
 import SchemaCompare from './SchemaCompare.vue'
 import CompareResults from './CompareResults.vue'
 import DataCompare from './DataCompare.vue'
@@ -635,7 +636,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
       if (withPlan && e.columns.length === 1 && /showplan/i.test(e.columns[0])) { planSets.add(e.set); return }
       inSet = true
       slot.set(e.set, r.sets.length)
-      r.sets.push({ columns: e.columns, types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
+      r.sets.push({ columns: e.columns.map(c => c || NO_NAME), types: e.types, rows: markRaw(new ColumnarRows(e.types)), n: 0 })
     } else if (e.kind === 'rows') {
       if (planSets.has(e.set)) {
         // un procedimiento con ciclos devuelve el plan de cada ejecución de cada instrucción: se guardan solo las primeras
@@ -677,6 +678,7 @@ async function execInto(t: Tab, r: Res, key: string, sql: string, tgt: Target | 
     if (withPlan) await ex('SET STATISTICS XML ON')
     if (withStats) await ex('SET STATISTICS IO ON; SET STATISTICS TIME ON')
     await runQuery(key, await sqlToSend(sql), onEv, { maxRows: settings.maxRows, db, profile: profileId })
+    if (r.sets.some(s => s.columns.includes(NO_NAME))) nameColumns(sql, r.sets.map(s => s.columns)).forEach((cols, i) => { r.sets[i].columns = cols }) // variables sin alias (colnames.ts)
     if (!tgt && /\b(create|alter|drop)\b/i.test(sql)) invalidate(t.db, t.server ?? undefined) // el catálogo del autocompletado quedó viejo
     r.msg = `${r.sets.map(s => s.n).join(' + ') || 0} filas${affected ? ` · ${affected.toLocaleString()} afectadas` : ''} · ${Math.round(performance.now() - t0)} ms${r.plan ? ' · plan real en la pestaña Plan' : ''}${acc.empty ? '' : ' · estadísticas en su pestaña'}`
   } catch (e) {
