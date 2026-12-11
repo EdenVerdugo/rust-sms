@@ -585,6 +585,17 @@ async fn assistant_history_save(app: AppHandle, json: String) -> Result<(), Stri
     save_json(&app, "assistant_history.json", json)
 }
 
+/// Copia entre conexiones en curso o pendiente (JSON que arma la UI): permite retomarla tras un corte de red o al reabrir la app. Texto vacío = no hay.
+#[tauri::command]
+async fn copyjob_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "copyjob.json")
+}
+
+#[tauri::command]
+async fn copyjob_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "copyjob.json", json)
+}
+
 /// Snippets propios (JSON que arma la UI).
 #[tauri::command]
 async fn snippets_load(app: AppHandle) -> Result<Option<String>, String> {
@@ -732,7 +743,7 @@ fn main() {
             list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
             assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
-            assistant_history_load, assistant_history_save
+            assistant_history_load, assistant_history_save, copyjob_load, copyjob_save
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la app");

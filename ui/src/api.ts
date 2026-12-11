@@ -109,3 +109,6 @@ export const cancelExport = () => invoke<void>('cancel', { tab: '__export' })
 
 /** Avisa al backend que la ventana ya es usable (editor creado y sesión restaurada). Solo deja rastro con SMS_PERF_LOG, para medir el arranque. */
 export const appReady = () => invoke<void>('app_ready')
+/** Copia entre conexiones pendiente (JSON); vacío o null = ninguna. */
+export const copyJobLoad = () => invoke<string | null>('copyjob_load')
+export const copyJobSave = (json: string) => invoke<void>('copyjob_save', { json })

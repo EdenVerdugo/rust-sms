@@ -1,15 +1,20 @@
 <script setup lang="ts">
 // Copiar una base a otra conexión (p. ej. producción → desarrollo) leyendo por una y escribiendo por la otra: no hace falta acceso al disco de los servidores.
 // Crea las tablas, carga los datos por páginas (con máscara opcional en columnas de texto) y al final agrega índices, claves foráneas, CHECK y módulos.
+//
+// Resistente a cortes: cada página se carga en una transacción, así que el destino siempre tiene un prefijo ordenado de lo copiado y se retoma desde su llave máxima.
+// Ante un corte de red reintenta solo (hasta MAX_OUTAGE_MS); se puede pausar; y el trabajo se guarda en disco para retomarlo si se cierra la aplicación.
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { cancel, closeTab, execute, listProfiles, run as stream, type Profile } from './api'
-import { BATCH_CHARS, MAX_BATCH, MIN_BATCH, MAX_STMT_ROWS, PAGE, copyCols, columnHint, countSql, probeSql, whereError, dropTableSql, ensureSchema, fmtSize, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, parseBatch, rowChars, sortTables, tableExistsSql, type SortKey } from './copydb'
+import { cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
+import { BATCH_CHARS, MAX_BATCH, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
+import { IDLE_STREAM_MS, MAX_OUTAGE_MS, NetTimeout, RETRY_S, WATCHDOG_MS, fmtDuration, isNetworkError, newJobId, newSeed, tableComplete, type CopyJob, type TableState } from './copyjob'
 import DbPicker from './DbPicker.vue'
 import type { Target } from './multi'
 import { buildSnapshot, schemaSql, type Snapshot } from './schemacmp'
 import { alterFromCreate, fullName, scriptCreateTableOnly, scriptTableExtras, type TableDdl } from './scriptgen'
 
-const props = defineProps<{ source: Target }>()
+// resume: trabajo guardado en disco (la app se cerró o se cortó la red a mitad de una copia): el diálogo abre minimizado y ofrece retomarlo
+const props = defineProps<{ source: Target; resume?: CopyJob }>()
 const emit = defineEmits<{ close: [] }>()
 
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
@@ -17,28 +22,38 @@ const lit = (s: string) => s.replace(/'/g, "''")
 const S = '_copy::src', D = '_copy::dst', M = '_copy::mst'
 
 // where: filtro (condición WHERE) de las filas a copiar; wcount: filas que lo cumplen, tras «Probar y contar» (null = sin contar); open: editor del filtro abierto
-interface Row { key: string; ddl: TableDdl; count: number; mb: number; on: boolean; data: boolean; where: string; wcount: number | null; open: boolean; busy: boolean; werr: string }
+// st/copied/extras: avance de la copia (ver TableState); copied = filas ya cargadas; extras = índices, claves foráneas y CHECK ya creados
+interface Row { key: string; ddl: TableDdl; count: number; mb: number; on: boolean; data: boolean; where: string; wcount: number | null; open: boolean; busy: boolean; werr: string; st: TableState; copied: number; extras: boolean }
 interface Info { dataMb: number; logMb: number; collation: string; compat: string; recovery: string }
 const info = ref<Info | null>(null)
 const batch = ref(String(PAGE)) // filas por lote (lectura e INSERT); lo recomendado sirve para la mayoría de redes
 const batchN = computed(() => parseBatch(batch.value) ?? PAGE)
-const mini = ref(false) // segundo plano: el diálogo se reduce a una tarjeta y se puede seguir trabajando
+const mini = ref(!!props.resume) // segundo plano: el diálogo se reduce a una tarjeta y se puede seguir trabajando
 const profiles = ref<Profile[]>([])
-const dst = ref<Target | null>(null)
-const newDb = ref('')
-const replace = ref(false)
-const withModules = ref(true)
-const maskTerms = ref('tel, cel, movil, phone, mail, correo')
-const maxRows = ref('')
+const dst = ref<Target | null>(props.resume?.dst ?? null)
+const newDb = ref(props.resume?.newDb ?? '')
+const replace = ref(props.resume?.replace ?? false)
+const withModules = ref(props.resume?.withModules ?? true)
+const maskTerms = ref(props.resume?.maskTerms ?? 'tel, cel, movil, phone, mail, correo')
+const maxRows = ref(props.resume?.maxRows ?? '')
 const filter = ref('')
 const rows = ref<Row[]>([])
 const snap = ref<Snapshot | null>(null)
 const loading = ref(true)
 const loadErr = ref('')
 
-const phase = ref<'setup' | 'running' | 'done'>('setup')
+const phase = ref<'setup' | 'running' | 'done' | 'pending'>(props.resume ? 'pending' : 'setup')
 const status = ref('')
-const rowsDone = ref(0)
+const paused = ref(false)
+const netMsg = ref('') // «Sin conexión… reintentando en N s»: mientras hay un corte de red
+const needPw = ref<Profile | null>(null) // conexión guardada sin contraseña en esta sesión (al retomar tras reabrir la app)
+const pw = ref('')
+const resumeErr = ref('')
+const dbReady = ref(props.resume?.dbReady ?? false)
+const modsDone = ref(props.resume?.modsDone ?? false)
+const jobActive = ref(false) // hay un trabajo iniciado (se guarda en disco hasta que termine sin pendientes)
+let jobId = props.resume?.id ?? '', startedAt = props.resume?.started ?? 0, maskSeed = props.resume?.maskSeed ?? 0
+
 const limitN = computed(() => (maxRows.value && Number(maxRows.value) > 0 ? Number(maxRows.value) : Infinity))
 // lo que de verdad se copiará de una tabla: nada si no está marcada o sin «datos» (solo estructura); con tope de filas, la parte proporcional del peso
 // con filtro contado, las filas son las que lo cumplen y el peso se escala igual; sin contar, el filtro no se estima (queda el total como cota)
@@ -49,8 +64,8 @@ const effMb = (r: Row) => {
   return (r.mb * Math.min(baseRows(r), limitN.value)) / r.count
 }
 const rowsTotal = computed(() => rows.value.reduce((a, r) => a + effRows(r), 0))
-const log = ref<{ ok: boolean; text: string }[]>([])
-let cancelled = false
+const rowsDone = computed(() => rows.value.reduce((a, r) => a + (r.on ? r.copied : 0), 0))
+const log = ref<{ ok: boolean; text: string }[]>(props.resume?.log ?? [])
 
 const srcP = computed(() => profiles.value.find(p => p.id === props.source.profileId))
 const dstP = computed(() => profiles.value.find(p => p.id === dst.value?.profileId))
@@ -83,9 +98,10 @@ const blocked = computed(() => {
   return ''
 })
 
-onMounted(async () => {
+/** Lee del origen el esquema, el tamaño y la información de la base; si hay un trabajo pendiente, le aplica su avance. */
+async function loadSource() {
+  loading.value = true; loadErr.value = ''
   try {
-    profiles.value = (await listProfiles()).profiles
     const db = props.source.db, id = props.source.profileId
     const D_ = q(db), T_ = `${D_}.sys.tables t JOIN ${D_}.sys.schemas s ON s.schema_id = t.schema_id`
     const [sets, counts, files, meta] = await Promise.all([
@@ -98,10 +114,29 @@ onMounted(async () => {
     ])
     snap.value = buildSnapshot(db, sets)
     const n = new Map((counts[0]?.rows ?? []).map(r => [`${r[0]}.${r[1]}`.toLowerCase(), { rows: Number(r[2]), mb: Number(r[3] ?? 0) }]))
-    rows.value = [...snap.value.tables].sort(([a], [b]) => a.localeCompare(b)).map(([key, ddl]) => ({ key, ddl, count: n.get(key)?.rows ?? 0, mb: n.get(key)?.mb ?? 0, on: true, data: true, where: '', wcount: null, open: false, busy: false, werr: '' }))
+    rows.value = [...snap.value.tables].sort(([a], [b]) => a.localeCompare(b)).map(([key, ddl]) => ({ key, ddl, count: n.get(key)?.rows ?? 0, mb: n.get(key)?.mb ?? 0, on: true, data: true, where: '', wcount: null, open: false, busy: false, werr: '', st: 'pending' as TableState, copied: 0, extras: false }))
     const f = files[0]?.rows[0], m = meta[0]?.rows[0]
     if (f || m) info.value = { dataMb: Number(f?.[0] ?? 0), logMb: Number(f?.[1] ?? 0), collation: String(m?.[0] ?? ''), compat: String(m?.[1] ?? ''), recovery: String(m?.[2] ?? '') }
-  } catch (e) { loadErr.value = String(e) } finally { loading.value = false }
+    if (props.resume) applyJobRows(props.resume)
+  } catch (e) {
+    loadErr.value = String(e)
+    if (loadErr.value === 'PASSWORD_REQUIRED') needPw.value = srcP.value ?? null
+  } finally { loading.value = false }
+}
+
+/** Devuelve a cada tabla lo que tenía el trabajo guardado: marcas, filtros y avance. Las tablas que ya no existen en el origen se ignoran. */
+function applyJobRows(job: CopyJob) {
+  const by = new Map(job.tables.map(t => [t.key, t]))
+  for (const r of rows.value) {
+    const t = by.get(r.key)
+    if (!t) { r.on = false; continue }
+    Object.assign(r, { on: t.on, data: t.data, where: t.where, wcount: t.wcount, count: t.count || r.count, mb: t.mb || r.mb, st: t.st, copied: t.copied, extras: t.extras })
+  }
+}
+
+onMounted(async () => {
+  try { profiles.value = (await listProfiles()).profiles } catch { /* se verá al intentar conectar */ }
+  await loadSource()
 })
 onUnmounted(() => { for (const t of [S, D, M]) void closeTab(t) })
 
@@ -128,168 +163,361 @@ async function testFilter(r: Row) {
     }
   } finally { r.busy = false }
 }
-const addColumn = (r: Row, name: string) => { r.where = `${r.where.trim() ? r.where.trimEnd() + ' ' : ''}${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : q(name)}`; editFilter(r) }
 const editFilter = (r: Row) => { r.wcount = null; r.werr = '' } // al editar, el conteo anterior ya no vale
+const addColumn = (r: Row, name: string) => { r.where = `${r.where.trim() ? r.where.trimEnd() + ' ' : ''}${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : q(name)}`; editFilter(r) }
 const filtered = computed(() => chosen.value.filter(r => r.data && r.where.trim()).length)
 const say = (ok: boolean, text: string) => log.value.push({ ok, text })
 
-async function start() {
-  if (blocked.value || !snap.value) return
-  phase.value = 'running'; cancelled = false; log.value = []; rowsDone.value = 0
-  const B = batchN.value
-  const sId = props.source.profileId, dId = dst.value!.profileId, sDb = props.source.db, tDb = dstDb.value
-  const run = (sql: string) => execute(D, sql, tDb, undefined, dId)
-  const limit = maxRows.value ? Number(maxRows.value) : Infinity
-  const mask = makeMasker()
-  try {
-    // ---- filtros: se compilan en el origen antes de tocar el destino (una columna mal escrita no debe dejar la copia a medias)
-    for (const r of chosen.value.filter(r => r.data && r.where.trim())) {
-      status.value = `Validando el filtro de ${label(r)}…`
-      try { await execute(S, probeSql(r.ddl, r.where), sDb, undefined, sId) } catch (e) { throw new Error(`Filtro de ${label(r)}: ${e}`) }
-    }
-    // ---- base destino
-    status.value = 'Preparando la base destino…'
-    const [ex] = await execute(M, `SELECT COUNT(*) FROM sys.databases WHERE name = N'${lit(tDb)}'`, undefined, undefined, dId)
-    if (Number(ex.rows[0][0]) === 0) {
-      if (!newDb.value.trim()) throw new Error(`La base «${tDb}» no existe en el destino.`)
-      const [c] = await execute(S, `SELECT collation_name FROM sys.databases WHERE name = N'${lit(sDb)}'`, undefined, undefined, sId)
-      await execute(M, `CREATE DATABASE ${q(tDb)}${c?.rows[0]?.[0] ? ` COLLATE ${c.rows[0][0]}` : ''}`, undefined, undefined, dId)
-      say(true, `Base «${tDb}» creada.`)
-    }
+// ---------- persistencia del trabajo ----------
 
-    // ---- tablas
-    const made: Row[] = []
-    for (const r of chosen.value) {
-      if (cancelled) break
-      status.value = `Creando ${label(r)}…`
-      try {
-        const [e] = await run(tableExistsSql(r.ddl))
-        if (e.rows[0][0] !== null) {
-          if (!replace.value) { say(false, `${label(r)}: ya existe en el destino, se omitió (marca «Reemplazar» para recrearla).`); continue }
-          await run(dropTableSql(r.ddl))
-        }
-        const sch = ensureSchema(r.ddl.schema)
-        if (sch) await run(sch)
-        await run(scriptCreateTableOnly(r.ddl))
-        made.push(r)
-      } catch (e) { say(false, `${label(r)}: no se pudo crear. ${e}`) }
-    }
+function snapshotJob(): CopyJob {
+  return {
+    v: 1, id: jobId, started: startedAt, updated: Date.now(), source: { ...props.source }, dst: { ...dst.value! }, dstDb: dstDb.value, newDb: newDb.value, replace: replace.value, withModules: withModules.value,
+    maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
+    tables: rows.value.map(r => ({ key: r.key, on: r.on, data: r.data, where: r.where, wcount: r.wcount, count: r.count, mb: r.mb, st: r.st, copied: r.copied, extras: r.extras })),
+    log: log.value.slice(-300),
+  }
+}
+let persistAt = 0
+// los guardados van en cola: dos invocaciones concurrentes podrían llegar desordenadas y dejar en disco un avance viejo (o un trabajo ya terminado)
+let saving: Promise<unknown> = Promise.resolve()
+const save = (json: string) => { saving = saving.then(() => copyJobSave(json)).catch(() => {}) }
+/** Guarda el avance en disco (como mucho cada 2 s, salvo `force`): si se cierra la aplicación o se corta la red, el trabajo se retoma desde aquí. */
+function persist(force = false) {
+  if (!jobActive.value) return
+  const now = Date.now()
+  if (!force && now - persistAt < 2000) return
+  persistAt = now
+  save(JSON.stringify(snapshotJob()))
+}
+const clearJob = () => { jobActive.value = false; save('') }
 
-    // ---- datos
-    const withData = made.filter(r => r.data)
-    for (const [n, r] of withData.entries()) {
-      if (cancelled) break
-      const m = r.ddl, cols = copyCols(m), keys = pageKey(m), page = pageSize(m, B)
-      const maskIdx = new Set(maskedColumns(m, maskTerms.value))
-      let copied = 0
-      const where = `Copiando ${label(r)} (${n + 1} de ${withData.length})`
-      const progress = () => { status.value = `${where} · ${copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''} filas` }
-      const write = async (rows: unknown[][], types: string[]) => {
-        const out = maskIdx.size ? rows.map(x => x.map((v, i) => (maskIdx.has(i) ? mask(v as never) : v))) : rows
-        for (const sql of insertSql(m, out as never, types, Math.min(B, MAX_STMT_ROWS))) { if (cancelled) return; await run(sql) }
-        copied += rows.length; rowsDone.value += rows.length
-        progress()
-      }
-      try {
-        if (keys) {
-          const keyIdx = keys.map(k => cols.findIndex(c => c.name === k))
-          let last: { values: never[]; types: string[] } | null = null
-          while (!cancelled && copied < limit) {
-            progress()
-            const top = Math.min(page, limit - copied)
-            const [rs] = await execute(S, pageSql(m, keys, last, top, r.where), sDb, undefined, sId)
-            if (!rs?.rows.length) break
-            const lr = rs.rows[rs.rows.length - 1]
-            last = { values: keyIdx.map(i => lr[i]) as never[], types: keyIdx.map(i => rs.types[i]) }
-            await write(rs.rows, rs.types)
-            if (rs.rows.length < top) break
-          }
-        } else {
-          // sin llave única no se puede paginar: se lee en streaming y se escribe a medida que llegan las filas (la lectura no se frena si el destino es más lento)
-          let types: string[] = [], buf: unknown[][] = [], chars = 0, read = 0, chain = Promise.resolve(), failure: unknown = null
-          const push = (rows: unknown[][]) => {
-            chain = chain.then(async () => {
-              if (failure || cancelled) return
-              try { await write(rows, types) } catch (e) { failure = e; void cancel(S) }
-            })
-          }
-          status.value = `${where} · leyendo (sin llave única)…`
-          try {
-            await stream(S, pageSql(m, null, null, Number.isFinite(limit) ? limit : undefined, r.where), e => {
-              if (e.kind === 'columns') types = e.types
-              else if (e.kind === 'rows') {
-                for (const row of e.rows) {
-                  buf.push(row); chars += rowChars(row); read++
-                  if (buf.length >= page || chars >= BATCH_CHARS) { push(buf); buf = []; chars = 0 }
-                }
-                status.value = `${where} · leídas ${read.toLocaleString()} · escritas ${copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''}`
-              }
-            }, { db: sDb, profile: sId })
-          } catch (e) { if (!failure) failure = e }
-          if (buf.length && !failure) push(buf)
-          await chain
-          if (failure) throw failure
-        }
-        say(!cancelled, `${label(r)}: ${copied.toLocaleString()} filas${cancelled ? ' (cancelado)' : ''}${r.where.trim() ? ' · con filtro' : ''}${maskIdx.size ? ` · ${maskIdx.size} columna(s) enmascarada(s)` : ''}`)
-      } catch (e) { say(false, `${label(r)}: falló tras ${copied.toLocaleString()} filas. ${e}`) }
-    }
+// ---------- ejecución con reintentos ----------
 
-    // ---- índices, claves foráneas y CHECK (después de los datos: más rápido); FK y CHECK sin validar lo ya cargado
-    for (const r of made) {
-      if (cancelled) break
-      status.value = `Índices y claves de ${label(r)}…`
-      for (const sql of scriptTableExtras(r.ddl, true)) {
-        try { await run(sql) } catch (e) { say(false, `${label(r)}: ${sql.slice(0, 90)}… falló. ${e}`) }
-      }
-    }
+const CANCELLED = new Error('cancelado')
+/** El corte de red duró más que MAX_OUTAGE_MS: se detiene (el avance queda guardado y se puede reanudar). */
+class Outage extends Error {}
+let cancelled = false
+let skipWait = false
+let failSince = 0 // desde cuándo falla la red sin que haya avance (0 = no falla)
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+const errText = (e: unknown) => String(e instanceof Error ? e.message : e).replace(/\s+/g, ' ').slice(0, 200)
+const stops = (e: unknown) => e === CANCELLED || e instanceof Outage // errores que cortan la copia entera
 
-    // ---- vistas, funciones, procedimientos y triggers: varias pasadas porque dependen unos de otros
-    if (withModules.value && !cancelled) {
-      let pending = orderModules([...snap.value.modules.values()])
-      const total = pending.length
-      for (let pass = 1; pending.length && pass <= 4 && !cancelled; pass++) {
-        const failed: { m: (typeof pending)[0]; err: string }[] = []
-        for (const m of pending) {
-          status.value = `Módulos (pasada ${pass}): ${m.schema}.${m.name}`
-          try {
-            const [e] = await run(`SELECT OBJECT_ID(N'${lit(fullName(m.schema, m.name))}')`)
-            if (e.rows[0][0] !== null && !replace.value) continue // ya existe: se conserva
-            await run(e.rows[0][0] !== null ? alterFromCreate(m.definition) : m.definition)
-          } catch (err) { failed.push({ m, err: String(err) }) }
-        }
-        if (failed.length === pending.length) { for (const f of failed) say(false, `${f.m.group} ${f.m.schema}.${f.m.name}: ${f.err}`); break }
-        pending = failed.map(f => f.m)
-        if (pass === 4) for (const f of failed) say(false, `${f.m.group} ${f.m.schema}.${f.m.name}: ${f.err}`)
-      }
-      say(true, `${total} módulos procesados.`)
+/** Punto de pausa y de cancelación: se pasa antes de cada petición. */
+async function gate() {
+  while (paused.value && !cancelled) await sleep(250)
+  if (cancelled) throw CANCELLED
+}
+/** Si la petición no responde en `ms` (VPN caída sin error), la cancela y falla como corte de red para que se reconecte. */
+function guard<T>(tab: string, p: Promise<T>, ms = WATCHDOG_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => { void cancel(tab); reject(new NetTimeout()) }, ms)
+    p.then(v => { clearTimeout(t); resolve(v) }, e => { clearTimeout(t); reject(e) })
+  })
+}
+const progressed = () => { failSince = 0; netMsg.value = '' }
+/** Espera RETRY_S s mostrando la cuenta regresiva; «Reintentar ahora» la salta. */
+async function backoff(what: string, e: unknown, attempt: number) {
+  if (!failSince) failSince = Date.now()
+  if (Date.now() - failSince > MAX_OUTAGE_MS) throw new Outage(`Sin conexión desde hace más de ${fmtDuration(MAX_OUTAGE_MS)}: ${errText(e)}`)
+  persist(true)
+  // el primer reintento es rápido (una conexión inactiva cortada se recupera casi al instante); después, cada RETRY_S
+  for (let s = attempt === 1 ? 3 : attempt === 2 ? 10 : RETRY_S; s > 0 && !skipWait && !cancelled; s--) {
+    netMsg.value = `Sin conexión (${what}): reintentando en ${s} s · intento ${attempt} · caída hace ${fmtDuration(Date.now() - failSince)} — ${errText(e)}`
+    await sleep(1000)
+  }
+  skipWait = false
+}
+/** Ejecuta `fn` y, ante un corte de red, espera y la repite. `fn` debe poder repetirse: vuelve a leer el estado real del destino. */
+async function retrying<T>(what: string, fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    await gate()
+    try { return await fn() } catch (e) {
+      if (cancelled) throw CANCELLED
+      if (!isNetworkError(e)) throw e
+      await backoff(what, e, attempt)
     }
-    status.value = cancelled ? 'Cancelado.' : 'Listo.'
-  } catch (e) {
-    say(false, String(e)); status.value = 'Se detuvo por un error.'
-  } finally {
-    phase.value = 'done'
   }
 }
 
-function stop() { cancelled = true; void cancel(S); void cancel(D) }
+/** ¿Están al alcance las dos conexiones? Si falta la contraseña de alguna (app reabierta), la pide; un corte de red no impide intentar: se reintenta solo. */
+async function accessOk(): Promise<boolean> {
+  for (const id of new Set([props.source.profileId, dst.value!.profileId])) {
+    try { await execute(M, 'SELECT 1', undefined, undefined, id) } catch (e) {
+      if (String(e) === 'PASSWORD_REQUIRED') { needPw.value = profiles.value.find(p => p.id === id) ?? null; return false }
+    }
+  }
+  return true
+}
+async function unlock() {
+  if (!needPw.value) return
+  resumeErr.value = ''
+  try {
+    await unlockProfile(needPw.value.id, pw.value)
+    pw.value = ''; needPw.value = null
+    if (!snap.value) await loadSource()
+    if (snap.value) await resumeNow()
+  } catch (e) { resumeErr.value = String(e) }
+}
+async function resumeNow() {
+  resumeErr.value = ''
+  if (!snap.value) { await loadSource(); if (!snap.value) return }
+  if (!(await accessOk())) return
+  await start(true)
+}
+
+// ---------- la copia ----------
+
+async function start(resuming = false) {
+  if (!snap.value) return
+  if (!resuming && blocked.value) return
+  const sId = props.source.profileId, dId = dst.value!.profileId, sDb = props.source.db, tDb = dstDb.value
+  const B = batchN.value, limit = limitN.value
+  phase.value = 'running'; cancelled = false; paused.value = false; netMsg.value = ''; failSince = 0; skipWait = false
+  if (!resuming) {
+    jobId = newJobId(); startedAt = Date.now(); maskSeed = newSeed(); dbReady.value = false; modsDone.value = false; log.value = []
+    for (const r of rows.value) { r.st = 'pending'; r.copied = 0; r.extras = false }
+  } else {
+    log.value = log.value.filter(l => l.ok) // los fallos anteriores se vuelven a intentar: si persisten, reaparecen
+    say(true, 'Reanudando la copia…')
+  }
+  jobActive.value = true
+  persist(true)
+  const mask = makeMasker(seededRand(maskSeed)) // misma permutación que lo ya copiado
+  const runS = (sql: string) => guard(S, execute(S, sql, sDb, undefined, sId))
+  // al destino (escrituras): sin el reintento silencioso del backend, que podría repetir una página ya confirmada; el reintento lo hace `retrying` leyendo el estado real
+  const runD = (sql: string) => guard(D, execute(D, sql, tDb, true, dId))
+  const runM = (sql: string) => guard(M, execute(M, sql, undefined, true, dId))
+
+  /** Copia los datos de una tabla; un corte de red repite desde el avance real del destino. */
+  async function copyTable(r: Row, n: number, total: number) {
+    const m = r.ddl, cols = copyCols(m), page = pageSize(m, B), perStmt = Math.min(B, MAX_STMT_ROWS)
+    const maskIdx = new Set(maskedColumns(m, maskTerms.value))
+    const pageK = pageKey(m) // llave para paginar la lectura del origen
+    const resumeK = resumeKey(m, new Set([...maskIdx].map(i => cols[i].name))) // llave para retomar leyendo el destino; null = se vacía y se copia desde cero
+    const keyIdx = pageK?.map(k => cols.findIndex(c => c.name === k))
+    let dirty = r.st !== 'created' // ¿puede haber ya filas en el destino?
+    r.st = 'copying'; persist(true)
+    const head = `Copiando ${label(r)} (${n + 1} de ${total})`
+    const progress = (extra = '') => { status.value = `${head} · ${r.copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''} filas${extra}` }
+    const writePage = async (rs: unknown[][], types: string[]) => {
+      const out = maskIdx.size ? rs.map(x => x.map((v, i) => (maskIdx.has(i) ? mask(v as never) : v))) : rs
+      for (const sql of pageBatches(m, out as never, types, perStmt)) { await gate(); dirty = true; await runD(sql) }
+      r.copied += rs.length; progressed(); persist(); progress()
+    }
+    const once = async () => {
+      let last: { values: never[]; types: string[] } | null = null
+      if (dirty) {
+        if (resumeK) {
+          // retomar: el destino manda (una página confirmada a medias o con el acuse perdido no se duplica)
+          const [mk] = await runD(maxKeySql(m, resumeK))
+          if (mk?.rows.length) {
+            last = { values: mk.rows[0] as never[], types: mk.types }
+            if (Number.isFinite(limit)) { const [c] = await runD(`SELECT COUNT_BIG(*) FROM ${fullName(m.schema, m.name)}`); r.copied = Number(c.rows[0][0]) } // con tope de filas hace falta el conteo exacto
+          } else r.copied = 0
+        } else { await runD(emptyTableSql(m)); r.copied = 0 } // sin llave utilizable: desde cero
+      }
+      if (pageK) {
+        while (r.copied < limit) {
+          await gate(); progress()
+          const top = Math.min(page, limit - r.copied)
+          const [rs] = await runS(pageSql(m, pageK, last, top, r.where))
+          if (!rs?.rows.length) break
+          const lr = rs.rows[rs.rows.length - 1]
+          last = { values: keyIdx!.map(i => lr[i]) as never[], types: keyIdx!.map(i => rs.types[i]) }
+          await writePage(rs.rows, rs.types)
+          if (rs.rows.length < top) break
+        }
+      } else {
+        // sin llave única no se puede paginar: se lee en streaming y se escribe a medida que llegan las filas (la lectura no se frena si el destino es más lento)
+        let types: string[] = [], buf: unknown[][] = [], chars = 0, read = 0, chain = Promise.resolve(), failure: unknown = null, lastRow = Date.now()
+        const push = (rs: unknown[][]) => {
+          const t = types
+          chain = chain.then(async () => {
+            if (failure || cancelled) return
+            try { await writePage(rs, t) } catch (e) { failure = e; void cancel(S) }
+          })
+        }
+        const idle = setInterval(() => { if (Date.now() - lastRow > IDLE_STREAM_MS && !paused.value) { failure ??= new NetTimeout(); void cancel(S) } }, 15_000)
+        progress(' · leyendo (sin llave única)…')
+        try {
+          await stream(S, pageSql(m, null, null, Number.isFinite(limit) ? limit : undefined, r.where), e => {
+            lastRow = Date.now()
+            if (e.kind === 'columns') types = e.types
+            else if (e.kind === 'rows') {
+              for (const row of e.rows) {
+                buf.push(row); chars += rowChars(row); read++
+                if (buf.length >= page || chars >= BATCH_CHARS) { push(buf); buf = []; chars = 0 }
+              }
+              progress(` · leídas ${read.toLocaleString()}`)
+            }
+          }, { db: sDb, profile: sId })
+        } catch (e) { failure ??= e } finally { clearInterval(idle) }
+        if (buf.length && !failure) push(buf)
+        await chain
+        if (failure) throw failure
+      }
+    }
+    await retrying(`copiando ${label(r)}`, once)
+    r.st = 'done'
+    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas${r.where.trim() ? ' · con filtro' : ''}${maskIdx.size ? ` · ${maskIdx.size} columna(s) enmascarada(s)` : ''}`)
+    persist(true)
+  }
+
+  try {
+    // ---- filtros: se compilan en el origen antes de tocar el destino (una columna mal escrita no debe dejar la copia a medias)
+    for (const r of rows.value.filter(r => r.on && r.data && r.where.trim() && r.st !== 'done')) {
+      status.value = `Validando el filtro de ${label(r)}…`
+      try { await retrying(`validando el filtro de ${label(r)}`, () => runS(probeSql(r.ddl, r.where))) } catch (e) { if (stops(e)) throw e; throw new Error(`Filtro de ${label(r)}: ${e}`) }
+    }
+
+    // ---- base destino
+    if (!dbReady.value) {
+      status.value = 'Preparando la base destino…'
+      await retrying('preparando la base destino', async () => {
+        const [ex] = await runM(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${lit(tDb)}'`)
+        if (Number(ex.rows[0][0]) === 0) {
+          if (!newDb.value.trim()) throw new Error(`La base «${tDb}» no existe en el destino.`)
+          const [c] = await runS(`SELECT collation_name FROM sys.databases WHERE name = N'${lit(sDb)}'`)
+          await runM(`CREATE DATABASE ${q(tDb)}${c?.rows[0]?.[0] ? ` COLLATE ${c.rows[0][0]}` : ''}`)
+          say(true, `Base «${tDb}» creada.`)
+        }
+      })
+      dbReady.value = true; persist(true)
+    }
+
+    // ---- tablas (una tabla que quedó «creating» a medias la creamos nosotros: si ya existe se acepta)
+    for (const r of rows.value.filter(r => r.on && (r.st === 'pending' || r.st === 'creating'))) {
+      await gate()
+      status.value = `Creando ${label(r)}…`
+      const wasCreating = r.st === 'creating'
+      r.st = 'creating'; persist(true)
+      let attempted = false
+      try {
+        const res = await retrying(`creando ${label(r)}`, async () => {
+          const [e] = await runD(tableExistsSql(r.ddl))
+          if (e.rows[0][0] !== null) {
+            if (wasCreating || attempted) return 'ok'
+            if (!replace.value) return 'skip'
+            await runD(dropTableSql(r.ddl))
+          }
+          attempted = true
+          const sch = ensureSchema(r.ddl.schema)
+          if (sch) await runD(sch)
+          await runD(scriptCreateTableOnly(r.ddl))
+          return 'ok'
+        })
+        if (res === 'skip') { r.st = 'skipped'; say(false, `${label(r)}: ya existe en el destino, se omitió (marca «Reemplazar» para recrearla).`) } else r.st = r.data ? 'created' : 'done'
+      } catch (e) {
+        if (stops(e)) throw e
+        r.st = 'pending'; say(false, `${label(r)}: no se pudo crear. ${e}`)
+      }
+      persist(true)
+    }
+
+    // ---- datos
+    const todo = rows.value.filter(r => r.on && r.data && (r.st === 'created' || r.st === 'copying' || r.st === 'failed'))
+    for (const [n, r] of todo.entries()) {
+      try { await copyTable(r, n, todo.length) } catch (e) {
+        if (stops(e) || isNetworkError(e)) throw e
+        r.st = 'failed'; say(false, `${label(r)}: falló tras ${r.copied.toLocaleString()} filas. ${e}`); persist(true)
+      }
+    }
+
+    // ---- índices, claves foráneas y CHECK (después de los datos: más rápido); FK y CHECK sin validar lo ya cargado.
+    // Al repetir, lo que ya existe (errores 1913 y 2714) cuenta como hecho.
+    for (const r of rows.value.filter(r => r.on && r.st === 'done' && !r.extras)) {
+      status.value = `Índices y claves de ${label(r)}…`
+      let bad = false
+      for (const sql of scriptTableExtras(r.ddl, true)) {
+        try { await retrying(`índices de ${label(r)}`, () => runD(sql)) } catch (e) {
+          if (stops(e) || isNetworkError(e)) throw e
+          if (/Msg (1913|2714)\b/.test(String(e))) continue
+          bad = true; say(false, `${label(r)}: ${sql.slice(0, 90)}… falló. ${e}`)
+        }
+      }
+      if (!bad) { r.extras = true; persist(true) }
+    }
+
+    // ---- vistas, funciones, procedimientos y triggers: varias pasadas porque dependen unos de otros
+    if (withModules.value && !modsDone.value) {
+      let pending = orderModules([...snap.value.modules.values()])
+      const total = pending.length
+      let failed: { m: (typeof pending)[0]; err: string }[] = []
+      for (let pass = 1; pending.length && pass <= 4; pass++) {
+        failed = []
+        for (const m of pending) {
+          status.value = `Módulos (pasada ${pass}): ${m.schema}.${m.name}`
+          try {
+            await retrying(`${m.schema}.${m.name}`, async () => {
+              const [e] = await runD(`SELECT OBJECT_ID(N'${lit(fullName(m.schema, m.name))}')`)
+              if (e.rows[0][0] !== null && !replace.value) return // ya existe: se conserva
+              await runD(e.rows[0][0] !== null ? alterFromCreate(m.definition) : m.definition)
+            })
+          } catch (err) { if (stops(err) || isNetworkError(err)) throw err; failed.push({ m, err: String(err) }) }
+        }
+        if (failed.length === pending.length) break // una pasada sin avance: lo que queda depende de algo que falta
+        pending = failed.map(f => f.m)
+        if (!failed.length) break
+      }
+      for (const f of failed) say(false, `${f.m.group} ${f.m.schema}.${f.m.name}: ${f.err}`)
+      modsDone.value = !failed.length; persist(true)
+      say(true, `${total - failed.length} de ${total} módulos procesados.`)
+    }
+    status.value = complete() ? 'Listo.' : 'Terminó con tablas incompletas: revisa el registro y pulsa «Reanudar».'
+  } catch (e) {
+    if (e === CANCELLED) { status.value = 'Cancelado. Puedes reanudar desde donde quedó.'; say(true, 'Cancelado por el usuario.') } else {
+      say(false, errText(e))
+      status.value = e instanceof Outage ? 'Se detuvo por un corte de red muy largo. Puedes reanudar.' : 'Se detuvo por un error. Puedes reanudar.'
+    }
+  } finally {
+    phase.value = 'done'; netMsg.value = ''
+    if (!cancelled && complete()) clearJob(); else persist(true) // terminó sin pendientes: no queda nada que retomar
+  }
+}
+
+const complete = () => rows.value.every(tableComplete) && (!withModules.value || modsDone.value)
+const canResume = computed(() => phase.value === 'done' && jobActive.value)
+function stop() { cancelled = true; paused.value = false; void cancel(S); void cancel(D) }
+function discard() { clearJob(); emit('close') }
 const fails = computed(() => log.value.filter(l => !l.ok).length)
-const miniTitle = computed(() => (phase.value === 'setup' ? `Copiar «${props.source.db}»${dstDb.value ? ` → «${dstDb.value}»` : ''} (sin iniciar)` : phase.value === 'running' ? `Copiando a «${dstDb.value}»` : `Copia a «${dstDb.value}» terminada`))
+const statusLine = computed(() => (paused.value ? `En pausa · ${status.value}` : netMsg.value || status.value))
+const pendingSummary = computed(() => {
+  const j = props.resume
+  if (!j) return ''
+  const on = j.tables.filter(t => t.on)
+  return `${on.filter(tableComplete).length} de ${on.length} tablas completas · ${on.reduce((a, t) => a + t.copied, 0).toLocaleString()} filas copiadas · guardado ${new Date(j.updated).toLocaleString()}`
+})
+const miniTitle = computed(() => {
+  if (phase.value === 'setup') return `Copiar «${props.source.db}»${dstDb.value ? ` → «${dstDb.value}»` : ''} (sin iniciar)`
+  if (phase.value === 'pending') return `Copia pendiente: «${props.source.db}» → «${dstDb.value}»`
+  if (phase.value === 'running') return `${paused.value ? 'En pausa: copia' : 'Copiando'} a «${dstDb.value}»`
+  return canResume.value ? `Copia a «${dstDb.value}» incompleta` : `Copia a «${dstDb.value}» terminada`
+})
 const setupSummary = computed(() => (loading.value ? 'Leyendo el esquema del origen…' : `${chosen.value.length} de ${rows.value.length} tablas${filtered.value ? ` · ${filtered.value} con filtro` : ''} — la configuración se conserva`))
 const pct = computed(() => (rowsTotal.value ? Math.min(100, (rowsDone.value / rowsTotal.value) * 100) : 0))
+const miniLine = computed(() => (phase.value === 'setup' ? setupSummary.value : phase.value === 'pending' ? pendingSummary.value : statusLine.value))
 defineExpose({ expand: () => { mini.value = false } })
 </script>
 
 <template>
-  <div v-if="mini" :class="['mini', { bad: phase === 'done' && fails, good: phase === 'done' && !fails }]" role="status" aria-label="Copiar base a otra conexión">
+  <div v-if="mini" :class="['mini', { bad: (phase === 'done' && fails) || netMsg, good: phase === 'done' && !fails && !canResume }]" role="status" aria-label="Copiar base a otra conexión">
     <div class="mt"><b :title="miniTitle">{{ miniTitle }}</b><button class="ghost" title="Ampliar" aria-label="Ampliar" @click="mini = false">⤢</button></div>
-    <p class="status">{{ phase === 'setup' ? setupSummary : status }}</p>
+    <p :class="['status', { net: netMsg }]" :title="miniLine">{{ miniLine }}</p>
     <div v-if="phase === 'running' && rowsTotal" class="bar"><i :style="{ width: pct + '%' }" /></div>
     <p v-if="phase === 'running' && rowsTotal" class="note">{{ rowsDone.toLocaleString() }} de ~{{ rowsTotal.toLocaleString() }} filas ({{ Math.round(pct) }} %)</p>
-    <p v-if="phase === 'done'" :class="fails ? 'err' : 'okm'">{{ fails ? `${fails} aviso(s) o error(es)` : 'Sin errores.' }}</p>
+    <p v-if="phase === 'done'" :class="fails ? 'err' : 'okm'">{{ fails ? `${fails} aviso(s) o error(es)` : canResume ? 'Incompleta: se puede reanudar.' : 'Sin errores.' }}</p>
     <div class="mbtn">
       <template v-if="phase === 'setup'"><button title="Descarta lo configurado (destino, filtros, opciones)" @click="emit('close')">Descartar</button><button class="primary" @click="mini = false">Continuar</button></template>
-      <template v-else-if="phase === 'running'"><button @click="mini = false">Ampliar</button><button @click="stop">Cancelar</button></template>
-      <template v-else><button @click="mini = false">Ver registro</button><button @click="emit('close')">Cerrar</button></template>
+      <template v-else-if="phase === 'pending'"><button title="Descarta la copia pendiente" @click="discard">Descartar</button><button class="primary" :disabled="loading && !snap" @click="mini = false">Ver</button></template>
+      <template v-else-if="phase === 'running'">
+        <button v-if="netMsg" @click="skipWait = true">Reintentar ahora</button>
+        <button @click="paused = !paused">{{ paused ? 'Continuar' : 'Pausar' }}</button><button @click="mini = false">Ampliar</button><button @click="stop">Cancelar</button>
+      </template>
+      <template v-else>
+        <button v-if="canResume" class="primary" @click="resumeNow">Reanudar</button><button @click="mini = false">Ver registro</button><button @click="emit('close')">Cerrar</button>
+      </template>
     </div>
   </div>
   <!-- v-show y no v-if: al minimizar se conserva todo (filtros, scroll, destino elegido) -->
@@ -297,7 +525,22 @@ defineExpose({ expand: () => { mini.value = false } })
     <div class="dialog" role="dialog" aria-label="Copiar base a otra conexión">
       <div class="hd"><h2>Copiar base a otra conexión</h2><button class="ghost" title="Minimizar: sigue aquí abajo a la derecha y puedes seguir trabajando; vuelve con «Continuar»" aria-label="Minimizar" @click="mini = true">–</button></div>
       <div class="body">
-      <p v-if="loading" class="note">Leyendo el esquema del origen…</p>
+      <template v-if="phase === 'pending'">
+        <p class="note first">Hay una copia sin terminar de «{{ source.db }}» ({{ srcP?.name ?? source.profileId }}) a «{{ dstDb }}» ({{ dstP?.name ?? dst?.profileId }}). Se detuvo antes de terminar (se cerró la aplicación o se cortó la red).</p>
+        <p class="status">{{ pendingSummary }}</p>
+        <p v-if="loading" class="note">Leyendo el esquema del origen…</p>
+        <div v-else-if="loadErr && !needPw" class="err">No se pudo leer el origen: {{ loadErr }} <button @click="loadSource">Reintentar</button></div>
+        <div v-if="needPw" class="pwbox">
+          <span>Contraseña de «{{ needPw.name }}»</span>
+          <input v-model="pw" type="password" autocomplete="off" @keydown.enter="unlock" />
+          <button class="primary" @click="unlock">Conectar y retomar</button>
+        </div>
+        <p v-if="resumeErr" class="err">{{ resumeErr }}</p>
+        <div class="log">
+          <div v-for="(l, i) in log.slice(-60)" :key="i" :class="l.ok ? 'okl' : 'badl'">{{ l.ok ? '✓' : '⚠' }} {{ l.text }}</div>
+        </div>
+      </template>
+      <p v-else-if="loading" class="note">Leyendo el esquema del origen…</p>
       <p v-else-if="loadErr" class="err">{{ loadErr }}</p>
 
       <template v-else-if="phase === 'setup'">
@@ -363,25 +606,36 @@ defineExpose({ expand: () => { mini.value = false } })
           </template>
         </div>
         <div class="tsum"><b>A copiar:</b> {{ chosen.length }} tablas ({{ dataTables }} con datos{{ filtered ? `, ${filtered} con filtro` : '' }}) · {{ copyRows.toLocaleString() }} filas<template v-if="copyMb"> · ≈ {{ fmtSize(copyMb) }}</template> <span class="muted">— el tiempo depende de la red</span></div>
-        <p class="note">No copia usuarios ni permisos. Los INSERT van por lotes con el valor original de las columnas IDENTITY; las claves foráneas se crean sin validar. Una tabla sin clave única se lee en streaming y, si el destino es más lento que el origen, las filas pendientes se acumulan en memoria.</p>
+        <p class="note">No copia usuarios ni permisos. Cada lote se carga en una transacción, con el valor original de las columnas IDENTITY; las claves foráneas se crean sin validar. Si se corta la red, la copia reintenta sola (hasta {{ fmtDuration(MAX_OUTAGE_MS) }}) y retoma donde iba; se puede pausar, y si cierras la aplicación el avance queda guardado para retomarlo al abrirla. Una tabla sin clave única (o con llave de texto) se reinicia desde cero al retomarla; si el destino es más lento que el origen, sus filas pendientes se acumulan en memoria.</p>
         <p v-if="blocked" class="err">{{ blocked }}</p>
       </template>
 
       <template v-else>
-        <p class="status">{{ status }}</p>
-        <div v-if="phase === 'running' && rowsTotal" class="bar" :title="`${rowsDone.toLocaleString()} de ~${rowsTotal.toLocaleString()} filas`"><i :style="{ width: Math.min(100, (rowsDone / rowsTotal) * 100) + '%' }" /></div>
+        <p :class="['status', { net: netMsg }]">{{ statusLine }}</p>
+        <div v-if="phase === 'running' && rowsTotal" class="bar" :title="`${rowsDone.toLocaleString()} de ~${rowsTotal.toLocaleString()} filas`"><i :style="{ width: pct + '%' }" /></div>
         <p v-if="phase === 'running' && rowsTotal" class="note">{{ rowsDone.toLocaleString() }} de ~{{ rowsTotal.toLocaleString() }} filas en total ({{ Math.round(pct) }} %)</p>
         <div class="log">
           <div v-for="(l, i) in log" :key="i" :class="l.ok ? 'okl' : 'badl'">{{ l.ok ? '✓' : '⚠' }} {{ l.text }}</div>
         </div>
-        <p v-if="phase === 'done'" :class="fails ? 'err' : 'okm'">{{ fails ? `${fails} aviso(s) o error(es): revísalos arriba.` : 'Sin errores.' }}</p>
+        <p v-if="phase === 'done'" :class="fails ? 'err' : 'okm'">{{ fails ? `${fails} aviso(s) o error(es): revísalos arriba.` : canResume ? 'Quedan cosas por terminar: pulsa «Reanudar».' : 'Sin errores.' }}</p>
       </template>
 
       <footer>
-        <template v-if="phase === 'running'"><button title="Sigue copiando en una tarjeta abajo a la derecha y puedes seguir trabajando" @click="mini = true">Segundo plano</button><button @click="stop">Cancelar</button></template>
+        <template v-if="phase === 'running'">
+          <button v-if="netMsg" title="Salta la espera y reintenta ya" @click="skipWait = true">Reintentar ahora</button>
+          <button :title="paused ? 'Sigue copiando' : 'Pausa antes de la siguiente petición; no corta lo que está en curso'" @click="paused = !paused">{{ paused ? 'Continuar' : 'Pausar' }}</button>
+          <button title="Sigue copiando en una tarjeta abajo a la derecha y puedes seguir trabajando" @click="mini = true">Segundo plano</button>
+          <button @click="stop">Cancelar</button>
+        </template>
+        <template v-else-if="phase === 'pending'">
+          <button title="Borra el avance guardado" @click="discard">Descartar</button>
+          <button class="primary" :disabled="loading && !snap" @click="resumeNow">Retomar</button>
+        </template>
         <template v-else>
+          <button v-if="canResume" title="Borra el avance guardado y cierra" @click="discard">Descartar copia</button>
           <button @click="emit('close')">{{ phase === 'done' ? 'Cerrar' : 'Cancelar' }}</button>
-          <button v-if="phase === 'setup'" class="primary" :disabled="loading || !!blocked" @click="start">Copiar</button>
+          <button v-if="canResume" class="primary" title="Retoma solo lo incompleto, sin recrear ni volver a copiar lo ya hecho" @click="resumeNow">Reanudar</button>
+          <button v-if="phase === 'setup'" class="primary" :disabled="loading || !!blocked" @click="start()">Copiar</button>
         </template>
       </footer>
       </div>
@@ -442,9 +696,13 @@ label.check.small { color: var(--muted); }
 .th.name { flex: 1; text-align: left; }
 .th:hover { color: inherit; }
 .note { margin: 10px 0 0; color: var(--muted); line-height: 1.45; }
+.note.first { margin-top: 0; }
 .err { margin: 10px 0 0; color: var(--danger); white-space: pre-wrap; }
 .okm { margin: 10px 0 0; color: var(--accent); }
 .status { margin: 0 0 8px; }
+.status.net { color: var(--danger); }
+.pwbox { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.pwbox input { flex: 1; min-width: 160px; }
 .info { display: grid; gap: 3px; margin-top: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--panel2); font-size: 12.5px; line-height: 1.45; }
 .info b { color: var(--muted); font-weight: 600; }
 .info .sel { margin-top: 3px; padding-top: 4px; border-top: 1px solid var(--border); }
@@ -454,8 +712,9 @@ label.check.small { color: var(--muted); }
 .mini .mt { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .mini .mt b { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mini .status { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.mini .status.net { color: var(--danger); }
 .mini .note, .mini .err, .mini .okm { margin: 6px 0 0; }
-.mbtn { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.mbtn { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-top: 8px; }
 .bar { height: 6px; border-radius: 3px; background: var(--panel2); overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--accent); transition: width 0.2s; }
 .log { flex: 1; min-height: 80px; max-height: 50vh; margin-top: 10px; overflow: auto; font: 12px Consolas, monospace; }
@@ -463,5 +722,5 @@ label.check.small { color: var(--muted); }
 .okl { color: var(--muted); }
 .badl { color: var(--danger); }
 .prodtag { margin-left: 6px; padding: 0 6px; border-radius: 3px; background: #b91c1c; color: #fff; font-size: 10px; }
-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 </style>

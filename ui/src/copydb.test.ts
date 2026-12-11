@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas de copydb.ts (T-SQL para copiar una base entre conexiones). Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { INSERT_ROWS, MAX_STMT_ROWS, PAGE, dropTableSql, fmtSize, columnHint, countSql, parseBatch, probeSql, sortTables, whereError, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
+import { INSERT_ROWS, emptyTableSql, maxKeySql, pageBatches, resumeKey, seededRand, wrapPage, MAX_STMT_ROWS, PAGE, dropTableSql, fmtSize, columnHint, countSql, parseBatch, probeSql, sortTables, whereError, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
 import type { TableDdl } from './scriptgen.ts'
 
 const col = (name: string, type: string, o: Partial<TableDdl['columns'][0]> = {}) => ({ name, type, nullable: false, identity: null, computed: null, defaultName: null, defaultDef: null, collation: null, ...o })
@@ -24,11 +24,11 @@ assert.equal(pageSql(t, ['Id'], { values: [5], types: ['int'] }), 'SELECT [Id], 
 assert.ok(pageSql(t, ['Id', 'Telefono'], { values: [5, "a'b"], types: ['int', 'string'] }).includes("WHERE ([Id] > 5) OR ([Id] = 5 AND [Telefono] > N'a''b')"))
 assert.equal(pageSql(t, null, null), 'SELECT [Id], [Telefono], [Nota] FROM [dbo].[Cli]')
 
-// INSERT: partidos por filas, IDENTITY_INSERT protegido
+// INSERT: partidos por filas (sin transacción: la agrega wrapPage)
 const rows = Array.from({ length: INSERT_ROWS + 1 }, (_, i) => [i, null, '<a/>'])
 const ins = insertSql(t, rows, ['int', 'string', 'xml'])
 assert.equal(ins.length, 2)
-assert.ok(ins[0].includes('SET IDENTITY_INSERT [dbo].[Cli] ON') && ins[0].includes('BEGIN CATCH') && ins[0].includes("(0, NULL, '<a/>')"))
+assert.ok(ins[0].startsWith('INSERT INTO [dbo].[Cli] ([Id], [Telefono], [Nota]) VALUES') && ins[0].includes("(0, NULL, '<a/>')") && !ins[0].includes('TRAN'))
 const plain = insertSql({ ...t, columns: [col('A', 'nvarchar(5)')] }, [['ñ']], ['string'])
 assert.deepEqual(plain, ["INSERT INTO [dbo].[Cli] ([A]) VALUES\n(N'ñ');"])
 assert.deepEqual(insertSql(t, [], []), [])
@@ -100,5 +100,30 @@ assert.ok(columnHint('fechafactura > 1', cols3, false).startsWith('«fechafactur
 assert.equal(columnHint('Fecha > 1', cols3, true), 'Columnas de esta tabla en el origen: Id, FechaFactura, Total.') // no es cuestión de mayúsculas: se listan las columnas
 assert.ok(!columnHint("Total = 'fechafactura'", cols3, true).includes('se llama')) // lo que está entre comillas es un valor, no una columna
 assert.ok(columnHint('x = 1', Array.from({ length: 50 }, (_, i) => 'c' + i), false).includes('… (50)'))
+
+// carga transaccional: una página es atómica y con IDENTITY se deja en OFF aunque falle
+const wp = wrapPage(t, ins)
+assert.ok(wp.startsWith('SET XACT_ABORT ON;\nBEGIN TRY\nBEGIN TRAN;\nSET IDENTITY_INSERT [dbo].[Cli] ON;\nINSERT INTO'))
+assert.ok(wp.includes('COMMIT TRAN;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRAN;\nSET IDENTITY_INSERT [dbo].[Cli] OFF;') && wp.endsWith('SET XACT_ABORT OFF;'))
+assert.ok(!wrapPage({ ...t, columns: [col('A', 'int')] }, ['x']).includes('IDENTITY_INSERT')) // sin IDENTITY no se toca
+const pb = pageBatches(t, rows, ['int', 'string', 'xml'])
+assert.equal(pb.length, 1) // las 2 sentencias caben en una transacción
+assert.equal((pb[0].match(/BEGIN TRAN;/g) ?? []).length, 1)
+assert.equal(pageBatches(t, rows, ['int', 'string', 'xml'], INSERT_ROWS, 100).length, 2) // tope de tamaño: una transacción por sentencia, en orden
+assert.deepEqual(pageBatches(t, [], []), [])
+// retomar: llave máxima del destino y vaciado
+assert.equal(maxKeySql(t, ['Id', 'Telefono']), 'SELECT TOP (1) [Id], [Telefono] FROM [dbo].[Cli] ORDER BY [Id] DESC, [Telefono] DESC')
+assert.ok(emptyTableSql(t).includes('TRUNCATE TABLE [dbo].[Cli]') && emptyTableSql(t).includes('DELETE FROM [dbo].[Cli]'))
+assert.deepEqual(resumeKey(t, new Set()), ['Id']) // PK int: se puede retomar
+assert.equal(resumeKey(t, new Set(['Id'])), null) // llave enmascarada: no
+const txt = { ...t, columns: [col('Cod', 'varchar(10)')], indexes: [idx('PK', ['Cod'], { primaryKey: true, unique: true })] }
+assert.equal(resumeKey(txt, new Set()), null) // llave de texto: el orden depende de la colación del destino
+assert.equal(resumeKey({ ...t, indexes: [] }, new Set()), null) // sin llave
+// semilla: misma semilla, misma secuencia; el enmascarado retomado coincide con el ya copiado
+const ra = seededRand(7), rb = seededRand(7), rc = seededRand(8)
+const seqA = [ra(), ra(), ra()], seqB = [rb(), rb(), rb()]
+assert.deepEqual(seqA, seqB); assert.notDeepEqual(seqA, [rc(), rc(), rc()]); assert.ok(seqA.every(x => x >= 0 && x < 1))
+assert.equal(makeMasker(seededRand(42))('Juan 555-1234'), makeMasker(seededRand(42))('Juan 555-1234'))
+assert.notEqual(makeMasker(seededRand(42))('Juan 555-1234'), makeMasker(seededRand(43))('Juan 555-1234'))
 
 console.log('copydb: ok')

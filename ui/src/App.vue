@@ -14,6 +14,7 @@ import StatsView from './StatsView.vue'
 import MultiTargets from './MultiTargets.vue'
 import { NO_NAME, nameColumns } from './colnames'
 import CopyDb from './CopyDb.vue'
+import { parseJob, type CopyJob } from './copyjob'
 import SchemaCompare from './SchemaCompare.vue'
 import CompareResults from './CompareResults.vue'
 import DataCompare from './DataCompare.vue'
@@ -23,7 +24,7 @@ import { describe, findDestructive, needsConfirmation, severe } from './guard'
 import { snapshot, StatsAcc, type Stats } from './stats'
 import { isPlanXml, parsePlans } from './plan'
 import { addEntry, type Entry } from './history'
-import { appReady, cancel, closeTab, listProfiles, setTabProfile, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
+import { appReady, cancel, closeTab, copyJobLoad, listProfiles, setTabProfile, unlockProfile, disconnect, execute, run as runQuery, type DataSet, type Ev, type Profile } from './api'
 import ConfirmDialog, { type Choice } from './ConfirmDialog.vue'
 import Connections from './Connections.vue'
 import Explorer from './Explorer.vue'
@@ -806,6 +807,13 @@ const targetLabel = (g: Target) => `${profileNames.value[g.profileId] ?? g.profi
 
 const schemaCmp = ref<{ source: Target | null } | null>(null) // comparar esquemas
 const copyDb = ref<Target | null>(null) // copiar una base a otra conexión
+const copyResume = ref<CopyJob | null>(null) // copia pendiente guardada en disco (se cortó la red o se cerró la app a mitad): se ofrece retomarla
+/** Abre la copia entre conexiones que quedó a medias (guardada en disco), minimizada para no estorbar. `announce`: avisar si no hay ninguna (desde el menú). */
+async function openPendingCopy(announce: boolean) {
+  if (copyDb.value) { copyRef.value?.expand(); return }
+  const job = parseJob(await copyJobLoad().catch(() => null))
+  if (job) { copyResume.value = job; copyDb.value = job.source } else if (announce) await ask('Copia pendiente', 'No hay ninguna copia entre conexiones pendiente.', [{ label: 'Aceptar', value: 'ok', primary: true, focus: true }])
+}
 const copyRef = ref<InstanceType<typeof CopyDb> | null>(null) // si hay una copia (quizá en segundo plano), el menú la vuelve a abrir en vez de iniciar otra
 const showCmpResults = ref(false) // comparar resultados entre destinos
 const dataCmp = ref<{ source: Target | null; table: string } | null>(null) // comparar datos de tablas
@@ -1001,6 +1009,7 @@ async function switchConn() {
 }
 
 onMounted(() => {
+  void openPendingCopy(false)
   loadHistory().then(h => { history.value = h })
   watchTheme(() => monaco.editor.setTheme(monacoTheme()))
   editor = monaco.editor.create(host.value!, {
@@ -1188,6 +1197,7 @@ const menus = computed(() => {
         { label: 'Variables binarias (imágenes, archivos)…', action: () => (showBinVars.value = true) },
         { label: 'Monitor de actividad…', disabled: !connected.value, action: () => (showMonitor.value = true) },
         { label: 'Asistente (Claude)…', hint: 'Ctrl+Shift+A', action: () => (showAssistant.value = !showAssistant.value) },
+        { label: 'Retomar copia pendiente…', action: () => void openPendingCopy(true) },
         { label: 'Comparar esquemas…', action: () => (schemaCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null }) },
       ],
     },
@@ -1461,7 +1471,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     </header>
     <DataCompare v-if="dataCmp" :source="dataCmp.source" :table="dataCmp.table" @close="dataCmp = null; editor.focus()" @open="sql => { dataCmp = null; openTab(sql) }" />
     <CompareResults v-if="showCmpResults" :entries="cmpEntries" @close="showCmpResults = false; editor.focus()" />
-    <CopyDb v-if="copyDb" ref="copyRef" :source="copyDb" @close="copyDb = null; editor.focus()" />
+    <CopyDb v-if="copyDb" ref="copyRef" :source="copyDb" :resume="copyResume ?? undefined" @close="copyDb = null; copyResume = null; editor.focus()" />
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @newtab="l => { showTargets = false; openTab('', undefined, { multi: l, title: `Multi (${l.length})` }) }" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />

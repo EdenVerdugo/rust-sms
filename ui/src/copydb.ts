@@ -103,20 +103,14 @@ export function whereError(filter: string): string | null {
   return w.length ? `Un filtro solo puede leer datos (${w[0].what}).` : null
 }
 
-/** INSERT de las filas leídas (columnas en el orden de `copyCols`), partidos por cantidad y tamaño. Con IDENTITY se inserta el valor original. */
+/** INSERT de las filas leídas (columnas en el orden de `copyCols`), partidos por cantidad y tamaño. Van sin transacción: `pageBatches` los agrupa y envuelve. */
 export function insertSql(m: TableDdl, rows: Value[][], types: string[], perStmt = INSERT_ROWS): string[] {
   perStmt = Math.min(MAX_STMT_ROWS, Math.max(1, perStmt))
-  const cols = copyCols(m)
-  const tbl = fullName(m.schema, m.name)
-  const head = `INSERT INTO ${tbl} (${cols.map(c => q(c.name)).join(', ')}) VALUES\n`
-  const identity = cols.some(c => c.identity)
+  const head = `INSERT INTO ${fullName(m.schema, m.name)} (${copyCols(m).map(c => q(c.name)).join(', ')}) VALUES\n`
   const out: string[] = []
   let cur: string[] = [], size = 0
   const flush = () => {
-    if (!cur.length) return
-    const ins = head + cur.join(',\n') + ';'
-    // IDENTITY_INSERT es de la sesión: si el INSERT falla debe quedar en OFF o la tabla siguiente se rechaza
-    out.push(identity ? `BEGIN TRY\nSET IDENTITY_INSERT ${tbl} ON;\n${ins}\nSET IDENTITY_INSERT ${tbl} OFF;\nEND TRY\nBEGIN CATCH\nDECLARE @e nvarchar(2048) = ERROR_MESSAGE();\nSET IDENTITY_INSERT ${tbl} OFF;\nRAISERROR(N'%s', 16, 1, @e);\nEND CATCH` : ins)
+    if (cur.length) out.push(head + cur.join(',\n') + ';')
     cur = []; size = 0
   }
   for (const r of rows) {
@@ -126,6 +120,61 @@ export function insertSql(m: TableDdl, rows: Value[][], types: string[], perStmt
   }
   flush()
   return out
+}
+
+export const BATCH_TX_CHARS = 8_000_000 // tamaño máximo (texto SQL) de una transacción de carga
+
+/**
+ * Envuelve INSERT en UNA transacción: o entran todos o ninguno (si la conexión muere a mitad, el servidor revierte). Así lo que hay en el destino es siempre
+ * un prefijo ordenado de lo copiado y retomar parte de la llave máxima del destino. Con IDENTITY se inserta el valor original y se deja en OFF aunque falle.
+ */
+export function wrapPage(m: TableDdl, stmts: string[]): string {
+  const tbl = fullName(m.schema, m.name)
+  const identity = copyCols(m).some(c => c.identity)
+  const id = (on: string) => (identity ? `SET IDENTITY_INSERT ${tbl} ${on};\n` : '')
+  return `SET XACT_ABORT ON;\nBEGIN TRY\nBEGIN TRAN;\n${id('ON')}${stmts.join('\n')}\n${id('OFF')}COMMIT TRAN;\nEND TRY\nBEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRAN;\n${id('OFF')}DECLARE @e nvarchar(2048) = ERROR_MESSAGE(), @n int = ERROR_NUMBER();\nRAISERROR(N'Msg %d: %s', 16, 1, @n, @e);\nEND CATCH;\nSET XACT_ABORT OFF;`
+}
+
+/** Las filas de una página como transacciones de a lo sumo `maxChars` caracteres, en el orden de las filas. */
+export function pageBatches(m: TableDdl, rows: Value[][], types: string[], perStmt = INSERT_ROWS, maxChars = BATCH_TX_CHARS): string[] {
+  const out: string[] = []
+  let cur: string[] = [], size = 0
+  for (const st of insertSql(m, rows, types, perStmt)) {
+    if (cur.length && size + st.length > maxChars) { out.push(wrapPage(m, cur)); cur = []; size = 0 }
+    cur.push(st); size += st.length
+  }
+  if (cur.length) out.push(wrapPage(m, cur))
+  return out
+}
+
+/** Valores de la llave más alta ya copiada al destino (en el orden de `keys`): desde ahí se retoma. */
+export const maxKeySql = (m: TableDdl, keys: string[]) => `SELECT TOP (1) ${keys.map(q).join(', ')} FROM ${fullName(m.schema, m.name)} ORDER BY ${keys.map(k => `${q(k)} DESC`).join(', ')}`
+
+/** Vacía la tabla del destino (TRUNCATE; si no se puede, DELETE) para volver a copiarla desde cero. */
+export const emptyTableSql = (m: TableDdl) => {
+  const t = fullName(m.schema, m.name)
+  return `BEGIN TRY\nTRUNCATE TABLE ${t};\nEND TRY\nBEGIN CATCH\nDELETE FROM ${t};\nEND CATCH`
+}
+
+/**
+ * Llave con la que se puede retomar una tabla a la mitad leyendo el destino (`pageKey` sin columnas de texto, cuyo orden depende de la colación del destino, ni
+ * enmascaradas, cuyo valor en el destino ya no es el del origen). null = al retomar se vacía la tabla y se copia desde cero.
+ */
+export function resumeKey(m: TableDdl, masked: Set<string>): string[] | null {
+  const keys = pageKey(m)
+  const byName = new Map(m.columns.map(c => [c.name, c]))
+  return keys && keys.every(k => !masked.has(k) && !/char|text|xml/i.test(byName.get(k)?.type ?? 'char')) ? keys : null
+}
+
+/** Generador pseudoaleatorio con semilla (mulberry32): la misma semilla da la misma secuencia. */
+export function seededRand(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
 }
 
 /** CREATE SCHEMA si falta (dbo siempre existe). */

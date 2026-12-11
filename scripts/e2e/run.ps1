@@ -22,7 +22,7 @@ $data = Join-Path $env:APPDATA 'dev.rustsms.app'
 $bak = Join-Path $env:TEMP ('smsapp-e2e-bak-' + (Get-Random))
 $udf = Join-Path $env:TEMP ('smsapp-cdp-' + (Get-Random)) # carpeta nueva por ejecución: una anterior en uso impide abrir el puerto
 New-Item -ItemType Directory -Force $bak | Out-Null
-foreach ($f in 'profiles.json', 'session.json', 'snippets.json', 'assistant_history.json') { if (Test-Path (Join-Path $data $f)) { Copy-Item (Join-Path $data $f) $bak } }
+foreach ($f in 'profiles.json', 'session.json', 'snippets.json', 'assistant_history.json', 'copyjob.json') { if (Test-Path (Join-Path $data $f)) { Copy-Item (Join-Path $data $f) $bak } }
 # UTF-8 sin BOM: el BOM de Set-Content -Encoding UTF8 (PowerShell 5.1) hace que la app no lea el JSON
 function Write-Utf8($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
@@ -58,6 +58,7 @@ try {
   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9334'
   $env:WEBVIEW2_USER_DATA_FOLDER = $udf
   $env:E2E_PROFILE = $Profile
+  $env:E2E_EXE = $exePath
   Start-Process $exePath | Out-Null
   $ok = $false
   for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
@@ -75,9 +76,10 @@ finally {
   # solo sms-app.exe: otras apps comparten msedgewebview2.exe
   Stop-Process -Name sms-app -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 2
-  foreach ($f in 'profiles.json', 'session.json', 'snippets.json', 'assistant_history.json') {
+  foreach ($f in 'profiles.json', 'session.json', 'snippets.json', 'assistant_history.json', 'copyjob.json') {
     if (Test-Path (Join-Path $bak $f)) { Copy-Item (Join-Path $bak $f) $data -Force }
     elseif ($f -eq 'snippets.json' -and $Script -eq 'snippets.mjs') { Remove-Item (Join-Path $data $f) -Force -ErrorAction SilentlyContinue } # no existía antes: se quita el de prueba
+    elseif ($f -eq 'copyjob.json' -and $Script -like 'copy*') { Remove-Item (Join-Path $data $f) -Force -ErrorAction SilentlyContinue } # la prueba crea su trabajo pendiente: no debe quedar
     elseif ($f -eq 'assistant_history.json' -and $Script -like 'assistant*') { Remove-Item (Join-Path $data $f) -Force -ErrorAction SilentlyContinue }
   }
   Remove-Item $udf, $bak -Recurse -Force -ErrorAction SilentlyContinue
