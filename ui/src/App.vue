@@ -305,6 +305,17 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
 
 const flash = (m: string) => { const t = cur.value; if (t) { t.msg = m; t.err = false } } // mensaje breve en la barra de estado
 
+async function copyText(text: string, ok: string) {
+  try { await navigator.clipboard.writeText(text); flash(ok) } catch { flash('No se pudo copiar') }
+}
+function copyResults() {
+  const s = res.value?.sets[res.value.sel]
+  if (!s) return
+  const cell = (v: unknown) => (v === null || v === undefined ? 'NULL' : String(v).replace(/[\t\r\n]+/g, ' '))
+  const lines = [s.columns.join('\t'), ...s.rows.slice(0, s.n).map(r => r.map(cell).join('\t'))]
+  void copyText(lines.join('\n'), `${s.n} filas copiadas`)
+}
+
 // archivos recientes (el menú "Recientes")
 const recent = ref<string[]>(loadRecent())
 const touchRecent = (p: string) => { recent.value = addRecent(recent.value, p); saveRecent(recent.value) }
@@ -795,6 +806,7 @@ const targetLabel = (g: Target) => `${profileNames.value[g.profileId] ?? g.profi
 
 const schemaCmp = ref<{ source: Target | null } | null>(null) // comparar esquemas
 const copyDb = ref<Target | null>(null) // copiar una base a otra conexión
+const copyRef = ref<InstanceType<typeof CopyDb> | null>(null) // si hay una copia (quizá en segundo plano), el menú la vuelve a abrir en vez de iniciar otra
 const showCmpResults = ref(false) // comparar resultados entre destinos
 const dataCmp = ref<{ source: Target | null; table: string } | null>(null) // comparar datos de tablas
 // destinos de la pestaña que ya tienen resultado (sin error): lo que se puede comparar
@@ -1449,7 +1461,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     </header>
     <DataCompare v-if="dataCmp" :source="dataCmp.source" :table="dataCmp.table" @close="dataCmp = null; editor.focus()" @open="sql => { dataCmp = null; openTab(sql) }" />
     <CompareResults v-if="showCmpResults" :entries="cmpEntries" @close="showCmpResults = false; editor.focus()" />
-    <CopyDb v-if="copyDb" :source="copyDb" @close="copyDb = null; editor.focus()" />
+    <CopyDb v-if="copyDb" ref="copyRef" :source="copyDb" @close="copyDb = null; editor.focus()" />
     <SchemaCompare v-if="schemaCmp" :source="schemaCmp.source" @close="schemaCmp = null; editor.focus()" @open="sql => { schemaCmp = null; openTab(sql) }" />
     <MultiTargets v-if="showTargets" :targets="cur?.multi?.targets ?? []" :multi="!!cur?.multi" @apply="applyTargets" @newtab="l => { showTargets = false; openTab('', undefined, { multi: l, title: `Multi (${l.length})` }) }" @clear="applyTargets([])" @close="showTargets = false; editor.focus()" />
     <PromptDialog v-if="pwPrompt" :title="pwPrompt.title" label="Contraseña (solo se recuerda en esta sesión)" value="" secret ok="Conectar" @submit="v => { pwPrompt!.resolve(v); pwPrompt = null }" @cancel="pwPrompt!.resolve(null); pwPrompt = null" />
@@ -1482,7 +1494,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           <Explorer
             v-show="!folded.has(sv.id) || servers.length < 2" :ref="(el: any) => (el ? explorers.set(sv.id, el) : explorers.delete(sv.id))" :connected="connected" :conn-key="sv.id" :profile="sv.id === primaryId ? '' : sv.id" :prod="!!sv.prod" :server="sv.name"
             @open="(sql, db) => openTab(sql, db, { server: asServer(sv.id) })" @export-table="(sql, db, name) => (exportJob = { sql, db, name, profile: asServer(sv.id) ?? undefined })"
-            @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })" @copy-db="db => (copyDb = { profileId: sv.id, db })"
+            @dbs="v => (dbsBy[sv.id] = v)" @collapse="setCollapsed(true)" @compare="db => (schemaCmp = { source: { profileId: sv.id, db } })" @copy-db="db => (copyDb ? copyRef?.expand() : (copyDb = { profileId: sv.id, db }))"
             @compare-data="(db, table) => (dataCmp = { source: { profileId: sv.id, db }, table })" @dragmove="onDragMove" @dragdrop="onDragDrop"
           />
         </div>
@@ -1550,7 +1562,9 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             </template>
             <span v-else class="muted">Resultados</span>
             <span class="sp" />
+            <button v-if="res?.view === 'msgs' && res.msgs.length" class="ghost" title="Copiar el texto de todos los mensajes" @click="copyText(res.msgs.map(m => m.text).join('\n'), 'Mensajes copiados')">⧉ Copiar mensajes</button>
             <template v-if="res?.sets[res.sel]">
+              <button v-if="res.view === 'grid'" class="ghost" title="Copiar toda la lista de resultados con encabezados (separado por tabulaciones)" @click="copyResults">⧉ Copiar todo</button>
               <span class="muted">Exportar</span>
               <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
               <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>

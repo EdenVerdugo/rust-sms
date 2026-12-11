@@ -45,8 +45,17 @@ try {
     if (newName) await setVal(`${DLG}.querySelector('.newdb')`, newName)
     await sleep(200)
   }
-  const go = async () => {
-    await c.ev(`[...${DLG}.querySelectorAll('button')].find(b => b.textContent.trim() === 'Copiar').click()`)
+  const btn = text => `[...${DLG}.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(text)})`
+  const go = async ({ mini = false, batch = '' } = {}) => {
+    if (batch) await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[2]`, batch)
+    await c.ev(`${btn('Copiar')}.click()`)
+    if (mini) {
+      await c.waitFor(`${DLG}.querySelector('.status')?.innerText.startsWith('Copiando')`, 60000)
+      await c.ev(`${btn('Segundo plano')}.click()`)
+      await sleep(300)
+      check('segundo plano: queda la tarjeta y desaparece el modal', (await c.ev(`!!document.querySelector('.mini') && getComputedStyle(document.querySelector('.overlay')).display === 'none'`)))
+      check('segundo plano: se puede seguir trabajando (nada tapa la barra de pestañas)', await c.ev(`(() => { const p = document.querySelector('.plus').getBoundingClientRect(); const e = document.elementFromPoint(p.left + p.width / 2, p.top + p.height / 2); return !!e && !!e.closest('.plus') })()`))
+    }
     // mientras corre se muestrea el diálogo: el estado y la barra deben ir cambiando (no congelarse)
     const seen = new Set(), widths = new Set()
     const t0 = Date.now()
@@ -54,11 +63,17 @@ try {
       const s = await c.ev(`(() => { const d = ${DLG}; if (!d) return null; return JSON.stringify({ done: [...d.querySelectorAll('button')].some(b => b.textContent.trim() === 'Cerrar'), st: d.querySelector('.status')?.innerText ?? '', w: d.querySelector('.bar i')?.style.width ?? '' }) })()`)
       const o = JSON.parse(s)
       if (o.done) break
-      seen.add(o.st.replace(/[d.,]+/g, '#')); widths.add(o.w); if (o.st) states.add(o.st)
+      if (mini && !(await c.ev(`!!document.querySelector('.mini')`))) throw new Error('la tarjeta desapareció antes de terminar')
+      seen.add(o.st.replace(/[\d.,]+/g, '#')); widths.add(o.w); if (o.st) states.add(o.st)
       await sleep(150)
     }
     console.log('estados distintos vistos:', states.size, '· anchos de barra distintos:', widths.size)
     lastWidths = widths.size
+    if (mini) {
+      check('segundo plano: al terminar la tarjeta lo indica', /Sin errores|aviso/.test(await c.ev(`document.querySelector('.mini').innerText`)))
+      await c.ev(`${btn('Ver registro')}.click()`)
+      await c.waitFor(`document.querySelector('.overlay .log')`)
+    }
     const log = await c.ev(`${DLG}.querySelector('.log').innerText`)
     const status = await c.ev(`${DLG}.querySelector('.status').innerText + ' | ' + [...${DLG}.querySelectorAll('.okm,.err')].map(e => e.innerText).join(' ')`)
     console.log('---- registro ----\n' + log + '\n' + status + '\n------------------')
@@ -69,10 +84,28 @@ try {
 
   // 1. copia a una base nueva
   await open()
-  check('el diálogo lista las tablas del origen', (await c.ev(`${DLG}.querySelectorAll('.trow').length`)) === TABLES)
+  check('el diálogo lista las tablas del origen', (await c.ev(`${DLG}.querySelectorAll('.trow:not(.thead)').length`)) === TABLES)
+  check('la lista de tablas es visible (alto suficiente, no se encoge)', (await c.ev(`${DLG}.querySelector('.tables').getBoundingClientRect().height`)) >= 110)
   check('el botón Copiar está deshabilitado sin destino', await c.ev(`[...${DLG}.querySelectorAll('button')].find(b => b.textContent.trim() === 'Copiar').disabled`))
+  const info = await c.ev(`${DLG}.querySelector('.info')?.innerText ?? ''`)
+  console.log('info:', info.split(String.fromCharCode(10)).join(' | '))
+  check('muestra tamaño y contenido de la base', /Tamaño/.test(info) && /tablas/.test(info) && /Colación/.test(info) && /Más grandes/.test(info), info.slice(0, 200))
+  check('el lote recomendado viene puesto', (await c.ev(`${DLG}.querySelectorAll('.opts input[type=text]')[2].value`)) === '1000')
+  await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[2]`, '5')
   await pickDst(null, DST)
-  const r1 = await go()
+  check('un lote inválido deshabilita Copiar y lo explica', (await c.ev(`${btn('Copiar')}.disabled && ${DLG}.innerText.includes('tamaño de lote')`)))
+  // minimizar durante la configuración: el modal se oculta, se puede trabajar detrás y al volver todo sigue como estaba
+  const MARK = 'zzmarca'
+  await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[0]`, MARK)
+  await c.ev(`document.querySelector('.dialog [aria-label="Minimizar"]').click()`)
+  await sleep(300)
+  check('minimizar en la configuración: tarjeta «sin iniciar» y modal oculto', await c.ev(`(() => { const m = document.querySelector('.mini'); return !!m && /sin iniciar/.test(m.innerText) && getComputedStyle(document.querySelector('.overlay')).display === 'none' })()`))
+  check('minimizar en la configuración: se puede seguir trabajando', await c.ev(`(() => { const p = document.querySelector('.plus').getBoundingClientRect(); const e = document.elementFromPoint(p.left + p.width / 2, p.top + p.height / 2); return !!e && !!e.closest('.plus') })()`))
+  await c.ev(`[...document.querySelectorAll('.mini button')].find(b => b.textContent.trim() === 'Continuar').click()`)
+  await sleep(300)
+  check('al continuar se conserva lo configurado (destino y opciones)', await c.ev(`!document.querySelector('.mini') && ${DLG}.querySelectorAll('select')[1].value !== '' && ${DLG}.querySelector('.newdb').value === ${JSON.stringify(DST)} && ${DLG}.querySelectorAll('.opts input[type=text]')[0].value === ${JSON.stringify(MARK)}`))
+  await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[0]`, 'tel, cel, movil, phone, mail, correo')
+  const r1 = await go({ mini: true, batch: '1000' })
   check('copia 1 sin avisos', /Sin errores/.test(r1.status), r1.status)
   check('el progreso avanzó mientras copiaba (no se congeló)', states.size >= 10 && lastWidths >= 5, `estados=${states.size} anchos=${lastWidths}`)
 
@@ -86,7 +119,28 @@ try {
   await open()
   await pickDst(DST, '')
   await c.ev(`${DLG}.querySelector('.opts input[type=checkbox]').click()`)
-  const r3 = await go()
+  // filtros WHERE por tabla (la copia 3 reemplaza): un filtro inválido se rechaza, uno válido cuenta y limita lo copiado
+  const rowOf = name => `[...${DLG}.querySelectorAll('.trow')].find(r => r.textContent.includes(${JSON.stringify(name)}))`
+  const setFilter = async (name, w) => {
+    if (!(await c.ev(`!!${rowOf(name)}.nextElementSibling?.classList.contains('wrow')`))) await c.ev(`${rowOf(name)}.querySelector('.fbtn').click()`)
+    await sleep(150)
+    await setVal(`${rowOf(name)}.nextElementSibling.querySelector('input')`, w)
+    await c.ev(`[...${rowOf(name)}.nextElementSibling.querySelectorAll('button')].find(b => b.textContent.includes('Probar')).click()`)
+    await sleep(900)
+    return c.ev(`${rowOf(name)}.nextElementSibling.innerText`)
+  }
+  const bad = await setFilter('dbo.Cliente', 'Id < 100; DROP TABLE dbo.Cliente')
+  check('un filtro con «;» se rechaza', /sin «;»/.test(bad), bad)
+  check('un filtro rechazado deshabilita Copiar', await c.ev(`${btn('Copiar')}.disabled`))
+  const bad2 = await setFilter('dbo.Cliente', 'ColumnaQueNoExiste = 1')
+  check('una columna inexistente la detecta el servidor al probar', /ColumnaQueNoExiste|Invalid column|inválido|no es válid/i.test(bad2), bad2)
+  const ok1 = await setFilter('dbo.Cliente', 'Id < 100')
+  check('Probar y contar: 18 de 4.501 filas', /18 de 4[,.]501/.test(ok1), ok1)
+  await setFilter('ven.Pedido', 'ClienteId IN (SELECT Id FROM dbo.Cliente WHERE Id < 100)')
+  check('el total A copiar refleja los filtros', /2 con filtro/.test(await c.ev(`${DLG}.querySelector('.tsum').innerText`)), await c.ev(`${DLG}.querySelector('.tsum').innerText`))
+  if (process.env.E2E_SHOT) await c.shot(process.env.E2E_SHOT)
+  const r3 = await go({ batch: '500' })
+  check('el registro marca las tablas con filtro', (r3.log.match(/con filtro/g) ?? []).length === 2, r3.log)
   check('copia 3 (reemplazar) sin avisos', /Sin errores/.test(r3.status), r3.status)
 } catch (e) {
   console.error(e); failed++

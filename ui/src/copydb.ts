@@ -2,24 +2,32 @@
 // Este módulo arma el T-SQL; puro y sin DOM: se prueba con Node. La orquestación (conexiones, progreso, errores) está en CopyDb.vue.
 import type { Value } from './api.ts'
 import { literal } from './gridedit.ts'
+import { writeFindings } from './readonly.ts'
 import type { Module } from './schemacmp.ts'
 import { fullName, type ColDdl, type TableDdl } from './scriptgen.ts'
 
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const lit = (s: string) => s.replace(/'/g, "''")
 
-export const PAGE = 2000 // filas por lectura paginada
-export const INSERT_ROWS = 500 // filas por INSERT (el máximo de VALUES es 1000)
+export const PAGE = 1000 // lote recomendado: filas por lectura paginada y por INSERT
+export const MAX_STMT_ROWS = 1000 // máximo de filas en un INSERT … VALUES
+export const INSERT_ROWS = PAGE
+export const MIN_BATCH = 10, MAX_BATCH = 20000
 const MAX_CHARS = 1_000_000 // tamaño de un INSERT: con blobs grandes se parte antes
-export const LOB_PAGE = 100 // filas por página si la tabla tiene columnas grandes (imágenes, texto largo, xml)
 export const BATCH_CHARS = 2_000_000 // al leer en streaming: se escribe al juntar ~esto, aunque falten filas para una página
 
 /** Columnas que se copian: no las calculadas ni rowversion (el servidor las genera). */
 export const copyCols = (m: TableDdl): ColDdl[] => m.columns.filter(c => !c.computed && !/^(timestamp|rowversion)$/i.test(c.type))
 
 const isLob = (t: string) => /\(max\)|^(image|text|ntext|xml)$/i.test(t)
-/** Filas por página: pocas si hay columnas grandes, para no traer cientos de MB de una vez. */
-export const pageSize = (m: TableDdl) => (copyCols(m).some(c => isLob(c.type)) ? LOB_PAGE : PAGE)
+/** Filas por página con el lote elegido: la décima parte si hay columnas grandes, para no traer cientos de MB de una vez. */
+export const pageSize = (m: TableDdl, batch = PAGE) => (copyCols(m).some(c => isLob(c.type)) ? Math.max(MIN_BATCH, Math.round(batch / 10)) : batch)
+
+/** Lote válido (entero entre MIN_BATCH y MAX_BATCH) o null. */
+export const parseBatch = (s: string) => (/^\d+$/.test(s.trim()) && Number(s) >= MIN_BATCH && Number(s) <= MAX_BATCH ? Number(s) : null)
+
+/** "1.2 GB", "340 MB" o "12 KB" a partir de megabytes. */
+export const fmtSize = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(mb >= 10240 ? 0 : 1)} GB` : mb >= 1 ? `${Math.round(mb)} MB` : `${Math.round(mb * 1024)} KB`)
 
 /** Tamaño aproximado de una fila (caracteres de sus textos y binarios en hexadecimal). */
 export const rowChars = (r: Value[]) => r.reduce<number>((a, v) => a + (typeof v === 'string' ? v.length : 8), 0)
@@ -36,19 +44,68 @@ export function pageKey(m: TableDdl): string[] | null {
 }
 
 /** SELECT de una página. `last` = valores y tipos (categorías) de la llave de la última fila leída; sin él, la primera página. */
-export function pageSql(m: TableDdl, keys: string[] | null, last: { values: Value[]; types: string[] } | null, top?: number): string {
+export function pageSql(m: TableDdl, keys: string[] | null, last: { values: Value[]; types: string[] } | null, top?: number, filter?: string): string {
   const cols = copyCols(m).map(c => q(c.name)).join(', ')
   const from = `FROM ${fullName(m.schema, m.name)}`
   const t = top ? `TOP (${top}) ` : ''
-  if (!keys) return `SELECT ${t}${cols} ${from}`
+  const user = filter?.trim() ? `(${filter.trim()})` : '' // el filtro del usuario, ya validado con whereError (paréntesis balanceados: no puede romper el AND de la llave)
+  if (!keys) return `SELECT ${t}${cols} ${from}${user ? ` WHERE ${user}` : ''}`
   // comparación lexicográfica de la llave compuesta: (a > x) OR (a = x AND b > y) …
   const eq = (i: number) => `${q(keys[i])} = ${literal(last!.values[i], last!.types[i])}`
-  const where = last ? ' WHERE ' + keys.map((k, i) => '(' + [...keys.slice(0, i).map((_, j) => eq(j)), `${q(k)} > ${literal(last.values[i], last.types[i])}`].join(' AND ') + ')').join(' OR ') : ''
+  const after = last ? keys.map((k, i) => '(' + [...keys.slice(0, i).map((_, j) => eq(j)), `${q(k)} > ${literal(last.values[i], last.types[i])}`].join(' AND ') + ')').join(' OR ') : ''
+  const where = user && after ? ` WHERE ${user} AND (${after})` : user ? ` WHERE ${user}` : after ? ` WHERE ${after}` : ''
   return `SELECT ${t}${cols} ${from}${where} ORDER BY ${keys.map(q).join(', ')}`
 }
 
+/** Filas que cumplen el filtro (para estimar lo que se copiará). */
+export const countSql = (m: TableDdl, filter: string) => `SELECT COUNT_BIG(*) FROM ${fullName(m.schema, m.name)} WHERE (${filter.trim()})`
+
+/**
+ * Pista cuando el servidor dice «nombre de columna no válido» (Msg 207): qué columnas tiene de verdad la tabla en el origen y, si el nombre escrito solo difiere
+ * en mayúsculas de una columna real, cuál es (en una base con colación sensible a mayúsculas, _CS_, «fechafactura» no es «FechaFactura»).
+ */
+export function columnHint(filter: string, columns: string[], caseSensitive: boolean): string {
+  const words = filter.replace(/'(?:[^']|'')*'/g, ' ').match(/[A-Za-zÀ-ÿ_][\wÀ-ÿ$#@]*/g) ?? []
+  const byLower = new Map(columns.map(c => [c.toLowerCase(), c]))
+  const wrongCase = [...new Set(words)].flatMap(w => { const c = byLower.get(w.toLowerCase()); return c && c !== w ? [[w, c]] : [] })
+  const cols = `Columnas de esta tabla en el origen: ${columns.slice(0, 40).join(', ')}${columns.length > 40 ? `… (${columns.length})` : ''}.`
+  if (!wrongCase.length) return cols
+  const fix = wrongCase.map(([w, c]) => `«${w}» se llama «${c}»`).join('; ')
+  return `${fix}${caseSensitive ? ': esta base distingue mayúsculas, escríbelo exacto.' : '.'} ${cols}`
+}
+
+/** Validación del servidor sin traer filas: falla si el filtro no compila (columna inexistente, tipos incompatibles…). */
+export const probeSql = (m: TableDdl, filter: string) => `SELECT TOP (0) 1 AS x FROM ${fullName(m.schema, m.name)} WHERE (${filter.trim()})`
+
+/**
+ * Revisa un filtro WHERE escrito a mano antes de usarlo: una sola condición (sin ; ni comentarios), comillas y paréntesis balanceados (si no, rompería el
+ * AND de la paginación y la copia no terminaría) y sin sentencias que escriban datos (reutiliza el detector del modo solo lectura). null = válido o vacío.
+ */
+export function whereError(filter: string): string | null {
+  const t = filter.trim()
+  if (!t) return null
+  let depth = 0, i = 0
+  const skip = (close: string) => { // salta un literal o identificador entre `close`; ese carácter duplicado es un escape
+    for (i++; i < t.length; i++) { if (t[i] === close) { if (t[i + 1] === close) i++; else return true } }
+    return false
+  }
+  while (i < t.length) {
+    const c = t[i]
+    if (c === "'" || c === '"' || c === '[') { if (!skip(c === '[' ? ']' : c)) return c === '[' ? 'Corchete sin cerrar.' : 'Comilla sin cerrar.'; i++; continue }
+    if (c === ';') return 'Escribe una sola condición: sin «;».'
+    if ((c === '-' && t[i + 1] === '-') || (c === '/' && t[i + 1] === '*')) return 'No uses comentarios (-- ni /* */).'
+    if (c === '(') depth++
+    else if (c === ')' && --depth < 0) return 'Hay un «)» sin su «(».'
+    i++
+  }
+  if (depth) return 'Falta cerrar un «(».'
+  const w = writeFindings(`SELECT 1 FROM t WHERE ${t}`)
+  return w.length ? `Un filtro solo puede leer datos (${w[0].what}).` : null
+}
+
 /** INSERT de las filas leídas (columnas en el orden de `copyCols`), partidos por cantidad y tamaño. Con IDENTITY se inserta el valor original. */
-export function insertSql(m: TableDdl, rows: Value[][], types: string[]): string[] {
+export function insertSql(m: TableDdl, rows: Value[][], types: string[], perStmt = INSERT_ROWS): string[] {
+  perStmt = Math.min(MAX_STMT_ROWS, Math.max(1, perStmt))
   const cols = copyCols(m)
   const tbl = fullName(m.schema, m.name)
   const head = `INSERT INTO ${tbl} (${cols.map(c => q(c.name)).join(', ')}) VALUES\n`
@@ -64,7 +121,7 @@ export function insertSql(m: TableDdl, rows: Value[][], types: string[]): string
   }
   for (const r of rows) {
     const v = '(' + r.map((x, i) => literal(x, types[i])).join(', ') + ')'
-    if (cur.length >= INSERT_ROWS || (cur.length && size + v.length > MAX_CHARS)) flush()
+    if (cur.length >= perStmt || (cur.length && size + v.length > MAX_CHARS)) flush()
     cur.push(v); size += v.length
   }
   flush()
@@ -111,4 +168,15 @@ export function makeMasker(rand: () => number = Math.random): (v: Value) => Valu
   perm(D).forEach((c, i) => map.set(D[i], c))
   perm(L).forEach((c, i) => { map.set(L[i], c); map.set(L[i].toUpperCase(), c.toUpperCase()) })
   return v => (typeof v === 'string' ? v.replace(/\p{L}|\d/gu, c => map.get(c) ?? 'x') : v)
+}
+
+// ---------- orden de la lista de tablas ----------
+
+export type SortKey = 'name' | 'rows' | 'mb'
+/** Copia ordenada por nombre (esquema.tabla, sin distinguir mayúsculas), filas o peso. `dir`: 1 ascendente, -1 descendente; con filas o peso, el empate se resuelve por nombre ascendente. */
+export function sortTables<T extends { ddl: { schema: string; name: string }; count: number; mb: number }>(list: T[], key: SortKey, dir: 1 | -1): T[] {
+  const name = (r: T) => `${r.ddl.schema}.${r.ddl.name}`.toLowerCase()
+  const byName = (a: T, b: T) => (name(a) < name(b) ? -1 : name(a) > name(b) ? 1 : 0)
+  const num = (r: T) => (key === 'rows' ? r.count : r.mb)
+  return [...list].sort((a, b) => (key === 'name' ? dir * byName(a, b) : dir * (num(a) - num(b)) || byName(a, b)))
 }

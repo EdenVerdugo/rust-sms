@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Pruebas de copydb.ts (T-SQL para copiar una base entre conexiones). Ejecutar: npm test
 import assert from 'node:assert/strict'
-import { INSERT_ROWS, LOB_PAGE, PAGE, dropTableSql, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
+import { INSERT_ROWS, MAX_STMT_ROWS, PAGE, dropTableSql, fmtSize, columnHint, countSql, parseBatch, probeSql, sortTables, whereError, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
 import type { TableDdl } from './scriptgen.ts'
 
 const col = (name: string, type: string, o: Partial<TableDdl['columns'][0]> = {}) => ({ name, type, nullable: false, identity: null, computed: null, defaultName: null, defaultDef: null, collation: null, ...o })
@@ -34,10 +34,19 @@ assert.deepEqual(plain, ["INSERT INTO [dbo].[Cli] ([A]) VALUES\n(N'ñ');"])
 assert.deepEqual(insertSql(t, [], []), [])
 
 // tamaño de página: pocas filas con columnas grandes (imágenes, max, xml)
+const LOB_PAGE = PAGE / 10
 assert.equal(pageSize(t), LOB_PAGE) // t tiene una columna xml
 assert.equal(pageSize({ ...t, columns: [col('A', 'int'), col('B', 'nvarchar(50)')] }), PAGE)
 assert.equal(pageSize({ ...t, columns: [col('A', 'varbinary(max)')] }), LOB_PAGE)
 assert.equal(pageSize({ ...t, columns: [col('A', 'image')] }), LOB_PAGE)
+assert.equal(pageSize({ ...t, columns: [col('A', 'image')] }, 5000), 500) // la décima parte del lote elegido
+assert.equal(pageSize({ ...t, columns: [col('A', 'image')] }, 20), 10) // con un mínimo
+assert.equal(pageSize({ ...t, columns: [col('A', 'int')] }, 250), 250)
+assert.equal(parseBatch('1000'), 1000); assert.equal(parseBatch(' 10 '), 10); assert.equal(parseBatch('9'), null); assert.equal(parseBatch('20001'), null); assert.equal(parseBatch('1e3'), null); assert.equal(parseBatch(''), null)
+assert.deepEqual([fmtSize(0.25), fmtSize(0), fmtSize(340.4), fmtSize(1536), fmtSize(20480)], ['256 KB', '0 KB', '340 MB', '1.5 GB', '20 GB'])
+assert.equal(insertSql(t, rows, ['int', 'string', 'xml'], 100).length, Math.ceil((INSERT_ROWS + 1) / 100)) // filas por INSERT elegidas
+assert.equal(insertSql(t, rows, ['int', 'string', 'xml'], 99999).length, 2) // tope de VALUES
+assert.ok(MAX_STMT_ROWS <= 1000)
 assert.equal(rowChars([1, 'abc', null, '0x00ff']), 8 + 3 + 8 + 6)
 
 // utilidades
@@ -60,5 +69,36 @@ assert.equal(mask(42), 42)
 assert.equal(mask('ñ'), 'x')
 const m2 = makeMasker()
 assert.equal(new Set([...'0123456789'].map(c => m2(c))).size, 10) // la permutación es biyectiva
+
+// orden de la lista de tablas
+const T = (schema: string, name: string, count: number, mb: number) => ({ ddl: { schema, name }, count, mb })
+const lst = [T('dbo', 'b', 5, 1), T('dbo', 'A', 50, 1), T('ven', 'c', 5, 9), T('dbo', 'd', 0, 0)]
+const names = (k: 'name' | 'rows' | 'mb', d: 1 | -1) => sortTables(lst, k, d).map(r => r.ddl.name).join('')
+assert.equal(names('name', 1), 'Abdc'); assert.equal(names('name', -1), 'cdbA') // por esquema.tabla: dbo.a, dbo.b, dbo.d, ven.c
+assert.equal(names('rows', -1), 'Abcd') // 50, luego 5 y 5 por nombre (b antes que c), y 0
+assert.equal(names('rows', 1), 'dbcA')
+assert.equal(names('mb', -1), 'cAbd') // 9, luego 1 y 1 por nombre (A antes que b)
+assert.equal(lst[0].ddl.name, 'b') // no modifica la lista original
+
+// filtro WHERE por tabla: se combina con la paginación y se valida
+assert.equal(pageSql(t, ['Id'], null, 10, "Activo = 1"), 'SELECT TOP (10) [Id], [Telefono], [Nota] FROM [dbo].[Cli] WHERE (Activo = 1) ORDER BY [Id]')
+assert.equal(pageSql(t, ['Id'], { values: [5], types: ['int'] }, 10, ' Activo = 1 '), 'SELECT TOP (10) [Id], [Telefono], [Nota] FROM [dbo].[Cli] WHERE (Activo = 1) AND (([Id] > 5)) ORDER BY [Id]')
+assert.ok(pageSql(t, ['Id', 'Telefono'], { values: [5, 'a'], types: ['int', 'string'] }, 10, 'X = 1').includes("WHERE (X = 1) AND (([Id] > 5) OR ([Id] = 5 AND [Telefono] > N'a'))")) // la llave compuesta queda entre paréntesis
+assert.equal(pageSql(t, null, null, undefined, 'A = 1'), 'SELECT [Id], [Telefono], [Nota] FROM [dbo].[Cli] WHERE (A = 1)')
+assert.equal(pageSql(t, null, null, undefined, '  '), 'SELECT [Id], [Telefono], [Nota] FROM [dbo].[Cli]') // filtro vacío = sin filtro
+assert.equal(countSql(t, ' A = 1 '), 'SELECT COUNT_BIG(*) FROM [dbo].[Cli] WHERE (A = 1)')
+assert.equal(probeSql(t, 'A = 1'), 'SELECT TOP (0) 1 AS x FROM [dbo].[Cli] WHERE (A = 1)')
+for (const ok of ['', '  ', "Alta >= '2026-01-01'", 'Id IN (SELECT Id FROM dbo.Cliente WHERE Activo = 1)', "Nombre = 'a;b' AND [c;d] = 1", "x = 'O''B' AND y = N'--z'", 'a = 1 OR (b = 2 AND (c = 3))', '[a]]b] = 1']) assert.equal(whereError(ok), null, ok)
+for (const bad of ['x = 1; DROP TABLE t', 'x = 1 -- y', 'x = 1 /* y */', 'x = 1) OR (1 = 1', '(x = 1', "x = 'a", '[x = 1', 'x = (SELECT 1 INTO dbo.Nueva FROM a)', 'x IN (SELECT 1); DELETE t']) assert.ok(whereError(bad), bad)
+// un filtro con «)» de más no puede romper el AND de la paginación
+assert.ok(whereError('1 = 1) OR (1 = 1'))
+
+// pista para «nombre de columna no válido»
+const cols3 = ['Id', 'FechaFactura', 'Total']
+assert.ok(columnHint("fechafactura >= '20261210'", cols3, true).startsWith('«fechafactura» se llama «FechaFactura»: esta base distingue mayúsculas'))
+assert.ok(columnHint('fechafactura > 1', cols3, false).startsWith('«fechafactura» se llama «FechaFactura».'))
+assert.equal(columnHint('Fecha > 1', cols3, true), 'Columnas de esta tabla en el origen: Id, FechaFactura, Total.') // no es cuestión de mayúsculas: se listan las columnas
+assert.ok(!columnHint("Total = 'fechafactura'", cols3, true).includes('se llama')) // lo que está entre comillas es un valor, no una columna
+assert.ok(columnHint('x = 1', Array.from({ length: 50 }, (_, i) => 'c' + i), false).includes('… (50)'))
 
 console.log('copydb: ok')
