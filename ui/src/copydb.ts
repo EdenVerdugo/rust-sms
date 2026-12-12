@@ -26,6 +26,12 @@ export const pageSize = (m: TableDdl, batch = PAGE) => (copyCols(m).some(c => is
 /** Lote válido (entero entre MIN_BATCH y MAX_BATCH) o null. */
 export const parseBatch = (s: string) => (/^\d+$/.test(s.trim()) && Number(s) >= MIN_BATCH && Number(s) <= MAX_BATCH ? Number(s) : null)
 
+/** Reloj de tiempo transcurrido: "45 s" pasa a "0:45", y "1:05:09" con horas. */
+export const fmtClock = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), p = (n: number) => String(n).padStart(2, '0')
+  return h ? `${h}:${p(m)}:${p(s % 60)}` : `${m}:${p(s % 60)}`
+}
+
 /** "1.2 GB", "340 MB" o "12 KB" a partir de megabytes. */
 export const fmtSize = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(mb >= 10240 ? 0 : 1)} GB` : mb >= 1 ? `${Math.round(mb)} MB` : `${Math.round(mb * 1024)} KB`)
 

@@ -2,7 +2,7 @@
 // Pruebas de copydb.ts (T-SQL para copiar una base entre conexiones). Ejecutar: npm test
 import assert from 'node:assert/strict'
 import { INSERT_ROWS, emptyTableSql, maxKeySql, pageBatches, resumeKey, seededRand, wrapPage, MAX_STMT_ROWS, PAGE, dropTableSql, fmtSize, columnHint, countSql, parseBatch, probeSql, sortTables, whereError, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
-import { bulkEligible, fkLevels, diffKeys, hashCols, hashPageSql, lookupSql, rowsByKeySql, splitRows, tupleKey, updateBatches, updateSql } from './copydb.ts'
+import { fmtClock, bulkEligible, fkLevels, diffKeys, hashCols, hashPageSql, lookupSql, rowsByKeySql, splitRows, tupleKey, updateBatches, updateSql } from './copydb.ts'
 import { buildExtras, extrasSql, verifyProblem, verifySql } from './copydb.ts'
 import type { TableDdl } from './scriptgen.ts'
 
@@ -190,5 +190,7 @@ const bt = (...types: string[]) => ({ ...t, columns: types.map((x, i) => col('c'
 assert.ok(bulkEligible(bt('int', 'varchar(50)', 'nvarchar(max)', 'decimal(12, 3)', 'datetime2(5)', 'time(4)', 'datetimeoffset(3)', 'varbinary(max)', 'uniqueidentifier', 'bit', 'float', 'real', 'date', 'smalldatetime', 'datetime', 'char(5)', 'nchar(4)', 'binary(4)', 'bigint', 'tinyint', 'smallint', 'numeric(5, 2)')))
 for (const x of ['money', 'smallmoney', 'xml', 'text', 'ntext', 'image', 'sql_variant', 'geography', 'hierarchyid', 'MiTipo']) assert.ok(!bulkEligible(bt('int', x)), x)
 assert.ok(bulkEligible({ ...t, columns: [col('Id', 'int'), col('Calc', 'money', { computed: '(1)' }), col('rv', 'timestamp')] })) // las calculadas y rowversion no se copian
+
+assert.deepEqual([fmtClock(0), fmtClock(45_000), fmtClock(125_900), fmtClock(3_725_000), fmtClock(-5)], ['0:00', '0:45', '2:05', '1:02:05', '0:00'])
 
 console.log('copydb: ok')

@@ -58,12 +58,14 @@ try {
     }
     // mientras corre se muestrea el diálogo: el estado y la barra deben ir cambiando (no congelarse)
     const seen = new Set(), widths = new Set()
+    let note = ''
     const t0 = Date.now()
     while (Date.now() - t0 < 300000) {
       const s = await c.ev(`(() => { const d = ${DLG}; if (!d) return null; return JSON.stringify({ done: [...d.querySelectorAll('button')].some(b => b.textContent.trim() === 'Cerrar'), st: d.querySelector('.status')?.innerText ?? '', w: d.querySelector('.bar i')?.style.width ?? '' }) })()`)
       const o = JSON.parse(s)
       if (o.done) break
       if (mini && !(await c.ev(`!!document.querySelector('.mini')`))) throw new Error('la tarjeta desapareció antes de terminar')
+      note = (await c.ev(`(document.querySelector('.mini .note') ?? ${DLG}.querySelector('.note'))?.innerText ?? ''`)) || note
       seen.add(o.st.replace(/[\d.,]+/g, '#')); widths.add(o.w); if (o.st) states.add(o.st)
       await sleep(150)
     }
@@ -81,7 +83,7 @@ try {
     console.log('---- registro ----\n' + log + '\n' + status + '\n------------------')
     await c.ev(`[...${DLG}.querySelectorAll('button')].find(b => b.textContent.trim() === 'Cerrar').click()`)
     await sleep(300)
-    return { log, status }
+    return { log, status, note }
   }
 
   // 1. copia a una base nueva
@@ -111,6 +113,8 @@ try {
   check('copia 1 sin avisos', /Sin errores/.test(r1.status), r1.status)
   check('Medicion (tipos simples) se copia con carga masiva', /dbo.Medicion: 400,000 filas.*carga masiva/.test(r1.log), r1.log)
   check('Cliente (tiene money) usa INSERT, sin carga masiva', /dbo.Cliente: 4,501 filas(?!.*carga masiva)/.test(r1.log), r1.log)
+  check('muestra el tiempo transcurrido y los GB (estimados)', /⏱ \d+:\d\d · [\d.,]+ de ~[\d.,]+ filas.*≈ .* de .*(MB|GB)/.test(r1.note), r1.note)
+  check('el tiempo transcurrido avanza (no se queda en 0:00)', !/⏱ 0:00 ·/.test(r1.note), r1.note)
   check('el progreso avanzó mientras copiaba (no se congeló)', states.size >= 10 && lastWidths >= 5, `estados=${states.size} anchos=${lastWidths}`)
 
   // 2. de nuevo, sin «Reemplazar»: todas las tablas existen y se omiten

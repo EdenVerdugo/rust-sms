@@ -25,6 +25,7 @@ export interface CopyJob {
   sync?: boolean // solo agrega las filas nuevas y actualiza las cambiadas en un destino existente
   parallel?: string // tablas copiadas a la vez
   bulk?: boolean // carga masiva (INSERT BULK) donde los tipos lo admiten
+  elapsedMs?: number // tiempo que lleva copiando (sin pausas), para seguir contando al retomar
   maskSeed: number // semilla de la permutación del enmascarado: retomar da el mismo resultado que lo ya copiado
   dbReady: boolean
   modsDone: boolean
