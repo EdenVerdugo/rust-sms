@@ -45,7 +45,7 @@ export type Ev =
   | { kind: 'end' }
 
 /** Ejecuta en streaming: `on` recibe columnas, lotes de filas, mensajes y conteos. Rechaza con el error del servidor (llega tras los eventos). */
-export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean; profile?: string } = {}) {
+export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRows?: number; db?: string; noRetry?: boolean; profile?: string; maxUnacked?: number } = {}) {
   return new Promise<void>((resolve, reject) => {
     // conexión de solo lectura: único punto por el que pasa todo lo que se envía al servidor (editor, explorador, edición de la grilla, comparadores…)
     const blocked = readOnlyGuard.check(tab, sql, opts.profile)
@@ -62,7 +62,7 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
     ch.onmessage = e => {
       if (e.kind === 'end') { ended = true; fin() } else on(e)
     }
-    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, noRetry: opts.noRetry ?? null, profile: opts.profile ?? null, onEvent: ch }).then(
+    invoke<void>('execute', { tab, sql, maxRows: opts.maxRows ?? 0, initDb: opts.db || null, noRetry: opts.noRetry ?? null, profile: opts.profile ?? null, maxUnacked: opts.maxUnacked ?? null, onEvent: ch }).then(
       () => { result = {}; fin() },
       err => {
         result = { err }
@@ -72,6 +72,9 @@ export function run(tab: string, sql: string, on: (e: Ev) => void, opts: { maxRo
     )
   })
 }
+
+/** Lectura con freno (`maxUnacked` de `run`): avisa que se consumieron `n` filas y la lectura puede seguir. */
+export const ackRows = (tab: string, n: number) => { void invoke('ack_rows', { tab, n }).catch(() => {}) }
 
 /** Junta todo en memoria: para consultas internas pequeñas (explorador, USE, DB_NAME). */
 export async function execute(tab: string, sql: string, db?: string, noRetry?: boolean, profile?: string) {

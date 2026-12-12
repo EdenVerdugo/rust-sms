@@ -5,7 +5,7 @@ import type { Target } from './multi.ts'
 /** Estado de una tabla en la copia. creating = se estaba creando (si ya existe en el destino, la creamos nosotros); copying y failed se retoman desde el avance real del destino. */
 export type TableState = 'pending' | 'creating' | 'created' | 'copying' | 'done' | 'failed' | 'skipped'
 
-export interface JobTable { key: string; on: boolean; data: boolean; where: string; wcount: number | null; count: number; mb: number; st: TableState; copied: number; extras: boolean }
+export interface JobTable { key: string; on: boolean; data: boolean; where: string; wcount: number | null; count: number; mb: number; st: TableState; copied: number; extras: boolean; active?: boolean /* un trabajador la estaba copiando al guardar */ }
 export interface JobLog { ok: boolean; text: string }
 
 export interface CopyJob {

@@ -14,6 +14,7 @@ export const MAX_STMT_ROWS = 1000 // máximo de filas en un INSERT … VALUES
 export const INSERT_ROWS = PAGE
 export const MIN_BATCH = 10, MAX_BATCH = 20000
 const MAX_CHARS = 1_000_000 // tamaño de un INSERT: con blobs grandes se parte antes
+export const MAX_QUEUE_CHARS = 100_000_000 // al leer en streaming: tope de caracteres leídos y aún sin escribir (la lectura no se frena; pasado esto se detiene la tabla antes de agotar la memoria)
 export const BATCH_CHARS = 2_000_000 // al leer en streaming: se escribe al juntar ~esto, aunque falten filas para una página
 
 /** Columnas que se copian: no las calculadas ni rowversion (el servidor las genera). */

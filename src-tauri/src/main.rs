@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
 };
@@ -24,6 +24,8 @@ struct App {
     pw: StdMutex<HashMap<String, String>>,
     /// pestaña → perfil en el que ejecuta (cuando no usa la conexión activa); lo fija `set_tab_profile`
     tab_profile: StdMutex<HashMap<String, String>>,
+    /// pestaña → filas que la UI ya consumió de una lectura con freno (`max_unacked`); `cancel` lo pone al máximo para soltar la espera
+    acked: StdMutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
 fn s(e: impl ToString) -> String {
@@ -260,17 +262,27 @@ async fn execute(
     init_db: Option<String>,
     no_retry: Option<bool>,
     profile: Option<String>, // perfil guardado en el que ejecutar (varios servidores); sin él, la conexión activa
+    max_unacked: Option<u64>, // lectura con freno: no envía más filas mientras haya tantas sin confirmar con `ack_rows`
     on_event: Channel<Event>,
     handle: AppHandle,
     app: State<'_, App>,
 ) -> Result<(), String> {
     let profile = profile.or_else(|| app.tab_profile.lock().unwrap().get(&tab).cloned());
     let r = match profile.as_deref().map(|id| profile_cfg(&handle, app.inner(), id)).transpose() {
-        Ok(cfg) => exec(tab, sql, max_rows, init_db, no_retry.unwrap_or(false), cfg, on_event.clone(), app.inner()).await,
+        Ok(cfg) => exec(tab.clone(), sql, max_rows, init_db, no_retry.unwrap_or(false), max_unacked, cfg, on_event.clone(), app.inner()).await,
         Err(e) => Err(e),
     };
+    app.acked.lock().unwrap().remove(&tab);
     let _ = on_event.send(Event::End);
     r
+}
+
+/// La UI consumió `n` filas de una lectura con freno (`max_unacked`): la lectura puede seguir.
+#[tauri::command]
+fn ack_rows(tab: String, n: u64, app: State<'_, App>) {
+    if let Some(a) = app.acked.lock().unwrap().get(&tab) {
+        a.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Conexión nueva ya posicionada en la base que la pestaña tenía (`init_db`).
@@ -283,7 +295,7 @@ async fn fresh(cfg: &ConnConfig, init_db: &Option<String>) -> Result<Mssql, Stri
 }
 
 /// `no_retry`: no reintentar con una conexión nueva (el plan estimado depende de un SET de la sesión que una conexión nueva no tiene).
-async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, no_retry: bool, cfg: Option<ConnConfig>, on_event: Channel<Event>, app: &App) -> Result<(), String> {
+async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>, no_retry: bool, max_unacked: Option<u64>, cfg: Option<ConnConfig>, on_event: Channel<Event>, app: &App) -> Result<(), String> {
     let cfg = match cfg {
         Some(c) => c,
         None => app.cfg.lock().await.clone().ok_or("sin conexión")?,
@@ -294,14 +306,29 @@ async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>
         Some(d) => d,
         None => fresh(&cfg, &init_db).await?,
     };
+    // lectura con freno: el hilo de lectura espera (hasta 30 s por lote, para no colgarse si la UI dejó de confirmar) cuando hay demasiadas filas sin confirmar
+    let throttle = max_unacked.map(|lim| {
+        let acked = Arc::new(AtomicU64::new(0));
+        app.acked.lock().unwrap().insert(tab.clone(), acked.clone());
+        (Arc::new(AtomicU64::new(0)), acked, lim)
+    });
     for attempt in 0..2 {
         let emitted = Arc::new(AtomicBool::new(false));
-        let (ev, em, q) = (on_event.clone(), emitted.clone(), sql.clone());
+        let (ev, em, q, th) = (on_event.clone(), emitted.clone(), sql.clone(), throttle.clone());
         let task = tokio::spawn(async move {
             let r = db
                 .query(&q, max_rows, |e| {
                     em.store(true, Ordering::Relaxed);
-                    let _ = ev.send(e);
+                    let n = if let Event::Rows { rows, .. } = &e { rows.len() as u64 } else { 0 };
+                    let alive = ev.send(e).is_ok();
+                    if let (Some((sent, acked, lim)), true) = (&th, n > 0) {
+                        let total = sent.fetch_add(n, Ordering::Relaxed) + n;
+                        let mut waited = 0;
+                        while alive && total.saturating_sub(acked.load(Ordering::Relaxed)) > *lim && waited < 600 {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            waited += 1;
+                        }
+                    }
                 })
                 .await;
             (db, r)
@@ -376,6 +403,9 @@ async fn bulk_write(
 
 #[tauri::command]
 fn cancel(tab: String, app: State<'_, App>) {
+    if let Some(a) = app.acked.lock().unwrap().get(&tab) {
+        a.store(u64::MAX, Ordering::Relaxed); // suelta la espera de una lectura con freno (un hilo bloqueado no atiende el abort)
+    }
     if let Some(h) = app.running.lock().unwrap().get(&tab) {
         h.abort();
     }
@@ -781,7 +811,7 @@ fn main() {
         .manage(App::default())
         .manage(assistant::Assistant::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, bulk_write, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, ack_rows, bulk_write, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
             assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
             assistant_history_load, assistant_history_save, copyjob_load, copyjob_save

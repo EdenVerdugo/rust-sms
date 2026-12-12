@@ -5,8 +5,8 @@
 // Resistente a cortes: cada página se carga en una transacción, así que el destino siempre tiene un prefijo ordenado de lo copiado y se retoma desde su llave máxima.
 // Ante un corte de red reintenta solo (hasta MAX_OUTAGE_MS); se puede pausar; y el trabajo se guarda en disco para retomarlo si se cierra la aplicación.
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { bulkWrite, cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
-import { BATCH_CHARS, MAX_BATCH, fmtClock, bulkEligible, buildExtras, diffKeys, extrasSql, fkLevels, hashPageSql, lookupSql, rowsByKeySql, splitRows, updateBatches, verifyProblem, verifySql, type ExtraObj, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
+import { ackRows, bulkWrite, cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
+import { BATCH_CHARS, MAX_QUEUE_CHARS, MAX_BATCH, fmtClock, bulkEligible, buildExtras, diffKeys, extrasSql, fkLevels, hashPageSql, lookupSql, rowsByKeySql, splitRows, updateBatches, verifyProblem, verifySql, type ExtraObj, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
 import { IDLE_STREAM_MS, MAX_OUTAGE_MS, NetTimeout, RETRY_S, WATCHDOG_MS, fmtDuration, isNetworkError, newJobId, newSeed, tableComplete, type CopyJob, type TableState } from './copyjob'
 import DbPicker from './DbPicker.vue'
 import type { Target } from './multi'
@@ -82,7 +82,8 @@ const log = ref<{ ok: boolean; text: string }[]>(props.resume?.log ?? [])
 const srcP = computed(() => profiles.value.find(p => p.id === props.source.profileId))
 const dstP = computed(() => profiles.value.find(p => p.id === dst.value?.profileId))
 const dstDb = computed(() => newDb.value.trim() || dst.value?.db || '')
-const sortKey = ref<SortKey>('name')
+// el orden de la lista es también el orden de copia: por defecto las más livianas primero (terminan pronto) y las pesadas al final
+const sortKey = ref<SortKey>('mb')
 const sortDir = ref<1 | -1>(1)
 const sortBy = (k: SortKey) => { if (sortKey.value === k) sortDir.value = sortDir.value === 1 ? -1 : 1; else { sortKey.value = k; sortDir.value = k === 'name' ? 1 : -1 } } // filas y peso: primero las más grandes
 const arrow = (k: SortKey) => (sortKey.value === k ? (sortDir.value === 1 ? ' ▲' : ' ▼') : '')
@@ -219,10 +220,11 @@ function snapshotJob(): CopyJob {
   return {
     v: 1, id: jobId, started: startedAt, updated: Date.now(), source: { ...props.source }, dst: { ...dst.value! }, dstDb: dstDb.value, newDb: newDb.value, replace: replace.value, withModules: withModules.value,
     maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, sync: syncMode.value, parallel: parallel.value, bulk: bulkOn.value, elapsedMs: activeMs.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
-    tables: rows.value.map(r => ({ key: r.key, on: r.on, data: r.data, where: r.where, wcount: r.wcount, count: r.count, mb: r.mb, st: r.st, copied: r.copied, extras: r.extras })),
+    tables: rows.value.map(r => ({ key: r.key, on: r.on, data: r.data, where: r.where, wcount: r.wcount, count: r.count, mb: r.mb, st: r.st, copied: r.copied, extras: r.extras, ...(running.has(r.key) ? { active: true } : {}) })),
     log: log.value.slice(-300),
   }
 }
+const running = new Set<string>() // tablas que un trabajador está copiando ahora: se guardan para saber cuáles estaban en curso si la app se cae
 let persistAt = 0
 // los guardados van en cola: dos invocaciones concurrentes podrían llegar desordenadas y dejar en disco un avance viejo (o un trabajo ya terminado)
 let saving: Promise<unknown> = Promise.resolve()
@@ -403,13 +405,18 @@ async function start(resuming = false) {
         }
       } else {
         // sin llave única no se puede paginar: se lee en streaming y se escribe a medida que llegan las filas (la lectura no se frena si el destino es más lento)
-        let types: string[] = [], buf: unknown[][] = [], chars = 0, read = 0, chain = Promise.resolve(), failure: unknown = null, lastRow = Date.now()
-        const push = (rs: unknown[][]) => {
+        let types: string[] = [], buf: unknown[][] = [], chars = 0, read = 0, chain = Promise.resolve(), failure: unknown = null, lastRow = Date.now(), queued = 0
+        const push = (rs: unknown[][], ch: number) => {
           const t = types
+          queued += ch
           chain = chain.then(async () => {
-            if (failure || halted()) return
-            try { await writePage(rs, t) } catch (e) { failure = e; void cancel(tS) }
+            try {
+              if (failure || halted()) return
+              await writePage(rs, t)
+            } catch (e) { failure = e; void cancel(tS) } finally { queued -= ch; ackRows(tS, rs.length) }
           })
+          // la lectura no se puede frenar: si el destino no da abasto, las páginas en cola agotan la memoria de la ventana. Mejor fallar esta tabla con un aviso claro.
+          if (queued > MAX_QUEUE_CHARS && !failure) { failure = new Error(`${label(r)}: el destino escribe más lento que el origen y la lectura (sin llave única, no se puede frenar ni retomar) llenaría la memoria. Se detuvo esta tabla; da de alta una llave única en el origen o reintenta cuando el destino esté libre.`); void cancel(tS) }
         }
         const idle = setInterval(() => { if (Date.now() - lastRow > IDLE_STREAM_MS && !paused.value) { failure ??= new NetTimeout(); void cancel(tS) } }, 15_000)
         progress(' · leyendo (sin llave única)…')
@@ -420,13 +427,13 @@ async function start(resuming = false) {
             else if (e.kind === 'rows') {
               for (const row of e.rows) {
                 buf.push(row); chars += rowChars(row); read++
-                if (buf.length >= page() || chars >= BATCH_CHARS) { push(buf); buf = []; chars = 0 }
+                if (buf.length >= page() || chars >= BATCH_CHARS) { push(buf, chars); buf = []; chars = 0 }
               }
               progress(` · leídas ${read.toLocaleString()}`)
             }
-          }, { db: sDb, profile: sId })
+          }, { db: sDb, profile: sId, maxUnacked: Math.max(page() * 4, 20_000) }) // freno: el origen espera si el destino no da abasto (si no, las filas se acumulan en memoria)
         } catch (e) { failure ??= e } finally { clearInterval(idle) }
-        if (buf.length && !failure) push(buf)
+        if (buf.length && !failure) push(buf, chars)
         await chain
         if (failure) throw failure
       }
@@ -592,7 +599,7 @@ async function start(resuming = false) {
     }
 
     // ---- datos
-    const todo = rows.value.filter(r => r.on && r.data && (r.st === 'created' || r.st === 'copying' || r.st === 'failed'))
+    const todo = sortTables(rows.value, sortKey.value, sortDir.value).filter(r => r.on && r.data && (r.st === 'created' || r.st === 'copying' || r.st === 'failed'))
     // varias tablas a la vez, cada trabajador con sus propias conexiones; un error que corta todo (red caída por mucho tiempo, cancelación) detiene a los demás
     // al sincronizar el destino ya tiene sus claves foráneas: los padres van antes que los hijos (un nivel entero antes del siguiente)
     // cuántas a la vez y cuáles se omiten se leen en vivo: se puede subir o bajar el número y omitir tablas que aún no empezaron con la copia en marcha
@@ -601,12 +608,12 @@ async function start(resuming = false) {
       let next = 0
       const slots = new Set<number>() // trabajadores en curso (cada uno con sus propias conexiones)
       const start1 = (w: number, r: Row) => {
-        slots.add(w)
+        slots.add(w); running.add(r.key); persist(true)
         const n = todo.indexOf(r)
         void (async () => {
           try { await (syncMode.value ? syncTable(r, n, todo.length, w) : copyTable(r, n, todo.length, w)) } catch (e) {
             if (stops(e) || isNetworkError(e)) { fatal ??= e; aborting = true } else { r.st = 'failed'; say(false, `${label(r)}: falló tras ${r.copied.toLocaleString()} filas. ${e}`); persist(true) }
-          } finally { slots.delete(w) }
+          } finally { slots.delete(w); running.delete(r.key) }
         })()
       }
       while (!halted() && (next < level.length || slots.size)) {
