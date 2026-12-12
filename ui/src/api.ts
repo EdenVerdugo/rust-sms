@@ -83,6 +83,16 @@ export async function execute(tab: string, sql: string, db?: string, noRetry?: b
   return out
 }
 
+/**
+ * Carga masiva (INSERT BULK de TDS) de `rows` en `table`, en UNA transacción (entran todas o ninguna), conservando los valores IDENTITY. Es varias veces más
+ * rápida que armar INSERT. Rechaza con «BULK_UNSUPPORTED» ANTES de enviar nada si algún tipo o valor no se sabe convertir: quien llama usa INSERT.
+ */
+export function bulkWrite(tab: string, table: string, columns: string[], rows: Value[][], db?: string, profile?: string): Promise<number> {
+  const blocked = readOnlyGuard.check(tab, `INSERT INTO ${table} VALUES (1)`, profile) // misma regla de solo lectura que el resto de lo que se envía
+  if (blocked) return Promise.reject(new Error(blocked))
+  return invoke<number>('bulk_write', { tab, table, columns, rows, initDb: db || null, profile: profile ?? null })
+}
+
 export const cancel = (tab: string) => invoke<void>('cancel', { tab })
 export const closeTab = (tab: string) => { readOnlyGuard.forgetTab(tab); return invoke<void>('close_tab', { tab }) }
 /** Cambia el servidor de una pestaña: sus consultas siguientes van a ese perfil (null = la conexión activa) con una conexión nueva. */

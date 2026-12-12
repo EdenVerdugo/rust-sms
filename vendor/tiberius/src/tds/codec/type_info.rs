@@ -70,11 +70,11 @@ impl Encode<BytesMut> for VarLenContext {
 
         // length
         match self.r#type {
+            // date no lleva byte de longitud en su TYPE_INFO (al leerlo, `len` vale 3 por convención): escribirlo desalineaba toda la fila en la carga masiva
             #[cfg(feature = "tds73")]
-            VarLenType::Daten
-            | VarLenType::Timen
-            | VarLenType::DatetimeOffsetn
-            | VarLenType::Datetime2 => {
+            VarLenType::Daten => (),
+            #[cfg(feature = "tds73")]
+            VarLenType::Timen | VarLenType::DatetimeOffsetn | VarLenType::Datetime2 => {
                 dst.put_u8(self.len() as u8);
             }
             VarLenType::Bitn

@@ -405,3 +405,9 @@ export function updateBatches(m: TableDdl, keys: string[], rows: Value[][], type
   if (cur.length) out.push(wrapPage(m, cur))
   return out
 }
+
+// ---------- carga masiva ----------
+
+// tipos que sabe escribir crates/core/src/bulk.rs; con otros (money, xml, text/image, tipos de usuario…) la tabla usa INSERT. Si aun así algo no se puede convertir, el backend avisa y se cae a INSERT.
+const BULK_TYPE = /^(bit|tinyint|smallint|int|bigint|real|float|decimal|numeric|n?(var)?char|(var)?binary|uniqueidentifier|date|time|datetime|datetime2|smalldatetime|datetimeoffset)(\(|$)/i
+export const bulkEligible = (m: TableDdl) => copyCols(m).every(c => BULK_TYPE.test(c.type))

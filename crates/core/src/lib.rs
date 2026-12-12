@@ -1,4 +1,5 @@
 //! Núcleo sin UI: trait `Driver` por motor + tipos comunes.
+mod bulk;
 mod export;
 mod mssql;
 pub use export::{export_query, Format};
@@ -90,6 +91,13 @@ pub enum Error {
     Tds(tiberius::error::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// La carga masiva no sabe escribir esto (tipo o valor): se detecta antes de enviar nada, quien llama usa INSERT. La UI busca este prefijo.
+    #[error("BULK_UNSUPPORTED: {0}")]
+    BulkUnsupported(String),
+    /// Como `BulkUnsupported`, pero el error llegó con la carga masiva ya empezada (p. ej. un valor que no cabe en la columna): la conexión queda inservible y se descarta,
+    /// el servidor revierte la transacción abierta. Es un error de datos, no de red: no debe reintentarse.
+    #[error("BULK_UNSUPPORTED: {0}")]
+    BulkAborted(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

@@ -74,6 +74,7 @@ try {
   console.log('---- registro ----\n' + log + '\n' + status + '\n------------------')
   check('se vio el progreso de la sincronización', [...seen].some(s => /Sincronizando/.test(s)), [...seen].slice(0, 5).join(' / '))
   check('Medicion: repone la fila borrada y corrige la cambiada', /dbo\.Medicion: 400,000 filas revisadas · 1 nuevas · 1 actualizadas/.test(log), log)
+  check('Medicion: la fila nueva entra por carga masiva', /dbo.Medicion: .*carga masiva/.test(log), log)
   check('Cliente: agrega las filas que faltaban (18 → 4.501)', /dbo\.Cliente: 4,501 filas revisadas · 4,483 nuevas · 0 actualizadas/.test(log), log)
   check('Pedido (llave compuesta): agrega las que faltaban', /ven\.Pedido: 900 filas revisadas · 846 nuevas · 0 actualizadas/.test(log), log)
   check('las tablas sin llave con datos se omiten con aviso', (log.match(/sin llave única/g) ?? []).length === 3, log)

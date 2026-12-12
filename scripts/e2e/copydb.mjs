@@ -70,7 +70,9 @@ try {
     console.log('estados distintos vistos:', states.size, '· anchos de barra distintos:', widths.size)
     lastWidths = widths.size
     if (mini) {
-      check('segundo plano: al terminar la tarjeta lo indica', /Sin errores|aviso/.test(await c.ev(`document.querySelector('.mini').innerText`)))
+      const miniText = await c.ev(`document.querySelector('.mini').innerText`)
+      check('segundo plano: al terminar la tarjeta lo indica', /Sin errores|aviso/.test(miniText), miniText)
+      if (!(await c.ev(`!![...document.querySelectorAll('.mini button')].find(b => b.textContent.trim() === 'Ver registro')`))) { console.log('tarjeta:', miniText); await c.ev(`document.querySelector('.mini [aria-label="Ampliar"]').click()`); await sleep(300); console.log('registro:', await c.ev(`${DLG}.querySelector('.log')?.innerText ?? ''`)) }
       await c.ev(`${btn('Ver registro')}.click()`)
       await c.waitFor(`document.querySelector('.overlay .log')`)
     }
@@ -107,6 +109,8 @@ try {
   await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[0]`, 'tel, cel, movil, phone, mail, correo')
   const r1 = await go({ mini: true, batch: '1000' })
   check('copia 1 sin avisos', /Sin errores/.test(r1.status), r1.status)
+  check('Medicion (tipos simples) se copia con carga masiva', /dbo.Medicion: 400,000 filas.*carga masiva/.test(r1.log), r1.log)
+  check('Cliente (tiene money) usa INSERT, sin carga masiva', /dbo.Cliente: 4,501 filas(?!.*carga masiva)/.test(r1.log), r1.log)
   check('el progreso avanzó mientras copiaba (no se congeló)', states.size >= 10 && lastWidths >= 5, `estados=${states.size} anchos=${lastWidths}`)
 
   // 2. de nuevo, sin «Reemplazar»: todas las tablas existen y se omiten

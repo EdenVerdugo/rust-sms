@@ -1,11 +1,54 @@
 use crate::{ConnConfig, Driver, Error, Event, Outcome, Result, Value};
 use futures_util::TryStreamExt;
 use std::time::{Duration, Instant};
-use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem, SqlBrowser};
+use tiberius::{AuthMethod, Client, ColumnData, Config, QueryItem, SqlBrowser, TokenRow};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 pub struct Mssql(Client<Compat<TcpStream>>);
+
+impl Mssql {
+    /// Inserta `rows` (un valor JSON por columna de `columns`) en `table` con la carga masiva de TDS, en UNA transacción: entran todas o ninguna. Conserva los
+    /// valores IDENTITY. `Error::BulkUnsupported` (antes de enviar nada) si algún tipo o valor no se sabe convertir: quien llama usa el INSERT de siempre.
+    pub async fn bulk_write(&mut self, table: &str, columns: &[String], rows: &[Vec<serde_json::Value>]) -> Result<u64> {
+        let meta = self.0.bulk_columns(table, true).await.map_err(conv)?;
+        let names: Vec<String> = meta.iter().map(|c| c.col_name.to_string()).collect();
+        let pos = crate::bulk::map_columns(&names, columns)?;
+        let mut out: Vec<TokenRow<'static>> = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut tr = TokenRow::with_capacity(meta.len());
+            for (c, &j) in meta.iter().zip(&pos) {
+                tr.push(crate::bulk::to_column(&c.base.ty, r.get(j))?);
+            }
+            out.push(tr);
+        }
+        self.0.simple_query("BEGIN TRAN").await.map_err(conv)?.into_results().await.map_err(conv)?;
+        let sent = async {
+            let mut req = self.0.bulk_start(table, meta).await?;
+            for row in out {
+                req.send(row).await?;
+            }
+            req.finalize().await
+        }
+        .await;
+        match sent {
+            Ok(done) => {
+                self.0.simple_query("COMMIT TRAN").await.map_err(conv)?.into_results().await.map_err(conv)?;
+                Ok(done.total())
+            }
+            // un valor que no cabe o no se puede codificar es de datos, no de red; la conexión no sirve tras cortar el flujo a medias (se descarta y el servidor revierte)
+            Err(tiberius::error::Error::BulkInput(msg)) => Err(Error::BulkAborted(msg.to_string())),
+            Err(tiberius::error::Error::Encoding(msg)) => Err(Error::BulkAborted(msg.to_string())),
+            Err(e) => {
+                // si la conexión sigue viva, deshace lo enviado (si no, el servidor lo revierte al cerrarse)
+                if let Ok(s) = self.0.simple_query("IF @@TRANCOUNT > 0 ROLLBACK TRAN").await {
+                    let _ = s.into_results().await;
+                }
+                Err(conv(e))
+            }
+        }
+    }
+}
 
 impl Driver for Mssql {
     async fn connect(cfg: &ConnConfig) -> Result<Self> {
@@ -266,6 +309,24 @@ pub fn split_instance(server: &str) -> (&str, Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Los decimales negativos salían como «-123.-45» y «0.-50» (el signo se formateaba en la parte entera y en la decimal).
+    #[test]
+    fn decimales_negativos() {
+        let n = |v: i128, s: u8| match value(ColumnData::Numeric(Some(tiberius::numeric::Numeric::new_with_scale(v, s)))) {
+            Value::Text(t) => t,
+            o => panic!("{o:?}"),
+        };
+        assert_eq!(n(12345, 2), "123.45");
+        assert_eq!(n(-12345, 2), "-123.45");
+        assert_eq!(n(-50, 2), "-0.50");
+        assert_eq!(n(5, 3), "0.005");
+        assert_eq!(n(-5, 0), "-5");
+        assert_eq!(n(0, 2), "0.00");
+        assert_eq!(n(-1, 4), "-0.0001");
+    }
+
     #[test]
     fn go_separa_lotes_fuera_de_cadenas_y_comentarios() {
         let r = super::split_go("SELECT 1;

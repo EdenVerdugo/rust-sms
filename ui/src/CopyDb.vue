@@ -5,8 +5,8 @@
 // Resistente a cortes: cada página se carga en una transacción, así que el destino siempre tiene un prefijo ordenado de lo copiado y se retoma desde su llave máxima.
 // Ante un corte de red reintenta solo (hasta MAX_OUTAGE_MS); se puede pausar; y el trabajo se guarda en disco para retomarlo si se cierra la aplicación.
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
-import { BATCH_CHARS, MAX_BATCH, buildExtras, diffKeys, extrasSql, fkLevels, hashPageSql, lookupSql, rowsByKeySql, splitRows, updateBatches, verifyProblem, verifySql, type ExtraObj, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
+import { bulkWrite, cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
+import { BATCH_CHARS, MAX_BATCH, bulkEligible, buildExtras, diffKeys, extrasSql, fkLevels, hashPageSql, lookupSql, rowsByKeySql, splitRows, updateBatches, verifyProblem, verifySql, type ExtraObj, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
 import { IDLE_STREAM_MS, MAX_OUTAGE_MS, NetTimeout, RETRY_S, WATCHDOG_MS, fmtDuration, isNetworkError, newJobId, newSeed, tableComplete, type CopyJob, type TableState } from './copyjob'
 import DbPicker from './DbPicker.vue'
 import type { Target } from './multi'
@@ -39,6 +39,7 @@ const withModules = ref(props.resume?.withModules ?? true)
 const syncMode = ref(props.resume?.sync ?? false) // destino existente: solo agrega las filas nuevas y actualiza las cambiadas (no borra nada)
 const parallel = ref(props.resume?.parallel ?? '1')
 const parallelN = computed(() => (/^\d+$/.test(parallel.value.trim()) && Number(parallel.value) >= 1 && Number(parallel.value) <= MAX_PAR ? Number(parallel.value) : null))
+const bulkOn = ref(props.resume?.bulk ?? true) // carga masiva (INSERT BULK de TDS) en las tablas cuyos tipos lo admiten; el resto usa INSERT
 const verifyOn = ref(true) // al terminar, comparar filas y contenido por tabla y el esquema contra el origen
 const extras = ref<ExtraObj[]>([]) // tipos, secuencias y sinónimos del origen
 const maskTerms = ref(props.resume?.maskTerms ?? 'tel, cel, movil, phone, mail, correo')
@@ -184,7 +185,7 @@ const say = (ok: boolean, text: string) => log.value.push({ ok, text })
 function snapshotJob(): CopyJob {
   return {
     v: 1, id: jobId, started: startedAt, updated: Date.now(), source: { ...props.source }, dst: { ...dst.value! }, dstDb: dstDb.value, newDb: newDb.value, replace: replace.value, withModules: withModules.value,
-    maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, sync: syncMode.value, parallel: parallel.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
+    maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, sync: syncMode.value, parallel: parallel.value, bulk: bulkOn.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
     tables: rows.value.map(r => ({ key: r.key, on: r.on, data: r.data, where: r.where, wcount: r.wcount, count: r.count, mb: r.mb, st: r.st, copied: r.copied, extras: r.extras })),
     log: log.value.slice(-300),
   }
@@ -304,6 +305,27 @@ async function start(resuming = false) {
   const runD = (sql: string, tab = D) => guard(tab, execute(tab, sql, tDb, true, dId))
   const runM = (sql: string) => guard(M, execute(M, sql, undefined, true, dId))
 
+  /**
+   * Escribe filas en el destino: con carga masiva si la tabla lo admite (UNA transacción por llamada, mucho más rápida y liviana que el INSERT), y si no, con INSERT agrupados en
+   * transacciones. Si la carga masiva no sabe convertir algo (falla ANTES de enviar nada) se anota y esa tabla sigue con INSERT.
+   */
+  const bulkTables = new Set<string>(), noBulk = new Set<string>()
+  async function writeRows(r: Row, m: TableDdl, rows: unknown[][], types: string[], perStmt: number, tD: string) {
+    if (bulkOn.value && !noBulk.has(r.key) && bulkEligible(m)) {
+      try {
+        await gate()
+        await guard(tD, bulkWrite(tD, fullName(m.schema, m.name), copyCols(m).map(c => c.name), rows as never, tDb, dId))
+        bulkTables.add(r.key)
+        return
+      } catch (e) {
+        if (!String(e).includes('BULK_UNSUPPORTED')) throw e
+        noBulk.add(r.key); say(true, `${label(r)}: la carga masiva no aplica (${String(e).replace(/^.*BULK_UNSUPPORTED: /s, '')}); se usa INSERT`)
+      }
+    }
+    for (const sql of pageBatches(m, rows as never, types, perStmt)) { await gate(); await runD(sql, tD) }
+  }
+  const how = (r: Row) => (bulkTables.has(r.key) ? ' · carga masiva' : '')
+
   /** Copia los datos de una tabla; un corte de red repite desde el avance real del destino. */
   async function copyTable(r: Row, n: number, total: number, w = 0) {
     const { S: tS, D: tD } = tabsOf(w) // las conexiones de este trabajador
@@ -318,7 +340,8 @@ async function start(resuming = false) {
     const progress = (extra = '') => { status.value = `${head} · ${r.copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''} filas${extra}` }
     const writePage = async (rs: unknown[][], types: string[]) => {
       const out = maskIdx.size ? rs.map(x => x.map((v, i) => (maskIdx.has(i) ? mask(v as never) : v))) : rs
-      for (const sql of pageBatches(m, out as never, types, perStmt)) { await gate(); dirty = true; await runD(sql, tD) }
+      dirty = true
+      await writeRows(r, m, out, types, perStmt, tD)
       r.copied += rs.length; progressed(); persist(); progress()
     }
     const once = async () => {
@@ -376,7 +399,7 @@ async function start(resuming = false) {
     }
     await retrying(`copiando ${label(r)}`, once)
     r.st = 'done'
-    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas${r.where.trim() ? ' · con filtro' : ''}${maskIdx.size ? ` · ${maskIdx.size} columna(s) enmascarada(s)` : ''}`)
+    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas${r.where.trim() ? ' · con filtro' : ''}${maskIdx.size ? ` · ${maskIdx.size} columna(s) enmascarada(s)` : ''}${how(r)}`)
     persist(true)
   }
 
@@ -417,7 +440,7 @@ async function start(resuming = false) {
         if (missing.length || changed.length) {
           const [fs] = await runS(rowsByKeySql(m, keys, [...missing, ...changed], kt), tS)
           const { inserts, updates } = splitRows(fs.rows, keyIdx, missing)
-          for (const sql of pageBatches(m, masked(inserts) as never, fs.types, perStmt)) { await gate(); await runD(sql, tD) }
+          await writeRows(r, m, masked(inserts), fs.types, perStmt, tD)
           for (const sql of updateBatches(m, keys, masked(updates) as never, fs.types)) { await gate(); await runD(sql, tD) }
           a = inserts.length; b = updates.length
         }
@@ -430,7 +453,7 @@ async function start(resuming = false) {
       if (got.rows.length < top) break
     }
     r.st = 'done'
-    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas revisadas · ${ins.toLocaleString()} nuevas · ${upd.toLocaleString()} actualizadas${r.where.trim() ? ' · con filtro' : ''}`)
+    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas revisadas · ${ins.toLocaleString()} nuevas · ${upd.toLocaleString()} actualizadas${r.where.trim() ? ' · con filtro' : ''}${how(r)}`)
     persist(true)
   }
 
@@ -714,6 +737,7 @@ defineExpose({ expand: () => { mini.value = false } })
           <label class="check"><input v-model="withModules" type="checkbox" /> Copiar vistas, funciones, procedimientos, triggers ({{ snap?.modules.size ?? 0 }}) y sinónimos</label>
           <label class="check"><input v-model="syncMode" type="checkbox" @change="replace = false" /> Sincronizar con un destino existente: solo agrega las filas nuevas y actualiza las cambiadas (compara por llave y hash; no borra nada, y las vistas, procedimientos y demás módulos se actualizan). Las tablas sin llave única solo se copian si el destino las tiene vacías</label>
           <label class="check"><input v-model="verifyOn" type="checkbox" /> Verificar al terminar: compara filas, contenido (suma de comprobación) y esquema contra el origen; recorre las tablas de nuevo en ambos lados</label>
+          <label class="check"><input v-model="bulkOn" type="checkbox" /> Carga masiva (INSERT BULK): varias veces más rápida y con mucho menos tráfico que los INSERT. Las tablas con tipos que no admite (money, xml, text, image, tipos de usuario) usan INSERT solas</label>
           <label>Enmascarar columnas de texto cuyo nombre contenga (separadas por comas; vacío = no enmascarar)</label>
           <input v-model="maskTerms" type="text" autocomplete="off" />
           <p class="note"><template v-if="masked.length">Se enmascararán {{ masked.length }} columnas: {{ masked.slice(0, 8).join(', ') }}{{ masked.length > 8 ? '…' : '' }}. Letras y dígitos se cambian por otros (mismo valor → mismo resultado) y los signos se conservan.</template><template v-else>Ninguna columna se enmascarará: los datos viajan tal cual.</template></p>

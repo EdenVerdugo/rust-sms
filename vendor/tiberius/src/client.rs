@@ -21,7 +21,7 @@ use crate::{
         codec::{self, IteratorJoin},
         stream::{QueryStream, TokenStream},
     },
-    BulkLoadRequest, ColumnFlag, SqlReadBytes, ToSql,
+    BulkLoadRequest, ColumnFlag, MetaDataColumn, SqlReadBytes, ToSql,
 };
 use codec::{BatchRequest, ColumnData, PacketHeader, RpcParam, RpcProcId, TokenRpcRequest};
 use enumflags2::BitFlags;
@@ -300,7 +300,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         &'a mut self,
         table: &'a str,
     ) -> crate::Result<BulkLoadRequest<'a, S>> {
-        // Start the bulk request
+        let columns = self.bulk_columns(table, false).await?;
+        self.bulk_start(table, columns).await
+    }
+
+    /// Columnas de `table` que acepta una carga masiva (con su tipo, escala y colación), para convertir las filas antes de empezar.
+    /// Con `keep_identity` incluye las columnas IDENTITY (el servidor conserva los valores enviados, como `SqlBulkCopy` con `KeepIdentity`).
+    pub async fn bulk_columns(&mut self, table: &str, keep_identity: bool) -> crate::Result<Vec<MetaDataColumn<'static>>> {
         self.connection.flush_stream().await?;
 
         // retrieve column metadata from server
@@ -322,17 +328,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
                 Ok(columns)
             })
             .await?;
-
-        // now start bulk upload
-        let columns: Vec<_> = columns
-            .ok_or_else(|| {
-                crate::Error::Protocol("expecting column metadata from query but not found".into())
-            })?
-            .into_iter()
-            .filter(|column| column.base.flags.contains(ColumnFlag::Updateable))
-            .collect();
-
         self.connection.flush_stream().await?;
+
+        Ok(columns
+            .ok_or_else(|| crate::Error::Protocol("expecting column metadata from query but not found".into()))?
+            .into_iter()
+            // el servidor describe la columna IDENTITY como «UpdateableUnknown»
+            .filter(|c| c.base.flags.contains(ColumnFlag::Updateable) || (keep_identity && c.base.flags.contains(ColumnFlag::UpdateableUnknown)))
+            .map(|mut c| {
+                if c.base.flags.contains(ColumnFlag::UpdateableUnknown) {
+                    // se manda como una columna normal que se puede escribir
+                    c.base.flags.remove(ColumnFlag::UpdateableUnknown);
+                    c.base.flags.insert(ColumnFlag::Updateable);
+                }
+                c
+            })
+            .collect())
+    }
+
+    /// Empieza la carga masiva en `table` con las columnas de [`bulk_columns`]; cada fila de `send` trae un valor por columna, en ese orden.
+    ///
+    /// [`bulk_columns`]: #method.bulk_columns
+    pub async fn bulk_start<'a>(&'a mut self, table: &str, columns: Vec<MetaDataColumn<'a>>) -> crate::Result<BulkLoadRequest<'a, S>> {
         let col_data = columns.iter().map(|c| format!("{}", c)).join(", ");
         let query = format!("INSERT BULK {} ({})", table, col_data);
 

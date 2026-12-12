@@ -184,13 +184,10 @@ impl Encode<BytesMut> for Numeric {
 
 impl Debug for Numeric {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(
-            f,
-            "{}.{:0pad$}",
-            self.int_part(),
-            self.dec_part(),
-            pad = self.scale as usize
-        )
+        // el signo va aparte: formatear int_part y dec_part por separado daba «-123.-45» y «0.-50» con negativos
+        let (sign, abs) = if self.value < 0 { ("-", -self.value) } else { ("", self.value) };
+        let p = self.pow_scale();
+        write!(f, "{}{}.{:0pad$}", sign, abs / p, abs % p, pad = self.scale as usize)
     }
 }
 

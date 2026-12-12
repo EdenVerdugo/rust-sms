@@ -333,6 +333,47 @@ async fn exec(tab: String, sql: String, max_rows: usize, init_db: Option<String>
     unreachable!("el segundo intento siempre retorna")
 }
 
+/// Carga masiva en UNA transacción (ver `Mssql::bulk_write`). Sin reintento silencioso con otra conexión: una escritura repetida podría duplicar filas; el reintento lo decide
+/// quien llama leyendo el estado real del destino. `BULK_UNSUPPORTED` (antes de enviar nada) deja la conexión sana: quien llama usa INSERT.
+#[tauri::command]
+async fn bulk_write(
+    tab: String,
+    table: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    init_db: Option<String>,
+    profile: Option<String>,
+    handle: AppHandle,
+    app: State<'_, App>,
+) -> Result<u64, String> {
+    let profile = profile.or_else(|| app.tab_profile.lock().unwrap().get(&tab).cloned());
+    let cfg = match profile.as_deref() {
+        Some(id) => profile_cfg(&handle, app.inner(), id)?,
+        None => app.cfg.lock().await.clone().ok_or("sin conexión")?,
+    };
+    let existing = app.conns.lock().await.remove(&tab);
+    let mut db = match existing {
+        Some(d) => d,
+        None => fresh(&cfg, &init_db).await?,
+    };
+    let task = tokio::spawn(async move {
+        let r = db.bulk_write(&table, &columns, &rows).await;
+        (db, r)
+    });
+    app.running.lock().unwrap().insert(tab.clone(), task.abort_handle());
+    let out = task.await;
+    app.running.lock().unwrap().remove(&tab);
+    match out {
+        Err(_) => Err("cancelado".into()), // tarea abortada: la conexión se descarta
+        Ok((d, r)) => {
+            if matches!(r, Ok(_) | Err(Error::Server { .. }) | Err(Error::BulkUnsupported(_))) {
+                app.conns.lock().await.insert(tab, d); // la conexión sigue sana
+            }
+            r.map_err(s)
+        }
+    }
+}
+
 #[tauri::command]
 fn cancel(tab: String, app: State<'_, App>) {
     if let Some(h) = app.running.lock().unwrap().get(&tab) {
@@ -740,7 +781,7 @@ fn main() {
         .manage(App::default())
         .manage(assistant::Assistant::default())
         .invoke_handler(tauri::generate_handler![
-            list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, cancel, close_tab, write_file, save_hex,
+            list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, bulk_write, cancel, close_tab, write_file, save_hex,
             read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
             assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
             assistant_history_load, assistant_history_save, copyjob_load, copyjob_save

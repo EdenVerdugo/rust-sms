@@ -64,7 +64,7 @@ async function login() {
 }
 const rowOf = name => `[...${DLG}.querySelectorAll('.trow:not(.thead)')].find(r => r.textContent.includes(${JSON.stringify(name)}))`
 /** Abre el diálogo de la base origen, elige destino nuevo `dst` y solo las tablas `tables` (sin módulos) y pulsa Copiar. */
-async function startCopy(dst, tables) {
+async function startCopy(dst, tables, batch = '') {
   await c.waitFor(`(() => { const l = document.querySelector('.tree .list'); if (!l) return false; l.scrollTop = l.scrollHeight; return [...document.querySelectorAll('.tree .node')].some(n => n.textContent.includes(${JSON.stringify(SRC)})) })()`, 20000)
   await c.ev(`(() => { const n = [...document.querySelectorAll('.tree .node')].find(n => n.textContent.includes(${JSON.stringify(SRC)})); const r = n.getBoundingClientRect(); n.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: r.left + 20, clientY: r.top + 5 })) })()`)
   await c.waitFor(`[...document.querySelectorAll('.menu .mi')].some(m => m.textContent.includes('Copiar a otra conexión'))`)
@@ -76,6 +76,7 @@ async function startCopy(dst, tables) {
   await click('Ninguna')
   for (const t of tables) await c.ev(`${rowOf(t)}.querySelector('input[type=checkbox]').click()`)
   await c.ev(`${DLG}.querySelectorAll('.opts input[type=checkbox]')[1].click()`) // sin vistas, procedimientos ni triggers
+  if (batch) await setVal(`${DLG}.querySelectorAll('.opts input[type=text]')[2]`, batch) // lote chico: con carga masiva una tabla de 150.000 filas termina en un par de segundos
   await sleep(200)
   await click('Copiar')
   await c.waitFor(`${DLG}.querySelector('.status')`, 30000)
@@ -136,8 +137,8 @@ try {
 
   // ============ 3 y 4. cerrar la aplicación a mitad y retomar al reabrirla ============
   // 3: tabla con clave (Medicion): retoma desde la llave máxima del destino sin duplicar. 4: tabla sin clave (Grande): se reinicia desde cero.
-  async function restartScenario(n, dst, tables, watch, min) {
-    await startCopy(dst, tables)
+  async function restartScenario(n, dst, tables, watch, min, batch = '') {
+    await startCopy(dst, tables, batch)
     check(`${n}. empezó a copiar ${watch}`, await waitCopied(watch, min))
     await sleep(2500) // da tiempo a guardar el avance
     c.close()
@@ -176,7 +177,7 @@ try {
   const v3 = verify('zz_cp_d3')
   check('3. Medicion idéntica al origen (retomada sin duplicar ni perder filas)', v3.n === 400000 && v3.ab === 0 && v3.ba === 0, JSON.stringify(v3))
 
-  await restartScenario(4, 'zz_cp_d4', ['dbo.Grande'], 'dbo.Grande', 30000)
+  await restartScenario(4, 'zz_cp_d4', ['dbo.Grande'], 'dbo.Grande', 30000, '50')
   const g = ints('SELECT (SELECT COUNT(*) FROM zz_cp_d4.dbo.Grande), (SELECT COUNT(*) FROM (SELECT A, B FROM zz_cp_src.dbo.Grande EXCEPT SELECT A, B FROM zz_cp_d4.dbo.Grande) t), (SELECT COUNT(DISTINCT A) FROM zz_cp_d4.dbo.Grande)')
   check('4. Grande (sin clave) reiniciada desde cero: 150.000 filas exactas, sin duplicados', g[0] === 150000 && g[1] === 0 && g[2] === 150000, JSON.stringify(g))
 } catch (e) {
