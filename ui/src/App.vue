@@ -310,11 +310,12 @@ async function copyText(text: string, ok: string) {
   try { await navigator.clipboard.writeText(text); flash(ok) } catch { flash('No se pudo copiar') }
 }
 function copyResults() {
-  const s = res.value?.sets[res.value.sel]
-  if (!s) return
+  const r = res.value
+  if (!r) return
   const cell = (v: unknown) => (v === null || v === undefined ? 'NULL' : String(v).replace(/[\t\r\n]+/g, ' '))
-  const lines = [s.columns.join('\t'), ...s.rows.slice(0, s.n).map(r => r.map(cell).join('\t'))]
-  void copyText(lines.join('\n'), `${s.n} filas copiadas`)
+  const parts = r.sets.map(s => [s.columns.join('\t'), ...s.rows.slice(0, s.n).map(row => row.map(cell).join('\t'))].join('\n'))
+  if (r.msgs.length) parts.push(r.msgs.map(m => m.text).join('\n'))
+  void copyText(parts.join('\n\n'), 'Resultados y mensajes copiados')
 }
 
 // archivos recientes (el menú "Recientes")
@@ -1572,9 +1573,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
             </template>
             <span v-else class="muted">Resultados</span>
             <span class="sp" />
-            <button v-if="res?.view === 'msgs' && res.msgs.length" class="ghost" title="Copiar el texto de todos los mensajes" @click="copyText(res.msgs.map(m => m.text).join('\n'), 'Mensajes copiados')">⧉ Copiar mensajes</button>
+            <button v-if="res && (res.sets.length || res.msgs.length)" class="ghost" title="Copiar todos los resultados (con encabezados, separados por tabulaciones) y los mensajes" @click="copyResults">⧉ Copiar todo</button>
             <template v-if="res?.sets[res.sel]">
-              <button v-if="res.view === 'grid'" class="ghost" title="Copiar toda la lista de resultados con encabezados (separado por tabulaciones)" @click="copyResults">⧉ Copiar todo</button>
               <span class="muted">Exportar</span>
               <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a CSV" @click="doExport('csv')">⤓ CSV</button>
               <button class="ghost" :disabled="exporting || cur?.running" title="Exportar el resultado a JSON" @click="doExport('json')">⤓ JSON</button>
