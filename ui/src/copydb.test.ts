@@ -2,6 +2,8 @@
 // Pruebas de copydb.ts (T-SQL para copiar una base entre conexiones). Ejecutar: npm test
 import assert from 'node:assert/strict'
 import { INSERT_ROWS, emptyTableSql, maxKeySql, pageBatches, resumeKey, seededRand, wrapPage, MAX_STMT_ROWS, PAGE, dropTableSql, fmtSize, columnHint, countSql, parseBatch, probeSql, sortTables, whereError, ensureSchema, insertSql, makeMasker, maskedColumns, orderModules, pageKey, pageSize, pageSql, rowChars } from './copydb.ts'
+import { fkLevels, diffKeys, hashCols, hashPageSql, lookupSql, rowsByKeySql, splitRows, tupleKey, updateBatches, updateSql } from './copydb.ts'
+import { buildExtras, extrasSql, verifyProblem, verifySql } from './copydb.ts'
 import type { TableDdl } from './scriptgen.ts'
 
 const col = (name: string, type: string, o: Partial<TableDdl['columns'][0]> = {}) => ({ name, type, nullable: false, identity: null, computed: null, defaultName: null, defaultDef: null, collation: null, ...o })
@@ -125,5 +127,62 @@ const seqA = [ra(), ra(), ra()], seqB = [rb(), rb(), rb()]
 assert.deepEqual(seqA, seqB); assert.notDeepEqual(seqA, [rc(), rc(), rc()]); assert.ok(seqA.every(x => x >= 0 && x < 1))
 assert.equal(makeMasker(seededRand(42))('Juan 555-1234'), makeMasker(seededRand(42))('Juan 555-1234'))
 assert.notEqual(makeMasker(seededRand(42))('Juan 555-1234'), makeMasker(seededRand(43))('Juan 555-1234'))
+
+// tipos, secuencias y sinónimos: alias antes que tipos de tabla; cada uno se omite si ya existe
+const ex = buildExtras([
+  { rows: [['dbo', 'Tel', 'varchar', 20, 0, 0, 1]] },
+  { rows: [['dbo', 'Lista', 'Id', 'int', 4, 10, 0, 0], ['dbo', 'Lista', 'Nombre', 'nvarchar', 100, 0, 0, 1]] },
+  { rows: [['dbo', 'SeqFolio', 'bigint', 19, 0, '120', '1', '1', '9223372036854775807', 0, 1, null]] },
+  { rows: [['rep', 'Cli', '[otra].[dbo].[Cliente]']] },
+])
+assert.deepEqual(ex.map(e => `${e.kind}:${e.name}`), ['type:Tel', 'type:Lista', 'sequence:SeqFolio', 'synonym:Cli'])
+assert.equal(ex[0].sql, "IF TYPE_ID(N'[dbo].[Tel]') IS NULL CREATE TYPE [dbo].[Tel] FROM varchar(20) NULL;")
+assert.equal(ex[1].sql, "IF TYPE_ID(N'[dbo].[Lista]') IS NULL CREATE TYPE [dbo].[Lista] AS TABLE ([Id] int NOT NULL, [Nombre] nvarchar(50) NULL);")
+assert.ok(ex[2].sql.includes('CREATE SEQUENCE [dbo].[SeqFolio] AS bigint START WITH 121 INCREMENT BY 1') && ex[2].sql.endsWith('NO CYCLE CACHE;'))
+assert.equal(ex[3].sql, "IF OBJECT_ID(N'[rep].[Cli]', N'SN') IS NULL CREATE SYNONYM [rep].[Cli] FOR [otra].[dbo].[Cliente];")
+assert.deepEqual(buildExtras([]), [])
+assert.ok(extrasSql('d]b').includes('[d]]b].sys.sequences'))
+
+// verificación: suma sin columnas enmascaradas ni tipos que CHECKSUM no admite; filtro solo del lado del origen
+assert.equal(verifySql(t, '', true), 'SELECT COUNT_BIG(*), CHECKSUM_AGG(CHECKSUM([Id], [Telefono])) FROM [dbo].[Cli]') // sin Nota (xml), Calc ni rv
+assert.equal(verifySql(t, ' Id > 3 ', true, new Set(['Telefono'])), 'SELECT COUNT_BIG(*), CHECKSUM_AGG(CHECKSUM([Id])) FROM [dbo].[Cli] WHERE (Id > 3)')
+assert.equal(verifySql(t, '', false), 'SELECT COUNT_BIG(*), NULL FROM [dbo].[Cli]')
+assert.equal(verifyProblem([10, 5], [10, 5], Infinity, true), null)
+assert.equal(verifyProblem([10, 5], [3, 5], 3, true), null) // con tope de filas
+assert.ok(verifyProblem([10, 5], [9, 5], Infinity, true)?.includes('se esperaban 10'))
+assert.ok(verifyProblem([10, 5], [10, 6], Infinity, true)?.includes('contenido'))
+assert.equal(verifyProblem([10, 5], [10, 6], Infinity, false), null) // sin comparar la suma
+assert.equal(verifyProblem([0, null], [0, null], Infinity, true), null)
+
+// sincronizar: hash por llave, comparación y UPDATE
+const noMask = new Set<string>()
+assert.deepEqual(hashCols(t, ['Id'], noMask).map(c => c.name), ['Telefono']) // sin llave, calculadas, rowversion ni xml
+assert.deepEqual(hashCols(t, ['Id'], new Set(['Telefono'])).map(c => c.name), [])
+assert.equal(hashPageSql(t, ['Id'], null, 500, '', noMask), 'SELECT TOP (500) [Id], BINARY_CHECKSUM([Telefono]) FROM [dbo].[Cli] ORDER BY [Id]')
+assert.equal(hashPageSql(t, ['Id'], { values: [5], types: ['int'] }, 500, ' A = 1 ', new Set(['Telefono'])), 'SELECT TOP (500) [Id], 0 FROM [dbo].[Cli] WHERE (A = 1) AND (([Id] > 5)) ORDER BY [Id]')
+assert.equal(lookupSql(t, ['Id'], [[1], [2]], ['int'], noMask), 'SELECT [Id], BINARY_CHECKSUM([Telefono]) FROM [dbo].[Cli] WHERE [Id] IN (1, 2)')
+assert.equal(lookupSql(t, ['Id', 'Telefono'], [[1, 'a'], [2, 'b']], ['int', 'string'], noMask).split('WHERE ')[1], "([Id] = 1 AND [Telefono] = N'a') OR ([Id] = 2 AND [Telefono] = N'b')")
+assert.equal(rowsByKeySql(t, ['Id'], [[7]], ['int']), 'SELECT [Id], [Telefono], [Nota] FROM [dbo].[Cli] WHERE [Id] IN (7)')
+assert.equal(tupleKey(['AbC  ', 1]), tupleKey(['abc', 1])) // texto: sin mayúsculas ni espacios finales
+assert.notEqual(tupleKey([1, 2]), tupleKey([12]))
+assert.deepEqual(diffKeys([[1, 10], [2, 20], [3, 30]], [[1, 10], [2, 99]], 1), { missing: [[3]], changed: [[2]] })
+assert.deepEqual(diffKeys([['A', 5]], [['a', 5]], 1), { missing: [], changed: [] }) // misma llave aunque cambie la mayúscula
+assert.deepEqual(diffKeys([], [[1, 1]], 1), { missing: [], changed: [] }) // lo que sobra en el destino no se toca
+assert.deepEqual(splitRows([[1, 'x', null], [2, 'y', null]], [0], [[2]]), { inserts: [[2, 'y', null]], updates: [[1, 'x', null]] })
+// UPDATE: sin llave ni IDENTITY; columnas en el orden de copyCols (Id, Telefono, Nota)
+assert.equal(updateSql(t, ['Id'], [1, "o'k", '<a/>'], ['int', 'string', 'xml']), "UPDATE [dbo].[Cli] SET [Telefono] = N'o''k', [Nota] = '<a/>' WHERE [Id] = 1;")
+assert.equal(updateSql({ ...t, columns: [col('Id', 'int')] }, ['Id'], [1], ['int']), null) // solo llave: nada que actualizar
+const ub = updateBatches(t, ['Id'], [[1, 'a', null], [2, 'b', null], [3, 'c', null]], ['int', 'string', 'xml'], 2)
+assert.equal(ub.length, 2); assert.ok(ub[0].includes('BEGIN TRAN') && ub[0].includes('[Id] = 1') && ub[0].includes('[Id] = 2') && ub[1].includes('[Id] = 3'))
+assert.equal(verifyProblem([10, 5], [12, 5], Infinity, false, true), null) // sincronizar no borra: el destino puede tener de más
+assert.ok(verifyProblem([10, 5], [9, 5], Infinity, false, true)?.includes('al menos 10'))
+
+// niveles por claves foráneas: padres antes que hijos; ciclos y autorreferencias no bloquean
+const tb = (schema: string, name: string, refs: [string, string][] = []) => ({ ddl: { ...t, schema, name, fks: refs.map(([s, n]) => ({ name: 'fk', cols: ['x'], refSchema: s, refTable: n, refCols: ['y'], onDelete: '', onUpdate: '' })) } })
+const [cli, ped, lin, otra] = [tb('dbo', 'Cliente'), tb('ven', 'Pedido', [['dbo', 'cliente']]), tb('ven', 'Linea', [['ven', 'Pedido'], ['dbo', 'Cliente']]), tb('dbo', 'Otra', [['dbo', 'Otra'], ['x', 'FueraDeLaLista']])]
+assert.deepEqual(fkLevels([lin, ped, cli, otra]).map(l => l.map(x => x.ddl.name)), [['Cliente', 'Otra'], ['Pedido'], ['Linea']])
+const cA = tb('dbo', 'A', [['dbo', 'B']]), cB = tb('dbo', 'B', [['dbo', 'A']])
+assert.deepEqual(fkLevels([cA, cB]).map(l => l.length), [2]) // ciclo: juntas
+assert.deepEqual(fkLevels([]), [])
 
 console.log('copydb: ok')

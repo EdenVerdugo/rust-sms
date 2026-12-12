@@ -6,7 +6,7 @@ import { connect } from './cdp.mjs'
 const PROFILE = process.env.E2E_PROFILE || 'Local'
 const SRC = process.env.E2E_SRC || 'zz_cp_src'
 const DST = process.env.E2E_DST || 'zz_cp_dst'
-const TABLES = Number(process.env.E2E_TABLES || 4) // tablas del origen
+const TABLES = Number(process.env.E2E_TABLES || 6) // tablas del origen (las del fixture)
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 if (/prod|difarmer/i.test(PROFILE)) { console.error('Perfil de producción: se aborta.'); process.exit(2) }
 

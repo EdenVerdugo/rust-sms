@@ -6,11 +6,11 @@
 // Ante un corte de red reintenta solo (hasta MAX_OUTAGE_MS); se puede pausar; y el trabajo se guarda en disco para retomarlo si se cierra la aplicación.
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { cancel, closeTab, copyJobSave, execute, listProfiles, run as stream, unlockProfile, type Profile } from './api'
-import { BATCH_CHARS, MAX_BATCH, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
+import { BATCH_CHARS, MAX_BATCH, buildExtras, diffKeys, extrasSql, fkLevels, hashPageSql, lookupSql, rowsByKeySql, splitRows, updateBatches, verifyProblem, verifySql, type ExtraObj, MIN_BATCH, MAX_STMT_ROWS, PAGE, columnHint, copyCols, countSql, dropTableSql, emptyTableSql, ensureSchema, fmtSize, makeMasker, maskedColumns, maxKeySql, orderModules, pageBatches, pageKey, pageSize, pageSql, parseBatch, probeSql, resumeKey, rowChars, seededRand, sortTables, tableExistsSql, whereError, type SortKey } from './copydb'
 import { IDLE_STREAM_MS, MAX_OUTAGE_MS, NetTimeout, RETRY_S, WATCHDOG_MS, fmtDuration, isNetworkError, newJobId, newSeed, tableComplete, type CopyJob, type TableState } from './copyjob'
 import DbPicker from './DbPicker.vue'
 import type { Target } from './multi'
-import { buildSnapshot, schemaSql, type Snapshot } from './schemacmp'
+import { buildSnapshot, diffSchemas, schemaSql, type Snapshot } from './schemacmp'
 import { alterFromCreate, fullName, scriptCreateTableOnly, scriptTableExtras, type TableDdl } from './scriptgen'
 
 // resume: trabajo guardado en disco (la app se cerró o se cortó la red a mitad de una copia): el diálogo abre minimizado y ofrece retomarlo
@@ -20,6 +20,8 @@ const emit = defineEmits<{ close: [] }>()
 const q = (n: string) => '[' + n.replace(/]/g, ']]') + ']'
 const lit = (s: string) => s.replace(/'/g, "''")
 const S = '_copy::src', D = '_copy::dst', M = '_copy::mst'
+const MAX_PAR = 8 // tablas a la vez: cada una usa su propio par de conexiones (origen y destino)
+const tabsOf = (w: number) => (w ? { S: `${S}#${w}`, D: `${D}#${w}` } : { S, D })
 
 // where: filtro (condición WHERE) de las filas a copiar; wcount: filas que lo cumplen, tras «Probar y contar» (null = sin contar); open: editor del filtro abierto
 // st/copied/extras: avance de la copia (ver TableState); copied = filas ya cargadas; extras = índices, claves foráneas y CHECK ya creados
@@ -34,6 +36,11 @@ const dst = ref<Target | null>(props.resume?.dst ?? null)
 const newDb = ref(props.resume?.newDb ?? '')
 const replace = ref(props.resume?.replace ?? false)
 const withModules = ref(props.resume?.withModules ?? true)
+const syncMode = ref(props.resume?.sync ?? false) // destino existente: solo agrega las filas nuevas y actualiza las cambiadas (no borra nada)
+const parallel = ref(props.resume?.parallel ?? '1')
+const parallelN = computed(() => (/^\d+$/.test(parallel.value.trim()) && Number(parallel.value) >= 1 && Number(parallel.value) <= MAX_PAR ? Number(parallel.value) : null))
+const verifyOn = ref(true) // al terminar, comparar filas y contenido por tabla y el esquema contra el origen
+const extras = ref<ExtraObj[]>([]) // tipos, secuencias y sinónimos del origen
 const maskTerms = ref(props.resume?.maskTerms ?? 'tel, cel, movil, phone, mail, correo')
 const maxRows = ref(props.resume?.maxRows ?? '')
 const filter = ref('')
@@ -93,6 +100,8 @@ const blocked = computed(() => {
   if (dst.value.profileId === props.source.profileId && dstDb.value.toLowerCase() === props.source.db.toLowerCase()) return 'El origen y el destino son la misma base.'
   if (maxRows.value && !(Number(maxRows.value) > 0)) return 'El tope de filas debe ser un número positivo (o vacío para todas).'
   for (const r of chosen.value) { const e = r.data && whereError(r.where); if (e) return `Filtro de ${label(r)}: ${e}` }
+  if (syncMode.value && newDb.value.trim()) return 'Sincronizar necesita un destino que ya exista: quita el nombre de la base nueva.'
+  if (parallelN.value === null) return `Las tablas en paralelo deben ser un entero entre 1 y ${MAX_PAR}.`
   if (parseBatch(batch.value) === null) return `El tamaño de lote debe ser un entero entre ${MIN_BATCH} y ${MAX_BATCH.toLocaleString()}.`
   if (!chosen.value.length && !withModules.value) return 'No hay nada que copiar.'
   return ''
@@ -104,14 +113,16 @@ async function loadSource() {
   try {
     const db = props.source.db, id = props.source.profileId
     const D_ = q(db), T_ = `${D_}.sys.tables t JOIN ${D_}.sys.schemas s ON s.schema_id = t.schema_id`
-    const [sets, counts, files, meta] = await Promise.all([
+    const [sets, counts, files, meta, xsets] = await Promise.all([
       execute(S, schemaSql(db), db, undefined, id),
       // filas y tamaño por tabla; sin VIEW DATABASE STATE se cae a las filas de sys.partitions (sin tamaño)
       execute(S, `SELECT s.name, t.name, SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count END), SUM(ps.reserved_page_count) * 8.0 / 1024 FROM ${T_} JOIN ${D_}.sys.dm_db_partition_stats ps ON ps.object_id = t.object_id WHERE t.is_ms_shipped = 0 GROUP BY s.name, t.name`, db, undefined, id)
         .catch(() => execute(S, `SELECT s.name, t.name, SUM(p.rows), 0 FROM ${T_} JOIN ${D_}.sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1) WHERE t.is_ms_shipped = 0 GROUP BY s.name, t.name`, db, undefined, id)).catch(() => []),
       execute(S, `SELECT SUM(CASE WHEN type = 0 THEN size END) * 8.0 / 1024, SUM(CASE WHEN type = 1 THEN size END) * 8.0 / 1024 FROM ${D_}.sys.database_files`, db, undefined, id).catch(() => []),
       execute(S, `SELECT collation_name, compatibility_level, recovery_model_desc FROM sys.databases WHERE name = N'${lit(db)}'`, db, undefined, id).catch(() => []),
+      execute(S, extrasSql(db), db, undefined, id).catch(() => []), // sin permisos o versión vieja: se copia sin ellos
     ])
+    extras.value = buildExtras(xsets)
     snap.value = buildSnapshot(db, sets)
     const n = new Map((counts[0]?.rows ?? []).map(r => [`${r[0]}.${r[1]}`.toLowerCase(), { rows: Number(r[2]), mb: Number(r[3] ?? 0) }]))
     rows.value = [...snap.value.tables].sort(([a], [b]) => a.localeCompare(b)).map(([key, ddl]) => ({ key, ddl, count: n.get(key)?.rows ?? 0, mb: n.get(key)?.mb ?? 0, on: true, data: true, where: '', wcount: null, open: false, busy: false, werr: '', st: 'pending' as TableState, copied: 0, extras: false }))
@@ -138,7 +149,7 @@ onMounted(async () => {
   try { profiles.value = (await listProfiles()).profiles } catch { /* se verá al intentar conectar */ }
   await loadSource()
 })
-onUnmounted(() => { for (const t of [S, D, M]) void closeTab(t) })
+onUnmounted(() => { for (let w = 0; w < MAX_PAR; w++) { void closeTab(tabsOf(w).S); void closeTab(tabsOf(w).D) } void closeTab(M) })
 
 const setAll = (on: boolean) => { for (const r of shown.value) r.on = on }
 
@@ -173,7 +184,7 @@ const say = (ok: boolean, text: string) => log.value.push({ ok, text })
 function snapshotJob(): CopyJob {
   return {
     v: 1, id: jobId, started: startedAt, updated: Date.now(), source: { ...props.source }, dst: { ...dst.value! }, dstDb: dstDb.value, newDb: newDb.value, replace: replace.value, withModules: withModules.value,
-    maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
+    maskTerms: maskTerms.value, maxRows: maxRows.value, batch: batch.value, sync: syncMode.value, parallel: parallel.value, maskSeed, dbReady: dbReady.value, modsDone: modsDone.value,
     tables: rows.value.map(r => ({ key: r.key, on: r.on, data: r.data, where: r.where, wcount: r.wcount, count: r.count, mb: r.mb, st: r.st, copied: r.copied, extras: r.extras })),
     log: log.value.slice(-300),
   }
@@ -198,6 +209,8 @@ const CANCELLED = new Error('cancelado')
 /** El corte de red duró más que MAX_OUTAGE_MS: se detiene (el avance queda guardado y se puede reanudar). */
 class Outage extends Error {}
 let cancelled = false
+let aborting = false // un trabajador falló con un error que corta la copia entera: los demás se detienen en su siguiente petición
+const halted = () => cancelled || aborting
 let skipWait = false
 let failSince = 0 // desde cuándo falla la red sin que haya avance (0 = no falla)
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -206,8 +219,8 @@ const stops = (e: unknown) => e === CANCELLED || e instanceof Outage // errores 
 
 /** Punto de pausa y de cancelación: se pasa antes de cada petición. */
 async function gate() {
-  while (paused.value && !cancelled) await sleep(250)
-  if (cancelled) throw CANCELLED
+  while (paused.value && !halted()) await sleep(250)
+  if (halted()) throw CANCELLED
 }
 /** Si la petición no responde en `ms` (VPN caída sin error), la cancela y falla como corte de red para que se reconecte. */
 function guard<T>(tab: string, p: Promise<T>, ms = WATCHDOG_MS): Promise<T> {
@@ -223,7 +236,7 @@ async function backoff(what: string, e: unknown, attempt: number) {
   if (Date.now() - failSince > MAX_OUTAGE_MS) throw new Outage(`Sin conexión desde hace más de ${fmtDuration(MAX_OUTAGE_MS)}: ${errText(e)}`)
   persist(true)
   // el primer reintento es rápido (una conexión inactiva cortada se recupera casi al instante); después, cada RETRY_S
-  for (let s = attempt === 1 ? 3 : attempt === 2 ? 10 : RETRY_S; s > 0 && !skipWait && !cancelled; s--) {
+  for (let s = attempt === 1 ? 3 : attempt === 2 ? 10 : RETRY_S; s > 0 && !skipWait && !halted(); s--) {
     netMsg.value = `Sin conexión (${what}): reintentando en ${s} s · intento ${attempt} · caída hace ${fmtDuration(Date.now() - failSince)} — ${errText(e)}`
     await sleep(1000)
   }
@@ -234,7 +247,7 @@ async function retrying<T>(what: string, fn: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     await gate()
     try { return await fn() } catch (e) {
-      if (cancelled) throw CANCELLED
+      if (halted()) throw CANCELLED
       if (!isNetworkError(e)) throw e
       await backoff(what, e, attempt)
     }
@@ -274,7 +287,7 @@ async function start(resuming = false) {
   if (!resuming && blocked.value) return
   const sId = props.source.profileId, dId = dst.value!.profileId, sDb = props.source.db, tDb = dstDb.value
   const B = batchN.value, limit = limitN.value
-  phase.value = 'running'; cancelled = false; paused.value = false; netMsg.value = ''; failSince = 0; skipWait = false
+  phase.value = 'running'; cancelled = false; aborting = false; paused.value = false; netMsg.value = ''; failSince = 0; skipWait = false
   if (!resuming) {
     jobId = newJobId(); startedAt = Date.now(); maskSeed = newSeed(); dbReady.value = false; modsDone.value = false; log.value = []
     for (const r of rows.value) { r.st = 'pending'; r.copied = 0; r.extras = false }
@@ -285,13 +298,15 @@ async function start(resuming = false) {
   jobActive.value = true
   persist(true)
   const mask = makeMasker(seededRand(maskSeed)) // misma permutación que lo ya copiado
-  const runS = (sql: string) => guard(S, execute(S, sql, sDb, undefined, sId))
+  // `tab` = la conexión del trabajador (ver tabsOf); sin él, la principal
+  const runS = (sql: string, tab = S) => guard(tab, execute(tab, sql, sDb, undefined, sId))
   // al destino (escrituras): sin el reintento silencioso del backend, que podría repetir una página ya confirmada; el reintento lo hace `retrying` leyendo el estado real
-  const runD = (sql: string) => guard(D, execute(D, sql, tDb, true, dId))
+  const runD = (sql: string, tab = D) => guard(tab, execute(tab, sql, tDb, true, dId))
   const runM = (sql: string) => guard(M, execute(M, sql, undefined, true, dId))
 
   /** Copia los datos de una tabla; un corte de red repite desde el avance real del destino. */
-  async function copyTable(r: Row, n: number, total: number) {
+  async function copyTable(r: Row, n: number, total: number, w = 0) {
+    const { S: tS, D: tD } = tabsOf(w) // las conexiones de este trabajador
     const m = r.ddl, cols = copyCols(m), page = pageSize(m, B), perStmt = Math.min(B, MAX_STMT_ROWS)
     const maskIdx = new Set(maskedColumns(m, maskTerms.value))
     const pageK = pageKey(m) // llave para paginar la lectura del origen
@@ -303,7 +318,7 @@ async function start(resuming = false) {
     const progress = (extra = '') => { status.value = `${head} · ${r.copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''} filas${extra}` }
     const writePage = async (rs: unknown[][], types: string[]) => {
       const out = maskIdx.size ? rs.map(x => x.map((v, i) => (maskIdx.has(i) ? mask(v as never) : v))) : rs
-      for (const sql of pageBatches(m, out as never, types, perStmt)) { await gate(); dirty = true; await runD(sql) }
+      for (const sql of pageBatches(m, out as never, types, perStmt)) { await gate(); dirty = true; await runD(sql, tD) }
       r.copied += rs.length; progressed(); persist(); progress()
     }
     const once = async () => {
@@ -311,18 +326,18 @@ async function start(resuming = false) {
       if (dirty) {
         if (resumeK) {
           // retomar: el destino manda (una página confirmada a medias o con el acuse perdido no se duplica)
-          const [mk] = await runD(maxKeySql(m, resumeK))
+          const [mk] = await runD(maxKeySql(m, resumeK), tD)
           if (mk?.rows.length) {
             last = { values: mk.rows[0] as never[], types: mk.types }
-            if (Number.isFinite(limit)) { const [c] = await runD(`SELECT COUNT_BIG(*) FROM ${fullName(m.schema, m.name)}`); r.copied = Number(c.rows[0][0]) } // con tope de filas hace falta el conteo exacto
+            if (Number.isFinite(limit)) { const [c] = await runD(`SELECT COUNT_BIG(*) FROM ${fullName(m.schema, m.name)}`, tD); r.copied = Number(c.rows[0][0]) } // con tope de filas hace falta el conteo exacto
           } else r.copied = 0
-        } else { await runD(emptyTableSql(m)); r.copied = 0 } // sin llave utilizable: desde cero
+        } else { await runD(emptyTableSql(m), tD); r.copied = 0 } // sin llave utilizable: desde cero
       }
       if (pageK) {
         while (r.copied < limit) {
           await gate(); progress()
           const top = Math.min(page, limit - r.copied)
-          const [rs] = await runS(pageSql(m, pageK, last, top, r.where))
+          const [rs] = await runS(pageSql(m, pageK, last, top, r.where), tS)
           if (!rs?.rows.length) break
           const lr = rs.rows[rs.rows.length - 1]
           last = { values: keyIdx!.map(i => lr[i]) as never[], types: keyIdx!.map(i => rs.types[i]) }
@@ -335,14 +350,14 @@ async function start(resuming = false) {
         const push = (rs: unknown[][]) => {
           const t = types
           chain = chain.then(async () => {
-            if (failure || cancelled) return
-            try { await writePage(rs, t) } catch (e) { failure = e; void cancel(S) }
+            if (failure || halted()) return
+            try { await writePage(rs, t) } catch (e) { failure = e; void cancel(tS) }
           })
         }
-        const idle = setInterval(() => { if (Date.now() - lastRow > IDLE_STREAM_MS && !paused.value) { failure ??= new NetTimeout(); void cancel(S) } }, 15_000)
+        const idle = setInterval(() => { if (Date.now() - lastRow > IDLE_STREAM_MS && !paused.value) { failure ??= new NetTimeout(); void cancel(tS) } }, 15_000)
         progress(' · leyendo (sin llave única)…')
         try {
-          await stream(S, pageSql(m, null, null, Number.isFinite(limit) ? limit : undefined, r.where), e => {
+          await stream(tS, pageSql(m, null, null, Number.isFinite(limit) ? limit : undefined, r.where), e => {
             lastRow = Date.now()
             if (e.kind === 'columns') types = e.types
             else if (e.kind === 'rows') {
@@ -363,6 +378,94 @@ async function start(resuming = false) {
     r.st = 'done'
     say(true, `${label(r)}: ${r.copied.toLocaleString()} filas${r.where.trim() ? ' · con filtro' : ''}${maskIdx.size ? ` · ${maskIdx.size} columna(s) enmascarada(s)` : ''}`)
     persist(true)
+  }
+
+  /**
+   * Sincroniza una tabla con llave: por páginas de llave, compara el hash (BINARY_CHECKSUM) de cada fila del origen con el del destino y escribe solo las nuevas
+   * (INSERT) y las cambiadas (UPDATE); no borra nada. Cada página es idempotente (se vuelve a comparar), así que un corte de red repite solo esa página.
+   * Sin llave única no se puede comparar fila a fila: si el destino está vacío se copia completa, si no se omite.
+   */
+  async function syncTable(r: Row, n: number, total: number, w = 0) {
+    const { S: tS, D: tD } = tabsOf(w)
+    const m = r.ddl, cols = copyCols(m), page = pageSize(m, B), perStmt = Math.min(B, MAX_STMT_ROWS)
+    const maskIdx = new Set(maskedColumns(m, maskTerms.value))
+    const maskedNames = new Set([...maskIdx].map(i => cols[i].name))
+    const keys = pageKey(m)
+    if (!keys || keys.some(k => maskedNames.has(k))) {
+      const [c] = await retrying(`contando ${label(r)}`, () => runD(`SELECT COUNT_BIG(*) FROM ${fullName(m.schema, m.name)}`, tD))
+      if (r.st === 'copying' || Number(c.rows[0][0]) === 0) return copyTable(r, n, total, w) // vacía (o a medio copiar por nosotros): copia normal
+      r.st = 'skipped'; persist(true)
+      say(false, `${label(r)}: sin llave única en el origen, no se puede comparar fila a fila; se omitió (si el destino estuviera vacío se copiaría completa).`)
+      return
+    }
+    const keyIdx = keys.map(k => cols.findIndex(c => c.name === k))
+    r.st = 'copying'; r.copied = 0; persist(true)
+    let last: { values: never[]; types: string[] } | null = null, ins = 0, upd = 0
+    const progress = () => { status.value = `Sincronizando ${label(r)} (${n + 1} de ${total}) · revisadas ${r.copied.toLocaleString()}${r.count ? ` de ${r.count.toLocaleString()}` : ''} · ${ins.toLocaleString()} nuevas · ${upd.toLocaleString()} cambiadas` }
+    const masked = (rows: unknown[][]) => (maskIdx.size ? rows.map(x => x.map((v, i) => (maskIdx.has(i) ? mask(v as never) : v))) : rows)
+    while (r.copied < limit) {
+      await gate(); progress()
+      const top = Math.min(page, limit - r.copied)
+      const lastKey = last
+      const got = await retrying(`sincronizando ${label(r)}`, async () => {
+        const [hs] = await runS(hashPageSql(m, keys, lastKey, top, r.where, maskedNames), tS)
+        if (!hs?.rows.length) return null
+        const kt = keys.map((_, i) => hs.types[i])
+        const [ds] = await runD(lookupSql(m, keys, hs.rows.map(x => x.slice(0, keys.length)), kt, maskedNames), tD)
+        const { missing, changed } = diffKeys(hs.rows, ds?.rows ?? [], keys.length)
+        let a = 0, b = 0
+        if (missing.length || changed.length) {
+          const [fs] = await runS(rowsByKeySql(m, keys, [...missing, ...changed], kt), tS)
+          const { inserts, updates } = splitRows(fs.rows, keyIdx, missing)
+          for (const sql of pageBatches(m, masked(inserts) as never, fs.types, perStmt)) { await gate(); await runD(sql, tD) }
+          for (const sql of updateBatches(m, keys, masked(updates) as never, fs.types)) { await gate(); await runD(sql, tD) }
+          a = inserts.length; b = updates.length
+        }
+        return { rows: hs.rows, kt, a, b }
+      })
+      if (!got) break
+      const lr = got.rows[got.rows.length - 1]
+      last = { values: lr.slice(0, keys.length) as never[], types: got.kt }
+      r.copied += got.rows.length; ins += got.a; upd += got.b; progressed(); persist(); progress()
+      if (got.rows.length < top) break
+    }
+    r.st = 'done'
+    say(true, `${label(r)}: ${r.copied.toLocaleString()} filas revisadas · ${ins.toLocaleString()} nuevas · ${upd.toLocaleString()} actualizadas${r.where.trim() ? ' · con filtro' : ''}`)
+    persist(true)
+  }
+
+  /** Compara por tabla las filas (y una suma de comprobación) y luego el esquema completo; las diferencias se anotan en el registro. */
+  async function verifyCopy() {
+    const masks = (r: Row) => new Set(maskedColumns(r.ddl, maskTerms.value).map(i => copyCols(r.ddl)[i].name))
+    // la suma depende de la colación y, con tope de filas, el origen no tiene un subconjunto fijo: en esos casos solo se comparan las filas
+    const [dc] = await retrying('verificando', () => runM(`SELECT collation_name FROM sys.databases WHERE name = N'${lit(tDb)}'`))
+    // al sincronizar el destino puede tener filas de más (no se borra), así que tampoco hay suma ni igualdad de filas
+    const sync = syncMode.value
+    const sum = !Number.isFinite(limit) && !sync && !!info.value?.collation && dc?.rows[0]?.[0] === info.value.collation
+    const list = rows.value.filter(r => r.on && r.data && r.st === 'done')
+    let bad = 0
+    for (const [n, r] of list.entries()) {
+      status.value = `Verificando ${label(r)} (${n + 1} de ${list.length})…`
+      try {
+        const ms = masks(r)
+        const [a] = await retrying(`verificando ${label(r)}`, () => runS(verifySql(r.ddl, r.where, sum, ms)))
+        const [b] = await retrying(`verificando ${label(r)}`, () => runD(verifySql(r.ddl, '', sum, ms)))
+        const p = verifyProblem(a.rows[0], b.rows[0], limit, sum, sync)
+        if (p) { bad++; say(false, `Verificación de ${label(r)}: ${p}`) }
+      } catch (e) {
+        if (stops(e) || isNetworkError(e)) throw e
+        bad++; say(false, `Verificación de ${label(r)}: no se pudo comprobar. ${e}`)
+      }
+    }
+    status.value = 'Verificando el esquema…'
+    const done = new Set(rows.value.filter(r => r.on && r.st === 'done').map(r => r.key))
+    const dsets = await retrying('verificando el esquema', () => runD(schemaSql(tDb)))
+    const diffs = diffSchemas(snap.value!, buildSnapshot(tDb, dsets)).filter(d => d.change !== 'drop' && (d.group === 'table' ? done.has(d.name.toLowerCase()) : withModules.value && modsDone.value))
+    for (const d of diffs.slice(0, 40)) say(false, `Esquema, ${d.group} ${d.name}: ${d.detail.slice(0, 3).join('; ')}`)
+    if (diffs.length > 40) say(false, `…y ${diffs.length - 40} diferencias de esquema más.`)
+    const rowsNote = sum ? 'filas y contenido' : 'filas'
+    if (bad || diffs.length) say(false, `Verificación: ${bad} tabla(s) con datos distintos y ${diffs.length} diferencia(s) de esquema. Si el origen estaba en uso durante la copia, es normal que el conteo difiera.`)
+    else say(true, `Verificación correcta: ${list.length} tabla(s) con ${rowsNote} iguales y esquema sin diferencias.`)
   }
 
   try {
@@ -387,6 +490,20 @@ async function start(resuming = false) {
       dbReady.value = true; persist(true)
     }
 
+    // ---- tipos y secuencias (las tablas los usan); cada sentencia se omite si el objeto ya existe, así que repetirlas al retomar es inocuo
+    const pre = extras.value.filter(e => e.kind !== 'synonym')
+    if (pre.length) {
+      status.value = 'Tipos y secuencias…'
+      let ok = 0
+      for (const e of pre) {
+        try {
+          await retrying(`${e.kind} ${e.name}`, async () => { const sch = ensureSchema(e.schema); if (sch) await runD(sch); await runD(e.sql) })
+          ok++
+        } catch (err) { if (stops(err) || isNetworkError(err)) throw err; say(false, `${e.kind === 'type' ? 'Tipo' : 'Secuencia'} ${e.schema}.${e.name}: ${err}`) }
+      }
+      if (!resuming) say(true, `${ok} de ${pre.length} tipos y secuencias procesados.`)
+    }
+
     // ---- tablas (una tabla que quedó «creating» a medias la creamos nosotros: si ya existe se acepta)
     for (const r of rows.value.filter(r => r.on && (r.st === 'pending' || r.st === 'creating'))) {
       await gate()
@@ -398,7 +515,7 @@ async function start(resuming = false) {
         const res = await retrying(`creando ${label(r)}`, async () => {
           const [e] = await runD(tableExistsSql(r.ddl))
           if (e.rows[0][0] !== null) {
-            if (wasCreating || attempted) return 'ok'
+            if (wasCreating || attempted || syncMode.value) return 'ok' // sincronizar: la tabla existente se conserva y se completa
             if (!replace.value) return 'skip'
             await runD(dropTableSql(r.ddl))
           }
@@ -418,11 +535,22 @@ async function start(resuming = false) {
 
     // ---- datos
     const todo = rows.value.filter(r => r.on && r.data && (r.st === 'created' || r.st === 'copying' || r.st === 'failed'))
-    for (const [n, r] of todo.entries()) {
-      try { await copyTable(r, n, todo.length) } catch (e) {
-        if (stops(e) || isNetworkError(e)) throw e
-        r.st = 'failed'; say(false, `${label(r)}: falló tras ${r.copied.toLocaleString()} filas. ${e}`); persist(true)
+    // varias tablas a la vez, cada trabajador con sus propias conexiones; un error que corta todo (red caída por mucho tiempo, cancelación) detiene a los demás
+    // al sincronizar el destino ya tiene sus claves foráneas: los padres van antes que los hijos (un nivel entero antes del siguiente)
+    let fatal: unknown = null
+    for (const level of syncMode.value ? fkLevels(todo) : [todo]) {
+      let next = 0
+      const worker = async (w: number) => {
+        for (let i = next++; i < level.length && !halted(); i = next++) {
+          const r = level[i], n = todo.indexOf(r)
+          try { await (syncMode.value ? syncTable(r, n, todo.length, w) : copyTable(r, n, todo.length, w)) } catch (e) {
+            if (stops(e) || isNetworkError(e)) { fatal ??= e; aborting = true; return }
+            r.st = 'failed'; say(false, `${label(r)}: falló tras ${r.copied.toLocaleString()} filas. ${e}`); persist(true)
+          }
+        }
       }
+      await Promise.all(Array.from({ length: Math.min(parallelN.value ?? 1, level.length) }, (_, w) => worker(w)))
+      if (fatal) throw fatal
     }
 
     // ---- índices, claves foráneas y CHECK (después de los datos: más rápido); FK y CHECK sin validar lo ya cargado.
@@ -451,8 +579,10 @@ async function start(resuming = false) {
           status.value = `Módulos (pasada ${pass}): ${m.schema}.${m.name}`
           try {
             await retrying(`${m.schema}.${m.name}`, async () => {
+              const sch = ensureSchema(m.schema)
+              if (sch) await runD(sch)
               const [e] = await runD(`SELECT OBJECT_ID(N'${lit(fullName(m.schema, m.name))}')`)
-              if (e.rows[0][0] !== null && !replace.value) return // ya existe: se conserva
+              if (e.rows[0][0] !== null && !replace.value && !syncMode.value) return // ya existe: se conserva (al sincronizar se actualiza con ALTER)
               await runD(e.rows[0][0] !== null ? alterFromCreate(m.definition) : m.definition)
             })
           } catch (err) { if (stops(err) || isNetworkError(err)) throw err; failed.push({ m, err: String(err) }) }
@@ -465,6 +595,23 @@ async function start(resuming = false) {
       modsDone.value = !failed.length; persist(true)
       say(true, `${total - failed.length} de ${total} módulos procesados.`)
     }
+
+    // ---- sinónimos (pueden apuntar a vistas o tablas ya creadas)
+    const syns = extras.value.filter(e => e.kind === 'synonym')
+    if (withModules.value && syns.length) {
+      status.value = 'Sinónimos…'
+      let ok = 0
+      for (const e of syns) {
+        try {
+          await retrying(`sinónimo ${e.name}`, async () => { const sch = ensureSchema(e.schema); if (sch) await runD(sch); await runD(e.sql) })
+          ok++
+        } catch (err) { if (stops(err) || isNetworkError(err)) throw err; say(false, `Sinónimo ${e.schema}.${e.name}: ${err}`) }
+      }
+      if (!resuming) say(true, `${ok} de ${syns.length} sinónimos procesados.`)
+    }
+
+    // ---- verificación: lo que quedó en el destino contra el origen
+    if (verifyOn.value) await verifyCopy()
     status.value = complete() ? 'Listo.' : 'Terminó con tablas incompletas: revisa el registro y pulsa «Reanudar».'
   } catch (e) {
     if (e === CANCELLED) { status.value = 'Cancelado. Puedes reanudar desde donde quedó.'; say(true, 'Cancelado por el usuario.') } else {
@@ -479,7 +626,7 @@ async function start(resuming = false) {
 
 const complete = () => rows.value.every(tableComplete) && (!withModules.value || modsDone.value)
 const canResume = computed(() => phase.value === 'done' && jobActive.value)
-function stop() { cancelled = true; paused.value = false; void cancel(S); void cancel(D) }
+function stop() { cancelled = true; paused.value = false; for (let w = 0; w < MAX_PAR; w++) { void cancel(tabsOf(w).S); void cancel(tabsOf(w).D) } }
 function discard() { clearJob(); emit('close') }
 const fails = computed(() => log.value.filter(l => !l.ok).length)
 const statusLine = computed(() => (paused.value ? `En pausa · ${status.value}` : netMsg.value || status.value))
@@ -557,14 +704,16 @@ defineExpose({ expand: () => { mini.value = false } })
 
         <div v-if="info || rows.length" class="info">
           <div v-if="info"><b>Tamaño:</b> datos {{ fmtSize(info.dataMb) }} · log {{ fmtSize(info.logMb) }} (archivos)<template v-if="totalMb"> · ≈ {{ fmtSize(totalMb) }} en tablas e índices</template></div>
-          <div><b>Contenido:</b> {{ rows.length }} tablas · {{ totalRows.toLocaleString() }} filas · {{ snap?.modules.size ?? 0 }} módulos (vistas, funciones, procedimientos, triggers)</div>
+          <div><b>Contenido:</b> {{ rows.length }} tablas · {{ totalRows.toLocaleString() }} filas · {{ snap?.modules.size ?? 0 }} módulos (vistas, funciones, procedimientos, triggers)<template v-if="extras.length"> · {{ extras.filter(e => e.kind === 'type').length }} tipos · {{ extras.filter(e => e.kind === 'sequence').length }} secuencias · {{ extras.filter(e => e.kind === 'synonym').length }} sinónimos</template></div>
           <div v-if="info?.collation"><b>Colación:</b> {{ info.collation }} · compatibilidad {{ info.compat }} · recuperación {{ info.recovery }}</div>
           <div v-if="biggest.length"><b>Más grandes:</b> {{ biggest.map(r => `${r.ddl.name} (${fmtSize(r.mb)})`).join(', ') }}</div>
         </div>
 
         <div class="opts">
-          <label class="check"><input v-model="replace" type="checkbox" /> Reemplazar tablas y módulos que ya existan en el destino (borra sus datos; las claves foráneas de otras tablas hacia ellas se eliminan)</label>
-          <label class="check"><input v-model="withModules" type="checkbox" /> Copiar vistas, funciones, procedimientos y triggers ({{ snap?.modules.size ?? 0 }})</label>
+          <label class="check"><input v-model="replace" type="checkbox" :disabled="syncMode" /> Reemplazar tablas y módulos que ya existan en el destino (borra sus datos; las claves foráneas de otras tablas hacia ellas se eliminan)</label>
+          <label class="check"><input v-model="withModules" type="checkbox" /> Copiar vistas, funciones, procedimientos, triggers ({{ snap?.modules.size ?? 0 }}) y sinónimos</label>
+          <label class="check"><input v-model="syncMode" type="checkbox" @change="replace = false" /> Sincronizar con un destino existente: solo agrega las filas nuevas y actualiza las cambiadas (compara por llave y hash; no borra nada, y las vistas, procedimientos y demás módulos se actualizan). Las tablas sin llave única solo se copian si el destino las tiene vacías</label>
+          <label class="check"><input v-model="verifyOn" type="checkbox" /> Verificar al terminar: compara filas, contenido (suma de comprobación) y esquema contra el origen; recorre las tablas de nuevo en ambos lados</label>
           <label>Enmascarar columnas de texto cuyo nombre contenga (separadas por comas; vacío = no enmascarar)</label>
           <input v-model="maskTerms" type="text" autocomplete="off" />
           <p class="note"><template v-if="masked.length">Se enmascararán {{ masked.length }} columnas: {{ masked.slice(0, 8).join(', ') }}{{ masked.length > 8 ? '…' : '' }}. Letras y dígitos se cambian por otros (mismo valor → mismo resultado) y los signos se conservan.</template><template v-else>Ninguna columna se enmascarará: los datos viajan tal cual.</template></p>
@@ -573,6 +722,9 @@ defineExpose({ expand: () => { mini.value = false } })
           <label>Filas por lote (recomendado {{ PAGE }}; de {{ MIN_BATCH }} a {{ MAX_BATCH.toLocaleString() }})</label>
           <input v-model="batch" type="text" inputmode="numeric" autocomplete="off" class="short" />
           <p class="note">Cada lote es una lectura en el origen y sus INSERT en el destino (máx. {{ MAX_STMT_ROWS }} filas por INSERT). Más grande = menos viajes de red pero más memoria; en redes lentas o tablas anchas, baja el valor. Las tablas con imágenes o texto largo usan la décima parte.</p>
+          <label>Tablas a la vez (de 1 a {{ MAX_PAR }}; cada una usa sus propias conexiones al origen y al destino)</label>
+          <input v-model="parallel" type="text" inputmode="numeric" autocomplete="off" class="short" />
+          <p class="note">Con más de una, el tiempo baja si la red y los servidores aguantan, pero cada tabla en curso tiene su lote en memoria y la carga sobre el origen sube. Con 3 o 4 suele bastar.</p>
         </div>
 
         <div class="listbar">
