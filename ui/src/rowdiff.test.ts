@@ -10,6 +10,13 @@ const src = (columns: string[], rows: Value[][]): Source => ({ columns, length: 
 assert.ok(sameCell(1, '1') && sameCell('1.0', 1) && sameCell(null, undefined) && sameCell('x', 'x') && sameCell(true, 1) && sameCell('9007199254740993', '9007199254740993'))
 assert.ok(!sameCell(null, '') && !sameCell(null, 0) && !sameCell('a', 'b') && !sameCell(1, 2) && !sameCell('9007199254740993', '9007199254740992'))
 
+// texto que parece número: con tipos, '001' y '1' son distintos (llave y celda); en columnas numéricas siguen siendo iguales
+const T = (types: string[], rows: Value[][]): Source => ({ columns: ['k', 'v'], types, length: rows.length, get: (r, c) => rows[r][c] })
+const tx = diffRows(T(['string', 'string'], [['001', 'a'], ['1', 'b']]), T(['string', 'string'], [['001', 'a'], ['1', 'z']]), ['k'])
+assert.equal(tx.same, 1); assert.equal(tx.changed.length, 1); assert.equal(tx.duplicateKeysA, 0)
+assert.equal(diffRows(T(['int', 'decimal'], [[1, '1.50']]), T(['int', 'decimal'], [['1', '1.5']]), ['k']).same, 1)
+assert.equal(diffRows(T(['string', 'string'], [[1, '007']]), T(['string', 'string'], [[1, '7']]), ['k']).changed.length, 1)
+
 // con llave: iguales, cambiadas, solo en un lado; las columnas se emparejan por nombre sin importar mayúsculas ni orden
 const A = src(['Id', 'Nombre', 'Saldo', 'SoloA'], [[1, 'Ana', 10, 'x'], [2, 'Beto', 20, 'x'], [3, 'Carla', 30, 'x'], [4, 'Dani', null, 'x']])
 const B = src(['saldo', 'ID', 'nombre', 'SoloB'], [[10, 1, 'Ana', 'y'], [25, 2, 'Beto', 'y'], [40, 5, 'Eva', 'y'], [null, 4, 'Dani', 'y']])

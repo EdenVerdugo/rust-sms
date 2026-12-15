@@ -2,7 +2,10 @@
 // Sirve para comparar el resultado de una consulta entre servidores y los datos de una tabla entre bases. Puro y sin DOM: se prueba con Node.
 import type { Value } from './api.ts'
 
-export interface Source { columns: string[]; length: number; get(r: number, c: number): Value }
+export interface Source { columns: string[]; types?: string[]; length: number; get(r: number, c: number): Value }
+
+// categorías del servidor cuyo valor es un número: solo ahí '1' y '1.0' son lo mismo (en un varchar '001' y '1' son distintos)
+const NUMERIC = new Set(['bool', 'int', 'bigint', 'intn', 'float', 'money', 'decimal'])
 
 export interface RowChange { a: number; b: number; cols: number[] } // cols = índices (en `cols` del resultado) de las celdas distintas
 export interface RowDiff {
@@ -21,10 +24,11 @@ export interface RowDiff {
 }
 
 /** Mismo valor aunque uno sea número y el otro texto (1, '1', '1.0'), y NULL solo con NULL. */
-export function sameCell(a: Value | undefined, b: Value | undefined): boolean {
+export function sameCell(a: Value | undefined, b: Value | undefined, loose = true): boolean {
   if (a === null || a === undefined) return b === null || b === undefined
   if (b === null || b === undefined) return false
   if (a === b) return true
+  if (!loose) return String(a) === String(b)
   if (typeof a === 'boolean' || typeof b === 'boolean') return String(a) === String(b) || Number(a) === Number(b)
   const na = Number(a), nb = Number(b)
   if (a !== '' && b !== '' && Number.isFinite(na) && Number.isFinite(nb) && /^[+-]?\d/.test(String(a)) && /^[+-]?\d/.test(String(b))) {
@@ -35,7 +39,7 @@ export function sameCell(a: Value | undefined, b: Value | undefined): boolean {
 }
 
 const SEP = '\u0001'
-const norm = (v: Value) => (v === null || v === undefined ? '\u0000NULL' : typeof v === 'number' || /^[+-]?\d+(\.\d+)?$/.test(String(v)) ? String(Number(v)) === 'NaN' ? String(v) : String(Number(v)) : String(v))
+const norm = (v: Value, loose = true) => (v === null || v === undefined ? '\u0000NULL' : !loose ? String(v) : typeof v === 'number' || /^[+-]?\d+(\.\d+)?$/.test(String(v)) ? String(Number(v)) === 'NaN' ? String(v) : String(Number(v)) : String(v))
 
 /**
  * keyNames vacío = sin llave: se compara como conjuntos de filas completas (las que sobran de un lado son "solo A" o "solo B").
@@ -47,6 +51,8 @@ export function diffRows(A: Source, B: Source, keyNames: string[]): RowDiff {
   const cols: RowDiff['cols'] = []
   A.columns.forEach((name, a) => { const b = bIdx.get(lower(name)); if (b !== undefined) cols.push({ name, a, b }) })
   const inA = new Set(A.columns.map(lower))
+  // comparación numérica flexible solo si las dos columnas son numéricas (sin tipos: como antes)
+  const loose = cols.map(c => { const ta = A.types?.[c.a], tb = B.types?.[c.b]; return !ta || !tb || (NUMERIC.has(ta) && NUMERIC.has(tb)) })
   const out: RowDiff = {
     cols,
     onlyColsA: A.columns.filter(c => !bIdx.has(lower(c))),
@@ -57,7 +63,7 @@ export function diffRows(A: Source, B: Source, keyNames: string[]): RowDiff {
 
   if (!out.keys.length) {
     // sin llave: conjunto de filas completas con su cantidad (las repetidas cuentan)
-    const rowKey = (S: Source, r: number, side: 'a' | 'b') => cols.map(c => norm(S.get(r, c[side]))).join(SEP)
+    const rowKey = (S: Source, r: number, side: 'a' | 'b') => cols.map((c, i) => norm(S.get(r, c[side]), loose[i])).join(SEP)
     const pool = new Map<string, number[]>()
     for (let r = 0; r < B.length; r++) { const k = rowKey(B, r, 'b'); const l = pool.get(k); if (l) l.push(r); else pool.set(k, [r]) }
     for (let r = 0; r < A.length; r++) {
@@ -69,7 +75,7 @@ export function diffRows(A: Source, B: Source, keyNames: string[]): RowDiff {
     return out
   }
 
-  const keyOf = (S: Source, r: number, side: 'a' | 'b') => out.keys.map(i => norm(S.get(r, cols[i][side]))).join(SEP)
+  const keyOf = (S: Source, r: number, side: 'a' | 'b') => out.keys.map(i => norm(S.get(r, cols[i][side]), loose[i])).join(SEP)
   const bRows = new Map<string, number>()
   for (let r = 0; r < B.length; r++) { const k = keyOf(B, r, 'b'); if (bRows.has(k)) out.duplicateKeysB++; else bRows.set(k, r) }
   const seen = new Set<string>()
@@ -80,7 +86,7 @@ export function diffRows(A: Source, B: Source, keyNames: string[]): RowDiff {
     seen.add(k)
     const br = bRows.get(k)
     if (br === undefined) { out.onlyA.push(r); continue }
-    const diff = compare.filter(i => !sameCell(A.get(r, cols[i].a), B.get(br, cols[i].b)))
+    const diff = compare.filter(i => !sameCell(A.get(r, cols[i].a), B.get(br, cols[i].b), loose[i]))
     if (diff.length) out.changed.push({ a: r, b: br, cols: diff })
     else out.same++
   }

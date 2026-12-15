@@ -69,11 +69,12 @@ SELECT c.name FROM ${q(t.db)}.sys.indexes i JOIN ${q(t.db)}.sys.index_columns ic
 }
 
 const commonCols = ref<string[]>([])
+const skippedNote = ref('') // columnas que no se comparan por existir en un solo lado
 async function compare() {
   const s = src.value, d = dst.value
   if (!s || !d || !tSrc.value || !tDst.value) return
   if (s.profileId === d.profileId && s.db === d.db && tSrc.value === tDst.value) { err.value = 'El origen y el destino son la misma tabla.'; return }
-  busy.value = true; err.value = ''; res.value = null; sel.value = new Set()
+  busy.value = true; err.value = ''; res.value = null; sel.value = new Set(); widths.value = {}
   const t0 = performance.now()
   try {
     status.value = 'Leyendo la estructura de las dos tablas…'
@@ -82,6 +83,9 @@ async function compare() {
     // columnas comparables: están en las dos, no son calculadas y no son timestamp/rowversion
     const cols = ms.cols.filter(c => { const o = dm.get(c.name.toLowerCase()); return o && !c.computed && !o.computed && !/^(timestamp|rowversion)$/i.test(c.type) })
     commonCols.value = cols.map(c => c.name)
+    const skipped = (m: Meta, o: Meta) => m.cols.filter(c => !o.cols.some(x => x.name.toLowerCase() === c.name.toLowerCase())).map(c => c.name)
+    const sA = skipped(ms, md), sB = skipped(md, ms)
+    skippedNote.value = [sA.length ? `solo en el origen: ${sA.join(', ')}` : '', sB.length ? `solo en el destino: ${sB.join(', ')}` : ''].filter(Boolean).join(' · ')
     if (!cols.length) throw new Error('Las dos tablas no comparten ninguna columna comparable.')
     const keyNames = keysPick.value.length && keysPick.value.every(k => commonCols.value.includes(k)) ? keysPick.value : ms.pk.filter(k => commonCols.value.includes(k))
     if (!keyNames.length) {
@@ -100,7 +104,7 @@ async function compare() {
 
     const typed: Col[] = cols.map((c, i) => ({ name: c.name, type: A.types[i] ?? 'string', identity: !!dm.get(c.name.toLowerCase())?.identity }))
     status.value = 'Comparando…'
-    const diff = diffRows({ columns: A.columns, length: A.rows.length, get: (r, c) => A.rows[r][c] }, { columns: B.columns, length: B.rows.length, get: (r, c) => B.rows[r][c] }, keyNames)
+    const diff = diffRows({ columns: A.columns, types: A.types, length: A.rows.length, get: (r, c) => A.rows[r][c] }, { columns: B.columns, types: B.types, length: B.rows.length, get: (r, c) => B.rows[r][c] }, keyNames)
     res.value = { cols: typed, keys: keyNames.map(k => typed.find(c => c.name.toLowerCase() === k.toLowerCase())!), A: A.rows, B: B.rows, diff, table: full(d.db, tDst.value) }
     const ids = new Set<string>()
     diff.changed.forEach((_, i) => ids.add(`u${i}`)); diff.onlyA.forEach((_, i) => ids.add(`i${i}`)); diff.onlyB.forEach((_, i) => ids.add(`d${i}`))
@@ -128,6 +132,16 @@ const lines = computed<{ list: Line[]; total: number }>(() => {
   if (want('d')) r.diff.onlyB.forEach((b, i) => out.push({ id: `d${i}`, kind: 'd', cells: at(r.B, b).map(v => ({ v, diff: false })) }))
   return { list: out.slice(0, CAP), total: out.length }
 })
+// anchos de columna (px) que se arrastran desde el borde del encabezado; se reinician al comparar de nuevo
+const widths = ref<Record<string, number>>({})
+const wOf = (n: string) => widths.value[n] ?? 140
+const tableW = computed(() => 30 + 80 + (res.value?.cols ?? []).reduce((a, c) => a + wOf(c.name), 0))
+function startResize(e: MouseEvent, n: string) {
+  const x0 = e.clientX, w0 = wOf(n)
+  const move = (m: MouseEvent) => { widths.value = { ...widths.value, [n]: Math.max(40, w0 + m.clientX - x0) } }
+  const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
+  window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
+}
 const KIND = { u: 'Actualizar', i: 'Insertar', d: 'Eliminar' }
 const show = (v: Value | undefined) => (v === null || v === undefined ? 'NULL' : String(v))
 const toggle = (id: string) => { const s = new Set(sel.value); if (s.has(id)) s.delete(id); else s.add(id); sel.value = s }
@@ -211,6 +225,7 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); void closeTab('_
         <span class="muted">Llave:</span>
         <label v-for="c in commonCols" :key="c" class="k"><input type="checkbox" :checked="keysPick.includes(c)" @change="keysPick = keysPick.includes(c) ? keysPick.filter(x => x !== c) : [...keysPick, c]" /> {{ c }}</label>
       </div>
+      <div v-if="skippedNote" class="warn line">Columnas no comparadas — {{ skippedNote }}</div>
       <div v-if="status" class="muted line">{{ status }}</div>
       <div v-if="err" class="err">{{ err }}</div>
 
@@ -231,8 +246,9 @@ onUnmounted(() => { window.removeEventListener('keydown', esc); void closeTab('_
             </template>
           </div>
           <div class="tbl">
-            <table>
-              <thead><tr><th /><th>Acción</th><th v-for="c in res.cols" :key="c.name" :class="{ key: res.keys.some(k => k.name === c.name) }">{{ c.name }}</th></tr></thead>
+            <table :style="{ width: tableW + 'px' }">
+              <colgroup><col style="width: 30px" /><col style="width: 80px" /><col v-for="c in res.cols" :key="c.name" :style="{ width: wOf(c.name) + 'px' }" /></colgroup>
+              <thead><tr><th /><th>Acción</th><th v-for="c in res.cols" :key="c.name" :class="{ key: res.keys.some(k => k.name === c.name) }">{{ c.name }}<span class="rs" @mousedown.prevent="startResize($event, c.name)" /></th></tr></thead>
               <tbody>
                 <tr v-for="l in lines.list" :key="l.id" :class="l.kind">
                   <td><input type="checkbox" :checked="sel.has(l.id)" @change="toggle(l.id)" /></td>
@@ -293,10 +309,11 @@ h2 { margin: 0; font-size: 16px; }
 .ok { color: var(--ok-fg); } .bad { color: var(--danger); font-weight: 600; } .warn { color: var(--warn-fg); }
 .tbl { flex: 1; min-height: 0; overflow: auto; margin: 0 16px 8px; border: 1px solid var(--border); border-radius: 6px; }
 .cap { padding: 6px 10px; }
-table { width: 100%; border-collapse: collapse; font: 12px/1.6 Consolas, monospace; }
-th { position: sticky; top: 0; padding: 3px 10px; text-align: left; background: var(--panel2); color: var(--muted); white-space: nowrap; }
+table { table-layout: fixed; border-collapse: collapse; font: 12px/1.6 Consolas, monospace; }
+th { position: sticky; top: 0; padding: 3px 10px; text-align: left; background: var(--panel2); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rs { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: col-resize; } .rs:hover { background: var(--accent); }
 th.key { color: var(--accent); }
-td { padding: 2px 10px; white-space: nowrap; border-top: 1px solid var(--border); }
+td { padding: 2px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-top: 1px solid var(--border); }
 .st { font-family: 'Segoe UI', sans-serif; font-size: 11px; }
 tr.i td { background: color-mix(in srgb, var(--ok-fg) 16%, transparent); } tr.d td { background: color-mix(in srgb, var(--del-fg) 16%, transparent); }
 tr.u .st { color: var(--warn-fg); } tr.i .st { color: var(--ok-fg); } tr.d .st { color: var(--del-fg); }
