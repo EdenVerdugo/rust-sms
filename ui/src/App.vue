@@ -51,6 +51,7 @@ import { MAX_ROWS, runTool, type Policy, type Rows, type ToolDeps } from './assi
 import { depsSql, parseDeps } from './deps'
 import { applyStats, parseTableMeta, tableMetaSql, tableStatsSql } from './tablemeta'
 import DefinitionPeek from './DefinitionPeek.vue'
+import TextCompare, { type Source } from './TextCompare.vue'
 import DefinitionRefs from './DefinitionRefs.vue'
 import { nameParts } from './catalog'
 import { registerBinVarCompletions, registerBinVarHover, registerFormatter, registerLintActions, registerSqlProviders, registerTabExpand, registerUserSnippets } from './sqlProviders'
@@ -922,6 +923,19 @@ async function openExportQuery() {
 const exporting = ref(false)
 // clic derecho en la pestaña de un resultado: exportar ese result set sin tener que seleccionarlo
 const tabMenu = ref<{ x: number; y: number; id: string } | null>(null)
+const textCmp = ref<{ sources: Source[]; left: number; right: number } | null>(null) // comparar texto de pestañas / selección
+/** left/right = id de pestaña; sin left y con texto seleccionado, el lado izquierdo es la selección. */
+function openTextCmp(right?: string, left?: string) {
+  const sel = editor.getSelection()
+  const selText = !left && sel && !sel.isEmpty() ? editor.getModel()!.getValueInRange(sel) : ''
+  const sources: Source[] = tabs.value.map(t => ({ label: t.title, text: models.get(t.id)!.getValue() }))
+  const idx = (id?: string) => tabs.value.findIndex(t => t.id === id)
+  if (selText) sources.unshift({ label: `Selección de «${cur.value?.title}»`, text: selText })
+  const off = selText ? 1 : 0
+  const li = selText ? 0 : idx(left ?? active.value) + off
+  const ri = right ? idx(right) + off : (tabs.value.length > 1 ? (idx(active.value) + 1) % tabs.value.length + off : li)
+  textCmp.value = { sources, left: li, right: ri }
+}
 async function closeMany(ids: string[]) {
   for (const id of ids) {
     if (!tabs.value.some(t => t.id === id)) continue
@@ -933,6 +947,7 @@ const tabItems = (id: string): MenuItem[] => {
   const ids = tabs.value.map(t => t.id)
   const i = ids.indexOf(id)
   return [
+    { label: 'Comparar con la pestaña activa…', disabled: id === active.value, action: () => openTextCmp(id, active.value) },
     { label: 'Cerrar', action: () => void requestClose(id) },
     { label: 'Cerrar otras', disabled: ids.length < 2, action: () => void closeMany(ids.filter(x => x !== id)) },
     { label: 'Cerrar a la derecha', disabled: i === ids.length - 1, action: () => void closeMany(ids.slice(i + 1)) },
@@ -1193,6 +1208,7 @@ const menus = computed(() => {
       label: 'Herramientas',
       items: [
         { label: 'Comparar resultados entre destinos…', disabled: cmpEntries.value.length < 2, action: () => (showCmpResults.value = true) },
+        { label: 'Comparar texto de pestañas o selección…', action: () => openTextCmp() },
         { label: 'Comparar datos de tablas…', action: () => (dataCmp.value = { source: tabProfile.value ? { profileId: tabProfile.value.id, db: cur.value?.db ?? '' } : null, table: '' }) },
         { label: 'Snippets…', action: openSnippets },
         { label: 'Variables binarias (imágenes, archivos)…', action: () => (showBinVars.value = true) },
@@ -1479,6 +1495,7 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <AddServer v-if="showAddServer" :exclude="servers.map(p => p.id)" @close="showAddServer = false" @pick="addServer" />
     <BinVars v-if="showBinVars" :vars="binVars" @close="showBinVars = false; editor.focus()" @save="saveBinVarList" @insert="insertBinVar" />
     <Snippets v-if="snippetSeed !== null" :snippets="snippets" :vars="snippetVars" :seed="snippetSeed" @close="snippetSeed = null; editor.focus()" @save="saveSnippetList" @insert="insertSnippet" @open="(name, sql) => { snippetSeed = null; openTab(toPlain(sql), undefined, { title: name }) }" />
+    <TextCompare v-if="textCmp" v-bind="textCmp" @close="textCmp = null; editor.focus()" />
     <DefinitionPeek v-if="peek" :title="`${peek.found.schema}.${peek.found.name} · ${peek.found.db}`" :sql="peek.sql" @close="peek = null; editor.focus()" @open="openPeeked" />
     <DefinitionRefs v-if="refsFor" :db="refsFor.db" :schema="refsFor.schema" :name="refsFor.name" :profile="cur?.server ?? undefined" @close="refsFor = null; editor.focus()" @open="openRelated" />
     <Monitor v-if="showMonitor" :profile="cur?.server ?? undefined" :key="cur?.server ?? ''" @close="showMonitor = false; editor.focus()" />
