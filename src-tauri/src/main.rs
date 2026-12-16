@@ -684,6 +684,17 @@ async fn binvars_save(app: AppHandle, json: String) -> Result<(), String> {
     save_json(&app, "binvars.json", json)
 }
 
+/// Bloc de notas (JSON que arma la UI).
+#[tauri::command]
+async fn notes_load(app: AppHandle) -> Result<Option<String>, String> {
+    load_json(&app, "notes.json")
+}
+
+#[tauri::command]
+async fn notes_save(app: AppHandle, json: String) -> Result<(), String> {
+    save_json(&app, "notes.json", json)
+}
+
 /// Contenido de un archivo como literal binario de T-SQL (`0x…`), para incrustarlo en un INSERT/UPDATE.
 #[tauri::command]
 async fn read_hex(path: String) -> Result<String, String> {
@@ -812,7 +823,7 @@ fn main() {
         .manage(assistant::Assistant::default())
         .invoke_handler(tauri::generate_handler![
             list_profiles, save_profile, add_group, rename_group, delete_profile, connect_profile, test_connection, unlock_profile, disconnect, set_tab_profile, execute, ack_rows, bulk_write, cancel, close_tab, write_file, save_hex,
-            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, read_hex, startup_files, file_association, export_to_file, app_ready,
+            read_text_file, write_text_file, file_stamps, session_load, session_save, history_load, history_save, snippets_load, snippets_save, binvars_load, binvars_save, notes_load, notes_save, read_hex, startup_files, file_association, export_to_file, app_ready,
             assistant::assistant_run, assistant::assistant_cancel, assistant::assistant_tool_result, assistant::assistant_check,
             assistant_history_load, assistant_history_save, copyjob_load, copyjob_save
         ])

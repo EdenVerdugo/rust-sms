@@ -54,6 +54,7 @@ export interface SavedTab {
   db: string
   multi?: { profileId: string; db: string }[] | null // destinos de «varios servidores»
   server?: string | null // perfil en el que ejecuta la pestaña (null/ausente = el servidor activo)
+  note?: string // nota personal de la pestaña
   view: unknown // estado de vista de Monaco (cursor, selección, scroll)
 }
 export interface Session { v: 1; profileId: string | null; active: number; tabs: SavedTab[]; servers?: string[] /* servidores agregados al explorador */ }
@@ -72,6 +73,10 @@ export const saveSession = (s: Session) => invoke<void>('session_save', { json: 
 import { parseSnippets, parseVars, serializeSnippets, type Snippet, type Vars } from './snippets'
 export const loadSnippets = () => invoke<string | null>('snippets_load').then(r => ({ snippets: parseSnippets(r), vars: parseVars(r) })).catch(() => ({ snippets: [] as Snippet[], vars: {} as Vars }))
 export const saveSnippets = (s: Snippet[], vars: Vars) => invoke<void>('snippets_save', { json: serializeSnippets(s, vars) })
+
+export interface Note { id: string; text: string; rich?: boolean /* text es HTML (si no, texto plano de versiones anteriores) */ }
+export const loadNotes = () => invoke<string | null>('notes_load').then(r => (r ? (JSON.parse(r) as Note[]) : [])).catch(() => [] as Note[])
+export const saveNotes = (n: Note[]) => invoke<void>('notes_save', { json: JSON.stringify(n) })
 
 import { parseBinVars, serializeBinVars, type BinVar } from './binvars'
 export const loadBinVars = () => invoke<string | null>('binvars_load').then(parseBinVars).catch(() => [] as BinVar[])

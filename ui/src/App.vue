@@ -19,6 +19,8 @@ import SchemaCompare from './SchemaCompare.vue'
 import CompareResults from './CompareResults.vue'
 import DataCompare from './DataCompare.vue'
 import PromptDialog from './PromptDialog.vue'
+import NoteDialog from './NoteDialog.vue'
+import NotesPanel from './NotesPanel.vue'
 import { connKey, summary, targetKey, type Target } from './multi'
 import { describe, findDestructive, needsConfirmation, severe } from './guard'
 import { snapshot, StatsAcc, type Stats } from './stats'
@@ -33,7 +35,7 @@ import GridHost from './GridHost.vue'
 import Options from './Options.vue'
 import { getCatalog, invalidate } from './catalog'
 import { exportSet, type Format } from './export'
-import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, loadBinVars, saveBinVars, readHex, openFile, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
+import { basename, fileStamps, loadHistory, loadSession, saveHistory, pickFiles, pickSavePath, loadSnippets, saveSnippets, loadBinVars, saveBinVars, loadNotes, saveNotes, type Note, readHex, openFile, readTextFile, saveSession, startupFiles, suggestedName, writeTextFile, type Encoding, type Session, type Stamp } from './files'
 import type { MenuItem } from './menu'
 import ContextMenu from './ContextMenu.vue'
 import { addRecent, loadRecent, removeRecent, saveRecent, shortDir } from './recent'
@@ -69,7 +71,7 @@ type Res = Pick<Tab, 'sets' | 'sel' | 'msgs' | 'view' | 'plan' | 'stats' | 'msg'
 const emptyRes = (): Res => ({ sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, msg: '', err: false, running: false })
 interface Multi { targets: Target[]; active: string; results: Record<string, Res> } // active = targetKey del destino que se ve
 interface Tab {
-  id: string; title: string
+  id: string; title: string; note: string // note = nota personal de la pestaña
   sets: DataSet[]; sel: number // result sets y el que se muestra
   msgs: Msg[]; view: 'grid' | 'msgs' | 'plan' | 'stats' // mensajes del servidor (PRINT, errores, filas afectadas)
   plan: { xmls: string[]; kind: 'estimado' | 'real' } | null // plan de ejecución de la última consulta
@@ -248,6 +250,17 @@ function startHSplit(e: MouseEvent) {
   window.addEventListener('mouseup', up)
 }
 
+const notesW = ref(Number(store.get('notesW')) || 300)
+function startNotesSplit() {
+  const move = (e: MouseEvent) => { notesW.value = Math.min(800, Math.max(220, window.innerWidth - e.clientX)) }
+  const up = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+    store.set('notesW', String(notesW.value))
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
 function startSplit() {
   const move = (e: MouseEvent) => { asideW.value = Math.min(700, Math.max(160, e.clientX)) }
   const up = () => {
@@ -281,7 +294,7 @@ let sessionProfile: string | null = null // perfil con el que se guardó la sesi
 let sessionServers: string[] = [] // servidores agregados en la sesión guardada: se reconectan al conectar
 let ready = false // no guardar la sesión antes de restaurarla
 
-interface OpenOpts { server?: string | null; multi?: Target[]; title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null }
+interface OpenOpts { server?: string | null; multi?: Target[]; title?: string; language?: string; path?: string | null; encoding?: Encoding; dirty?: boolean; view?: unknown; silent?: boolean; stamp?: Stamp | null; note?: string }
 
 function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const id = 't' + ++n
@@ -298,7 +311,7 @@ function openTab(sql = '', db = cur.value?.db ?? '', opts: OpenOpts = {}) {
   const server = opts.server !== undefined ? opts.server : cur.value?.server ?? null // una pestaña nueva hereda el servidor de la actual
   if (server) void setTabProfile(id, server)
   tabs.value.push({
-    id, title: opts.title ?? 'Consulta ' + n, sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, server, tran: 0, db, applied: '', lastSql: '',
+    id, title: opts.title ?? 'Consulta ' + n, note: opts.note ?? '', sets: [], sel: 0, msgs: [], view: 'grid', plan: null, stats: null, multi: opts.multi?.length ? { targets: opts.multi, active: '', results: {} } : null, running: false, msg: '', err: false, server, tran: 0, db, applied: '', lastSql: '',
     lang: opts.language ?? 'sql', path: opts.path ?? null, encoding: opts.encoding ?? 'utf-8-bom', dirty: !!opts.dirty, stamp: opts.stamp ?? null, missing: false,
   })
   if (!opts.silent) activate(id)
@@ -463,6 +476,35 @@ async function requestClose(id: string) {
   close(id)
 }
 
+// reordenar pestañas arrastrando (con el mouse: el drag HTML5 no llega porque Tauri captura el drop de archivos)
+const dragTab = ref<string | null>(null)
+let dragMoved = false
+function startTabDrag(e: MouseEvent, id: string) {
+  if ((e.target as HTMLElement).closest('.x')) return
+  e.preventDefault() // evita seleccionar el texto al arrastrar
+  const x0 = e.clientX
+  dragMoved = false
+  const move = (ev: MouseEvent) => {
+    if (!dragMoved && Math.abs(ev.clientX - x0) < 5) return
+    dragMoved = true
+    dragTab.value = id
+    const els = [...document.querySelectorAll<HTMLElement>('.tabs .tab')]
+    const to = els.findIndex(el => { const r = el.getBoundingClientRect(); return ev.clientX >= r.left && ev.clientX <= r.right })
+    const from = tabs.value.findIndex(t => t.id === id)
+    if (to < 0 || to === from) return
+    tabs.value.splice(to, 0, tabs.value.splice(from, 1)[0])
+  }
+  const up = () => {
+    window.removeEventListener('mousemove', move)
+    window.removeEventListener('mouseup', up)
+    dragTab.value = null
+    setTimeout(() => { dragMoved = false }) // después del click que sigue al mouseup
+  }
+  window.addEventListener('mousemove', move)
+  window.addEventListener('mouseup', up)
+}
+function onTabClick(id: string) { if (!dragMoved) activate(id) }
+
 function sessionSnapshot(): Session {
   if (active.value && models.has(active.value)) viewStates.set(active.value, editor.saveViewState())
   return {
@@ -471,7 +513,7 @@ function sessionSnapshot(): Session {
     servers: profile.value ? extra.value.map(p => p.id) : sessionServers,
     active: Math.max(0, tabs.value.findIndex(t => t.id === active.value)),
     tabs: tabs.value.map(t => ({
-      title: t.title, lang: t.lang, text: models.get(t.id)!.getValue(), server: t.server, path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, multi: t.multi?.targets ?? null, view: viewStates.get(t.id) ?? null,
+      title: t.title, note: t.note, lang: t.lang, text: models.get(t.id)!.getValue(), server: t.server, path: t.path, encoding: t.encoding, dirty: t.dirty, stamp: t.stamp, db: t.db, multi: t.multi?.targets ?? null, view: viewStates.get(t.id) ?? null,
     })),
   }
 }
@@ -500,7 +542,7 @@ async function restoreSession() {
       try { const f = await readTextFile(path); text = f.text; encoding = f.encoding; stamp = f.stamp } catch { path = null; dirty = true; stamp = null }
     }
     // con cambios pendientes se conserva la marca de cuando se abrió: si el archivo cambió mientras la app estaba cerrada, el aviso salta al verificar
-    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true, multi: st.multi ?? undefined, server: st.server ?? null })
+    openTab(text, st.db, { title: path ? basename(path) : st.title, language: st.lang, path, encoding, dirty, stamp: path ? stamp ?? null : null, view: st.view, silent: true, note: st.note, multi: st.multi ?? undefined, server: st.server ?? null })
   }
   activate(tabs.value[Math.min(s.active, tabs.value.length - 1)].id)
   ready = true
@@ -943,11 +985,52 @@ async function closeMany(ids: string[]) {
     if (tabs.value.some(t => t.id === id)) return // canceló: no seguir con las demás
   }
 }
+// los archivos en disco se titulan con su nombre; solo las pestañas sin archivo se renombran
+const renaming = ref<string | null>(null)
+function startRename(id: string) { if (!tabs.value.find(t => t.id === id)?.path) renaming.value = id }
+function doRename(v: string) {
+  const t = tabs.value.find(x => x.id === renaming.value)
+  if (t && v) t.title = v
+  renaming.value = null
+}
+// notas: una por pestaña (en la sesión, diálogo) y un bloc lateral con varias notas (notes.json)
+const noteFor = ref<string | null>(null) // id de la pestaña cuya nota se edita
+const noteValue = () => tabs.value.find(t => t.id === noteFor.value)?.note ?? ''
+function saveNote(v: string) {
+  const t = tabs.value.find(x => x.id === noteFor.value)
+  if (t) t.note = v
+  noteFor.value = null
+}
+const notes = ref<Note[]>([])
+const showNotes = ref(store.get('notes') === '1')
+let notesLoaded = false
+let notesTimer: ReturnType<typeof setTimeout> | undefined
+void loadNotes().then(l => {
+  const old = store.get('note') // bloc de una sola nota de la versión anterior (localStorage)
+  if (!l.length && old) l = [{ id: crypto.randomUUID(), text: old }]
+  notes.value = l
+  notesLoaded = true
+})
+watch(notes, () => {
+  if (!notesLoaded) return
+  clearTimeout(notesTimer)
+  notesTimer = setTimeout(() => saveNotes(notes.value).catch(() => { /* sin disco: siguen en memoria */ }), 500)
+})
+const toggleNotes = () => { showNotes.value = !showNotes.value; store.set('notes', showNotes.value ? '1' : '0') }
+const tabNotes = computed(() => tabs.value.filter(t => t.note).map(t => ({ id: t.id, title: t.title, note: t.note })))
+const editorSelection = () => { const r = editor.getSelection(); return r && !r.isEmpty() ? editor.getModel()!.getValueInRange(r) : '' }
+function insertNote(text: string) {
+  const r = editor.getSelection()
+  if (r) editor.executeEdits('note', [{ range: r, text, forceMoveMarkers: true }])
+  editor.focus()
+}
 const tabItems = (id: string): MenuItem[] => {
   const ids = tabs.value.map(t => t.id)
   const i = ids.indexOf(id)
   return [
     { label: 'Comparar con la pestaña activa…', disabled: id === active.value, action: () => openTextCmp(id, active.value) },
+    { label: 'Cambiar título…', disabled: !!tabs.value[i].path, action: () => startRename(id) },
+    { label: tabs.value[i].note ? 'Editar nota…' : 'Agregar nota…', action: () => (noteFor.value = id) },
     { label: 'Cerrar', action: () => void requestClose(id) },
     { label: 'Cerrar otras', disabled: ids.length < 2, action: () => void closeMany(ids.filter(x => x !== id)) },
     { label: 'Cerrar a la derecha', disabled: i === ids.length - 1, action: () => void closeMany(ids.slice(i + 1)) },
@@ -1469,7 +1552,7 @@ function openRelated(it: { db: string; schema: string; name: string; type: strin
 }
 
 // base elegida, nombre o archivo de una pestaña cambian: se guarda la sesión
-watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), scheduleSave)
+watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}|${t.note}`).join('\n'), scheduleSave)
 </script>
 
 <template>
@@ -1503,6 +1586,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
     <Options v-if="showOptions" @close="showOptions = false; editor.focus()" />
     <ExportQuery v-if="exportJob" :sql="exportJob.sql" :db="exportJob.db" :name="exportJob.name" :profile="exportJob.profile" @close="exportJob = null; editor.focus()" @done="flash" />
     <div v-if="dropHint" class="drop"><span>Suelta aquí para abrir el archivo</span></div>
+    <NoteDialog v-if="noteFor !== null" title="Nota de la pestaña" :value="noteValue()" @submit="saveNote" @cancel="noteFor = null" />
+    <PromptDialog v-if="renaming" title="Cambiar título" label="Título de la pestaña" :value="tabs.find(t => t.id === renaming)?.title ?? ''" @submit="doRename" @cancel="renaming = null" />
     <ConfirmDialog
       v-if="confirmState"
       :title="confirmState.title"
@@ -1533,10 +1618,13 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
 
       <section>
         <div class="tabs">
-          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active }]" :title="t.path ?? undefined" @click="activate(t.id)" :style="colorOf(t) ? { borderTop: `3px solid ${colorOf(t)}` } : undefined" @mousedown.middle.prevent="requestClose(t.id)" @contextmenu.prevent="tabMenu = { x: $event.clientX, y: $event.clientY, id: t.id }">
-            {{ t.title }}<span v-if="t.dirty" class="modified" title="Cambios sin guardar">●</span><span class="x" title="Cerrar (Ctrl+W)" @click.stop="requestClose(t.id)">×</span>
+          <TransitionGroup name="tab" tag="div" class="tabs-list">
+          <div v-for="t in tabs" :key="t.id" :class="['tab', { on: t.id === active, dragging: t.id === dragTab }]" :title="[t.path, t.note].filter(Boolean).join('\n\n') || undefined" @click="onTabClick(t.id)" @dblclick="startRename(t.id)" @mousedown.left="startTabDrag($event, t.id)" :style="colorOf(t) ? { borderTop: `3px solid ${colorOf(t)}` } : undefined" @mousedown.middle.prevent="requestClose(t.id)" @contextmenu.prevent="tabMenu = { x: $event.clientX, y: $event.clientY, id: t.id }">
+            {{ t.title }}<span v-if="t.note" class="note-ico">📝</span><span v-if="t.dirty" class="modified" title="Cambios sin guardar">●</span><span class="x" title="Cerrar (Ctrl+W)" @click.stop="requestClose(t.id)">×</span>
           </div>
+          </TransitionGroup>
           <button class="ghost plus" title="Nueva consulta" @click="openTab()">+</button>
+          <button class="ghost plus" :class="{ on: showNotes }" title="Bloc de notas" @click="toggleNotes">📝</button>
           <ContextMenu v-if="tabMenu" :x="tabMenu.x" :y="tabMenu.y" :items="tabItems(tabMenu.id)" @close="tabMenu = null" />
         </div>
 
@@ -1616,6 +1704,8 @@ watch(() => tabs.value.map(t => `${t.title}|${t.path}|${t.db}`).join('\n'), sche
           </template>
         </div>
       </section>
+      <div v-if="showNotes" class="split" @mousedown.prevent="startNotesSplit" />
+      <NotesPanel v-if="showNotes" :style="{ width: notesW + 'px' }" v-model:notes="notes" :tab-notes="tabNotes" :selection="editorSelection" :confirm="(t, m) => ask(t, m, [{ label: 'Cancelar', value: 'no' }, { label: 'Eliminar', value: 'si', danger: true }]).then(v => v === 'si')" @insert="insertNote" @open-tab="id => { activate(id); noteFor = id }" @close="toggleNotes" />
       <Assistant v-if="assistantMounted" v-show="showAssistant" :conn="tabProfile?.name ?? ''" :db="cur?.db ?? ''" :policy="(tabProfile?.assistant ?? 'schema') as Policy" :prod="!!tabProfile?.prod" @close="showAssistant = false; editor.focus()" @insert="insertPlain" @open="sql => openTab(sql)" />
     </div>
 
@@ -1667,6 +1757,11 @@ section { display: flex; flex: 1; flex-direction: column; min-width: 0; }
 .tabs { display: flex; align-items: flex-end; gap: 2px; padding: 6px 8px 0; background: var(--panel); border-bottom: 1px solid var(--border); }
 .tab { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid transparent; border-bottom: 0; border-radius: 6px 6px 0 0; color: var(--muted); cursor: pointer; }
 .tab:hover { background: var(--hover); }
+.tabs-list { display: flex; align-items: flex-end; gap: 2px; }
+.tab { user-select: none; }
+.note-ico { font-size: 11px; }
+.tab-move { transition: transform .15s; }
+.tab.dragging { background: var(--hover); box-shadow: 0 4px 12px rgba(0,0,0,.35); outline: 1px solid var(--accent); cursor: grabbing; position: relative; z-index: 1; }
 .tab.on { margin-bottom: -1px; background: var(--bg); border-color: var(--border); border-top: 2px solid var(--accent); color: var(--text); }
 .modified { margin-left: -2px; color: var(--accent); font-size: 10px; }
 .drop { position: absolute; inset: 0; z-index: 40; display: grid; place-items: center; background: rgba(11, 27, 51, 0.8); border: 2px dashed var(--accent); pointer-events: none; }

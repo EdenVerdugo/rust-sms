@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { MenuItem } from './menu'
 
 // Menú contextual con submenús. El raíz se coloca en (x, y) dentro de la ventana; los submenús se abren a la
@@ -13,6 +13,18 @@ const flip = ref(false)
 const shift = ref({ left: props.x ?? 0, top: props.y ?? 0 })
 const root = props.x !== undefined
 const subTop = ref(-5) // desplazamiento vertical de un submenú para que no se salga por abajo ni por arriba
+
+// el raíz se cierra con Esc o con un clic fuera (en fase de captura: otros elementos pueden detener el evento)
+const onDown = (e: MouseEvent) => { if (!el.value?.contains(e.target as Node)) emit('close') }
+const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') emit('close') }
+if (root) {
+  window.addEventListener('mousedown', onDown, true)
+  window.addEventListener('keydown', onKey, true)
+}
+onBeforeUnmount(() => {
+  window.removeEventListener('mousedown', onDown, true)
+  window.removeEventListener('keydown', onKey, true)
+})
 
 onMounted(async () => {
   await nextTick()
